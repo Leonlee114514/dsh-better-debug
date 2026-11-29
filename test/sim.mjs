@@ -4,7 +4,9 @@
 //   · 语义层 —— 「什么算测量」「什么算同一个 episode」「C 什么时候才开口」，
 //     这些是 2026-11-14 评审指出的漏报/误报根源，每条都有正例 + 反例。
 //   · 结构层 —— 阈值可调、开关可回滚、子会话跳过、技能注册、导出形状。
-import { readFileSync } from 'node:fs'
+import { readFileSync, existsSync, unlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   apply,
   name,
@@ -24,7 +26,9 @@ import {
   exitCodeOf,
   isAbsPath,
   resolveLogFile,
-  CASE_INSENSITIVE
+  CASE_INSENSITIVE,
+  READ_TOOLS,
+  EDIT_TOOLS
 } from '../lib/index.js'
 
 // 大小写折叠是平台语义的一部分，不是巧合：win32 与 darwin 的文件系统不区分大小写，
@@ -135,6 +139,16 @@ async function runTurn(ctx, agent, { turn, steps, quietText }) {
 const edit = (path) => async (session, ctx) => {
   // fs/write-intent 是 waterfall：(target, actor, next)
   await ctx.emitWaterfall('fs/write-intent', path, { agent: { session } }, () => ({ ok: true }))
+}
+
+/** 原生 edit：宿主走的是 fs/edit-intent，与 write-intent 是两条不同的 waterfall。 */
+const editNative = (path) => async (session, ctx) => {
+  await ctx.emitWaterfall('fs/edit-intent', path, { agent: { session } }, () => void 0)
+}
+
+/** 原生 delete（apply_patch 的删除分支）：第三条 waterfall。 */
+const removeNative = (path) => async (session, ctx) => {
+  await ctx.emitWaterfall('fs/delete-intent', path, { agent: { session } }, () => void 0)
 }
 
 /** 一次工具调用 + 它的结果。结果是判「测量完没完成」的唯一依据。 */
@@ -1999,11 +2013,13 @@ check(
 // 与 53 的区别：那一条的失败**能解析出条目**（failSetKey 非空，episode 会记账）。
 // 这一条故意用解析不出任何失败行的输出（只有 `[exit code: 1]`，真实里对应 vitest
 // 崩溃、输出被截断、reporter 换了格式），此时没有 episode、B 天然数不到。
-// 唯一还能说话的是 A：streakEdits 保留（decayEditsOnVerify=false），一次失败测量
-// 之后 fired.A 归零，同一份「改了 3 次」仍然成立 → 应该再说一次。
-// 闸门若因为 failSeq 没动而判「什么都没变」，第二次 A 就被自己挡掉（实测只注入 1 次）。
+// 这条原本想验的第二件事（「失败测量之后 A 再说一次」）在 D5 之后不再成立：
+// 失败的测量不产生「这批改动被验证过」这个新事实 ⇒ 不重新武装 A（见 lib/index.js
+// 「ok 是硬条件（D5）」）。所以这里只剩一次 A，**这是预期行为**。
 //
-// 这条是 P1-11 的验收：failSeq 必须**无条件**推进，不挂在 failSetKey !== '' 里面。
+// 本用例剩下的价值：证明解析不出条目时 failSeq 照涨（直接断言见 30e），
+// 即幂等闸不会被「输出解析不出失败行」这种形态卡死。
+// 断言 1 次而非 2 次是 D5 的口径变更，不是能力回退。
 {
   const ctxB = makeCtx()
   apply(ctxB, { logFile: '', decayEditsOnVerify: false })
@@ -2019,8 +2035,8 @@ check(
   const injected = await runTurn(ctxB, agentB, { turn: 1, steps })
   const hits = injected.filter((entry) => entry.texts.some((t) => t.includes('同一个文件累计改了')))
   check(
-    'P1-11：失败测量解析不出条目，也要推进幂等状态（第二次 A 不得被挡）',
-    hits.length === 2,
+    'P1-11：失败测量解析不出条目也要推进幂等状态（A 只响 1 次是 D5 的口径）',
+    hits.length === 1,
     `steps=${hits.map((h) => h.step).join(',') || '-'} setSize=${failureSetOf(opaque).size}`
   )
   check(
@@ -3244,12 +3260,12 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('settler 部分清除：管不到的路径仍然留着', s.streakEdits.has('C:/other/b.js') && s.streakEdits.size === 1, 'left=' + [...s.streakEdits.keys()].join(','))
 }
 
-// ── 30i：失败的测量不重新武装 C（没带来新事实，现场还在）
+// ── 30i：失败的测量既不给 C 也不给 A 新的开口额度（没带来新事实，现场还在）
 {
   const s = settlerState({ fired: { A: 1, B: 0, C: 1, F: 0, P: 0, M: 0 } })
   settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: false, exit: 1, atStep: 6, text: '[exit code: 1]' })
   check('settler 失败测量：fired.C 保持 1（不重新武装）', s.fired.C === 1, 'C=' + s.fired.C)
-  check('settler 失败测量：fired.A 仍归 0（A 只认新事实，与 C 不同轴）', s.fired.A === 0, 'A=' + s.fired.A)
+  check('settler 失败测量：fired.A 保持 1（D5：失败的测量不算「测过了」）', s.fired.A === 1, 'A=' + s.fired.A)
 }
 
 // ── 30j：Git Bash 的 /c/… 方言必须与写入侧的 C:/… 对上（0.3.6 实测 bug）
@@ -3839,16 +3855,21 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('对照组：ops_write 不算转向 → 落 M', has(writes, '元观察') !== void 0, 'signals=' + injections(writes))
 }
 
-// ── 70. fired 表不再漏键（O 的 NaN 定时炸弹）
+// ── 70. fired 表与 O 的关系（D10）
 //
-// s.fired['O'] += 1 在缺键时得到 NaN，而 NaN < 1 恒为 false —— O 会永久失声且
-// 不报错。state 不导出，NaN 只能靠观察状态发现，所以这里用两条源码形状断言
-// 钉住「表里有 O 键」与「累加兜住动态键」，再用组 61 的剧本跑一次真实 O 正例，
-// 确认改造之后 O 仍然照常开口。
+// 历史：`s.fired['O'] += 1` 在缺键时得到 NaN，NaN < 1 恒为 false ⇒ O 永久失声
+// 且不报错。当初的修法是「往表里补 O: 0」。
+//
+// 但 D10 查明 fired.O 全库零读取点 —— O 的真实守卫是 `oscillatedSeries.announced`
+// （push 时就地置 true）。留一个没人读的键只会让「fired 表 == 会自我节流的信号集合」
+// 这个直觉失效，所以改成：表里不放 O，累加循环显式跳过 O。
+// 动态键的 `?? 0` 兜底仍保留（其它键仍有可能是新加的）。
+// 最后用组 61 的剧本跑一次真实 O 正例，确认 O 照常开口。
 {
   const src = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
-  check('fired 表含 O 键', /fired:\s*\{[^}]*\bO:\s*0\b/.test(src), 'lib/index.js')
-  check('fired 累加兜住动态键', src.includes('(s.fired[signal.kind] ?? 0) + 1'), 'lib/index.js')
+  check('fired 表不再放 O 键（D10：O 由 announced 守）', !/fired:\s*\{[^}]*\bO:\s*0\b/.test(src), 'lib/index.js')
+  check('fired 累加显式跳过 O', src.includes("if (signal.kind === 'O') continue"), 'lib/index.js')
+  check('fired 累加仍兜住动态键', src.includes('(s.fired[signal.kind] ?? 0) + 1'), 'lib/index.js')
   const red = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
   const ctx = makeCtx()
   apply(ctx, { logFile: '' })
@@ -3993,7 +4014,11 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     'size=' + s.streakEdits.size + ' blind=' + s.blindWrites
   )
   settler(s, { tool: 'bash', args: { command: 'npm test', workdir: 'C:/work' }, ok: false, exit: 1, atStep: 10, text: '[exit code: 1]' })
-  check('settler A：清掉现场之后才重新武装', s.streakEdits.size === 0 && s.fired.A === 0, 'size=' + s.streakEdits.size + ' fired.A=' + s.fired.A)
+  check(
+    'settler A：失败测量即使清掉了现场也不重新武装（D5）',
+    s.streakEdits.size === 0 && s.fired.A === 1,
+    'size=' + s.streakEdits.size + ' fired.A=' + s.fired.A
+  )
 }
 
 // ── 73. 补丁链没到阈值时 B 必须照常开口（第三轮 P1-4）
@@ -4191,6 +4216,381 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   )
 }
 
+// ── 78. 宿主参数形状：tool/call 的 arguments 是 JSON 字符串
+//
+// 宿主类型是 arguments: string（dsh-session/src/types.ts:369），dsh-tools/src/batch.ts:247
+// 原样 append 模型产出的那串 JSON，解析只在执行侧做（batch.ts:98 的 parseArguments）、
+// 不回写事件。旧实现写成 typeof data.arguments === 'object' ? data.arguments : {}，
+// 于是每条原生调用都拿到空对象 ⇒ isMeasurement 读不到 command、恒判非测量。
+// 真机 95330 条 tool/call 里，原生 bash/pwsh 一条 measure 行都没产出过。
+//
+// 形状同组 77：3 次编辑上膛 → 测量 → 3 次编辑再看会不会再开口（8 个 pre-step）。
+//   · 认成测量且是成功的 → 第 4 与第 8 步各一条（测量清 blindWrites、并重新武装 C）
+//   · 认不出来 / 不是测量 → 只第 4 步一条（blindWrites 只能到 3，fired.C 还是 1）
+{
+  const runShape = async (argShape, id) => {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '' })
+    const agent = { session: makeSession({ id }) }
+    const steps = [
+      [(s, c) => edit('C:/work/src/s1.js')(s, c)],
+      [(s, c) => edit('C:/work/src/s2.js')(s, c)],
+      [(s, c) => edit('C:/work/src/s3.js')(s, c)],
+      [(s, c, st) => tool('m' + id, 'bash', { args: argShape, text: 'ok 12 passed\n[exit code: 0]' })(s, c, st)],
+      [(s, c) => edit('C:/work/src/s4.js')(s, c)],
+      [(s, c) => edit('C:/work/src/s5.js')(s, c)],
+      [(s, c) => edit('C:/work/src/s6.js')(s, c)],
+      []
+    ]
+    return runTurn(ctx, agent, { turn: 1, steps })
+  }
+  const asJson = await runShape(JSON.stringify({ command: 'npm test' }), 'a-json')
+  check('参数形状：JSON 字符串里的 npm test 算测量（成功测量重新武装 C → 第 4／8 步各一条）', injections(asJson) === 'step4,step8', '开口 = ' + injections(asJson))
+  const asObject = await runShape({ command: 'npm test' }, 'a-obj')
+  check('参数形状：对象形态照旧算测量（PTC 子调用给的是对象）', injections(asObject) === 'step4,step8', '开口 = ' + injections(asObject))
+  const asLs = await runShape(JSON.stringify({ command: 'ls -la' }), 'a-ls')
+  check('参数形状：JSON 字符串里的 ls 不算测量（不重新武装 → 只第 4 步一条）', injections(asLs) === 'step4', '开口 = ' + injections(asLs))
+  const asBroken = await runShape(JSON.stringify({ command: 'npm test' }).slice(0, -1), 'a-broken')
+  check('参数形状：坏 JSON 不猜（退回空参数 → 不重新武装）', injections(asBroken) === 'step4', '开口 = ' + injections(asBroken))
+  const asBare = await runShape('npm test', 'a-bare')
+  check('参数形状：裸串不是 JSON 也不猜（旧版只认 npm test 这种命令串）', injections(asBare) === 'step4', '开口 = ' + injections(asBare))
+}
+
+// ── 79. PTC 写入只认调用骨架，不认名字
+//
+// 旧正则 在整段 code 上跑 write 关键字：读源码时把正文里的 writeFile 当写、
+// grep 这个词当写、注释里提一句也当写；反过来最常用的 tools.edit 完全不认。
+// 真机统计：旧正则一轮命中 208 次，其中 19 次是纯文本误命中，同时漏掉 75 次
+// tools.edit 真写入。新口径先抹掉注释与字符串字面量，再只匹配调用形状。
+{
+  const runCode = async (code, id) => {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '' })
+    const agent = { session: makeSession({ id }) }
+    const steps = []
+    for (let i = 1; i <= 6; i += 1) {
+      steps.push([(s, c, st) => ptc('w' + id + '-' + i, 'ops_read_files', 'q' + id + '-' + i, {
+        code,
+        args: { path: 'C:/work/src/a.js' },
+        text: 'ok'
+      })(s, c, st)])
+    }
+    steps.push([])
+    const injected = await runTurn(ctx, agent, { turn: 1, steps })
+    return has(injected, '自上次测量以来') !== void 0
+  }
+  const cases = [
+    ['tools.edit 算写', 'await tools.edit({path:"C:/work/src/a.js", old:"1", new:"2"})', true],
+    ['tools.write 算写', 'await tools.write({path:"C:/work/src/a.js", content:"x"})', true],
+    ['writeFileSync 算写', 'writeFileSync("C:/work/src/a.js", "x")', true],
+    ['fs.writeSync 算写', 'fs.writeSync(fd, "x")', true],
+    ['注释里提 writeFile 不算', '// 回头 writeFile 一下\nconst x = 1', false],
+    ['字符串里的 writeFile 不算', 'const p = "node_modules/jest/bin/writeFile.js"', false],
+    ['grep 这个词不算', 'await tools.grep({pattern:"writeFile"})', false],
+    ['console.log 里提到不算', 'console.log("appendFile 在 log writer 里")', false],
+    ['stdout.write 不算', 'stdout.write("x")', false],
+    ['读源码不算', 'await tools.read({path:"C:/work/lib/index.js"})', false]
+  ]
+  const wrong = []
+  for (let i = 0; i < cases.length; i += 1) {
+    const [label, code, expectWrite] = cases[i]
+    const fired = await runCode(code, 'z' + i)
+    if (fired !== expectWrite) wrong.push(label + ' → ' + (fired ? '开口' : '不开口'))
+  }
+  check('PTC 写入：只认调用骨架', wrong.length === 0, wrong.length === 0 ? cases.length + ' 项' : wrong.join(' | '))
+}
+
+// ── 80. 三条变更意图都要记账（write / edit / delete）
+//
+// 宿主把「改文件」拆成三条 waterfall：write-intent / edit-intent / delete-intent。
+// 0.3.6 只订了 write-intent ⇒ 原生 edit（真机 5365 次，最常见的改法）整条失明，
+// 一次都没进过 A / C 的计数。这里逐个钉住，并且钉住「共用同一个计数器」——
+// 否则 write + edit 混着改会被判成两次各自没到阈值，闸门永远不开口。
+//
+// 形状：N 次变更 → pre-step 第 N+1 次开口（C 的 blindWrites 在被打断时已经到 3）。
+{
+  const runShape = async (actions, id, opts = {}) => {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '', ...opts })
+    const agent = { session: makeSession({ id }) }
+    const steps = actions.map((a) => [a])
+    steps.push([])
+    const injected = await runTurn(ctx, agent, { turn: 1, steps })
+    return { injected, c: has(injected, '自上次测量以来') !== void 0, a: has(injected, '同一个文件累计改了') !== void 0 }
+  }
+
+  // 策略拒绝/版本冲突时 next() 会抛 —— 那次改动没发生，不该推高盲改计数。
+  const denied = (path) => async (session, ctx) => {
+    try {
+      await ctx.emitWaterfall('fs/edit-intent', path, { agent: { session } }, () => {
+        throw new Error('denied')
+      })
+    } catch {}
+  }
+
+  const byEdit = await runShape([
+    editNative('C:/work/src/e1.js'),
+    editNative('C:/work/src/e2.js'),
+    editNative('C:/work/src/e3.js')
+  ], 'i-edit')
+  check('变更意图：原生 edit 计入盲改（3 次 → 第 4 步 C 开口）', injections(byEdit.injected) === 'step4', '开口 = ' + injections(byEdit.injected))
+
+  const byDelete = await runShape([
+    removeNative('C:/work/src/d1.js'),
+    removeNative('C:/work/src/d2.js'),
+    removeNative('C:/work/src/d3.js')
+  ], 'i-del')
+  check('变更意图：delete 计入盲改（3 次 → 第 4 步 C 开口）', injections(byDelete.injected) === 'step4', '开口 = ' + injections(byDelete.injected))
+
+  const byMix = await runShape([
+    edit('C:/work/src/m1.js'),
+    editNative('C:/work/src/m2.js'),
+    removeNative('C:/work/src/m3.js')
+  ], 'i-mix')
+  check('变更意图：三条 intent 共用同一个计数器（write+edit+delete 各一次就到 3）', injections(byMix.injected) === 'step4', '开口 = ' + injections(byMix.injected))
+
+  const bySameFile = await runShape([
+    editNative('C:/work/src/same.js'),
+    editNative('C:/work/src/same.js'),
+    editNative('C:/work/src/same.js')
+  ], 'i-same')
+  check('变更意图：原生 edit 的路径进 streakEdits（同一文件 3 次 → 第 4 步 A 开口）', bySameFile.a === true, '开口 = ' + injections(bySameFile.injected))
+
+  const byDenied = await runShape([
+    denied('C:/work/src/x1.js'),
+    denied('C:/work/src/x2.js'),
+    denied('C:/work/src/x3.js')
+  ], 'i-deny')
+  check('变更意图：next() 抛错（策略拒绝）不计数', byDenied.c === false, '开口 = ' + injections(byDenied.injected))
+
+  const byExcluded = await runShape([
+    editNative('C:/work/node_modules/pkg/a.js'),
+    editNative('C:/work/node_modules/pkg/b.js'),
+    editNative('C:/work/node_modules/pkg/c.js')
+  ], 'i-excl')
+  check('变更意图：excludePaths 对 edit-intent 同样生效（生成物不算盲改）', byExcluded.c === false, '开口 = ' + injections(byExcluded.injected))
+}
+
+// ── 81. 只读工具的 `ops_` 前缀同族必须与裸名同判
+//
+// 真机普查（294 session / 90 441 次 tool/call）：`ops_grep` 1 263 次、`ops_glob` 155 次
+// 全部落进 `class=other`，因为它们不在 READ_TOOLS 里，而 `grep`/`glob` 在。
+// 后果是同一个动作「直接调不算转向、包进 run_code 里反而算」—— 不能靠包一层才认账。
+//
+// 用 M 的输入当探针：注入后窗口内的动作若被认成转向，`s.futile` 会归零；
+// 连续两次不归零才落元闸门。changedWindow=0 让「同一个 step 之后立刻结算」，
+// 省掉构造长窗口的噪音。
+{
+  // 行为侧不看「有没有注入」，而看账本：`change` 行 = 被判成转向、`futile` 行 = 没转。
+  // changedWindow=0 让「注入后第一个动作」当步结算，形状短且判定确定。
+  const runWindow = async (toolName, id) => {
+    const logFile = join(tmpdir(), 'bd-sim-81-' + id + '.log')
+    try { unlinkSync(logFile) } catch {}
+    const ctx = makeCtx()
+    apply(ctx, { logFile, changedWindow: 0 })
+    const agent = { session: makeSession({ id }) }
+    const file = '/work/src/a.js'
+    const steps = [
+      [(s, c, st) => edit(file)(s, c, st)],
+      [(s, c, st) => edit(file)(s, c, st)],
+      [(s, c, st) => edit(file)(s, c, st)],
+      [], // 第 4 步 pre-step 落 A
+      [(s, c, st) => tool(id + '-p', toolName, { text: 'ok' })(s, c, st)],
+      // 第 5 步只是为了把窗口推过 atStep+0：没有它，窗口 0 的 pending 永远不会过期，
+      // 「不转向」那一支就永远算不出 futile（会假绿）。
+      [(s, c, st) => tool(id + '-q', toolName, { text: 'ok' })(s, c, st)]
+    ]
+    await runTurn(ctx, agent, { turn: 1, steps })
+    // `record()` 是 void 的 fire-and-forget（`appendFile` 异步），读账本前让出一次事件循环。
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+    try { unlinkSync(logFile) } catch {}
+    return {
+      injected: [],
+      change: (text.match(/ change /g) ?? []).length,
+      futile: (text.match(/ futile /g) ?? []).length
+    }
+  }
+
+  check(
+    '只读同族：ops_grep / ops_glob 都在 READ_TOOLS 里',
+    READ_TOOLS.has('ops_grep') && READ_TOOLS.has('ops_glob'),
+    'ops_grep=' + READ_TOOLS.has('ops_grep') + ' ops_glob=' + READ_TOOLS.has('ops_glob')
+  )
+  check('变更工具：delete 在 EDIT_TOOLS 里（面板不再把它显示成 other）', EDIT_TOOLS.has('delete'), 'delete=' + EDIT_TOOLS.has('delete'))
+
+  for (const toolName of ['ops_grep', 'ops_glob', 'grep']) {
+    const r = await runWindow(toolName, 'rw-' + toolName)
+    check(
+      '只读同族：注入后的 ' + toolName + ' 判成转向（change 有、futile 无）',
+      r.change === 1 && r.futile === 0,
+      'change=' + r.change + ' futile=' + r.futile
+    )
+  }
+
+  // 反例：真不转向的工具（job_output 既不是读文件也不是验证）必须记 futile。
+  const control = await runWindow('job_output', 'rw-control')
+  check(
+    '只读同族反例：job_output 不判转向（futile 有、change 无）',
+    control.change === 0 && control.futile === 1,
+    'change=' + control.change + ' futile=' + control.futile
+  )
+}
+// ── 82. SIG-5：行注释里的路径不是目标（`//` 与 URL 的两种形态）
+//
+// 旧行为：`at // see src/a.ts:12:3` 抽成 `// see src/a.ts` —— 目标键变成一个注释短语。
+// 后果不是「少一个目标」而是「同一个错换个注释就换身份」：B 的 episode 被拆散、
+// F 的错误族永远堆不到 3 种指纹。而 `https://` 本来抽不出（方向安全），
+// 所以这一条只修「把注释当路径」，不碰 URL。
+{
+  const commentCases = [
+    ['V8 栈帧后的行注释', 'Error: boom\n    at // see src/a.ts:12:3', ''],
+    ['括号里的注释前缀', 'Error: boom\n    at foo (//comment src/b.ts:3:1)', '']
+  ]
+  for (const [label, text, expected] of commentCases) {
+    check(`SIG-5：${label}不产出目标`, errorTargetOf(text) === expected, JSON.stringify(errorTargetOf(text)))
+  }
+  // 反向四条：正常的栈帧、tsc 的相对路径、URL 行旁边的真路径、注释行之后另起一行的路径
+  // 都必须原样抽出。只按「同一行、token 起点之前」判定注释，所以跨行的栈帧不受影响。
+  // 期望值写**原始大小写**，比较交给 samePath 按平台折叠（见文件头 CASE_INSENSITIVE）：
+  // 写死小写只会在 Windows 上过，posix/linux 变体里 errorTargetOf 不折叠 —— 直接红。
+  const kept = [
+    ['正常 V8 栈', 'Error: boom\n    at render (C:/work/src/a.js:12:9)', 'C:/work/src/a.js'],
+    ['tsc 相对路径', 'src/a.ts(12,9): error TS2322: Type string is not assignable', 'src/a.ts'],
+    ['URL 后面的真路径', 'src/a.py:10: note: See https://mypy.readthedocs.io/en/stable/x.html#y', 'src/a.py'],
+    ['// 之后另起一行的路径', 'Error: boom // context\n    at render (C:/work/src/b.js:9:2)', 'C:/work/src/b.js']
+  ]
+  for (const [label, text, expected] of kept) {
+    check(`SIG-5 反向：${label}仍然抽得出`, samePath(errorTargetOf(text), expected), JSON.stringify(errorTargetOf(text)))
+  }
+  // URL 本身不能被当成目标（过去也抽不出，这条是防止「剔注释」的实现顺手放行 scheme）。
+  check(
+    'SIG-5 反向：纯 URL 不产出目标',
+    errorTargetOf('see https://mypy.readthedocs.io/en/stable/x.html#y') === '',
+    JSON.stringify(errorTargetOf('see https://mypy.readthedocs.io/en/stable/x.html#y'))
+  )
+}
+// ── 83. 失败身份的四条出口（ALGO-REVIEW D2 / D3 / D7 / D9）
+//
+// 四个缺陷指向同一个病灶：失败的身份取决于「输出长成什么样」，而不是「哪条用例失败了」。
+// 后果不是「少识别一个失败」，而是同一份红输出在每轮之间换来换去地换身份 ——
+// O 永远等不到「旧失败回来」，P 的 shrunk / unchanged 双双失效，B 的 episode 被拆成 N 份。
+// 四条的修法各不相同，但判据是同一条：**认不出优于认错**（宁可返 FAILSET_OPAQUE 让 P/O
+// 保持原状，也不要造一个会随图案漂移的假身份）。
+{
+  const keyOf = (text) => failureSetKey(failureSetOf(text))
+  const short = 'FAILED tests/test_a.py::test_login - assert 500 == 200'
+
+  // D2：`FAILED path::case - message` 是 pytest short summary 的**清单行**，
+  // 它说的是「这一条失败了」。旧实现把它并进 AGGREGATE_LINE（结构白名单，命中即 continue），
+  // 于是 `pytest -q --tb=no` / `--tb=line` / `unittest -q` 的输出一条失败都认不出。
+  const single = failureSetOf(short)
+  check(
+    'D2：short summary 单行是一条失败（旧的聚合规则把它整条吃掉）',
+    single.size === 1 && !isOpaqueFailSet(single),
+    `size=${single.size} opaque=${isOpaqueFailSet(single)}`
+  )
+  const two = failureSetOf(short + '\nFAILED tests/test_a.py::test_logout - assert 1 == 2')
+  check('D2：两条清单行是两条失败（各自用例名进指纹）', two.size === 2, `size=${two.size}`)
+
+  // D2 的反向：清单行与详细失败块同时出现时，清单行只是重述。
+  // 这一条是 tally 独立档（不是 items 的并列条目）的**唯一**证据：
+  // 第一版把清单行并进 items，同一条失败被数成两条，五条既有用例一起红。
+  const detailed = [
+    'tests/test_a.py:10: in test_login',
+    '    assert 500 == 200',
+    'E       assert 500 == 200',
+    short
+  ].join('\n')
+  const both = failureSetOf(detailed)
+  check(
+    'D2 反向：详细块 + 清单行共存仍是一条失败（清单行不重复计数）',
+    both.size === 1 && !isOpaqueFailSet(both),
+    `size=${both.size} opaque=${isOpaqueFailSet(both)}`
+  )
+
+  // D3：进度行是**仪表**，不是诊断。旧正则要求文件名打头（`^\S+\s+`），
+  // 于是 verbose 形态认得出、quiet 形态（`..F.  [100%]`）认不出 —— 后者落进兜底分支，
+  // 同一失败因此有两个身份。百分比也一样：`[100%]` 与 `[ 45%]` 是同一个进度记号。
+  // 断言用「同一行清单 → 同一个 key」，比逐条比字符串更贴近下游用法（O/P 比的就是 key）。
+  const decorForms = [
+    ['verbose（路径打头）', 'tests/test_a.py F..                                                  [100%]'],
+    ['quiet（纯点串）', '..F.                                                                [100%]'],
+    ['前导空白', '   tests/test_a.py F..                                              [100%]'],
+    ['跑到一半的百分比', 'tests/test_a.py F..                                                  [ 45%]']
+  ]
+  const baseKey = keyOf(short)
+  const drift = decorForms
+    .map(([label, line]) => [label, keyOf(line + '\n' + short)])
+    .filter(([, key]) => key !== baseKey)
+    .map(([label, key]) => `${label} → ${key}`)
+  check(
+    'D3：四种进度图案不改变失败身份（旧版 quiet 形态落兜底分支换 key）',
+    drift.length === 0,
+    drift.length === 0 ? `4 项同 key=${baseKey}` : drift.join(' | ')
+  )
+
+  // D9：兜底条目不能留仪表。`E` 行（pytest 帧块内的诊断）走的是 items/loose 通道，
+  // 早期只把剥仪表放在兜底分支 ⇒ `assert 500 == 200   [ 45%]` 与 `[ 66%]` 是两个身份。
+  // 现在剥离放进 failureItemFingerprint，所有通道共用同一道闸。
+  const bare = keyOf('E       assert 500 == 200')
+  const decorated = [
+    ['[ 45%]', keyOf('E       assert 500 == 200   [ 45%]')],
+    ['[ 66%]', keyOf('E       assert 500 == 200   [ 66%]')]
+  ]
+  const decorDrift = decorated.filter(([, key]) => key !== bare).map(([label, key]) => `${label} → ${key}`)
+  check(
+    'D9：诊断消息行尾的百分比不改变身份（剥仪表对所有通道生效）',
+    decorDrift.length === 0,
+    decorDrift.length === 0 ? `同 key=${bare}` : decorDrift.join(' | ')
+  )
+  // 同一个失败换一条无关键表的行尾注（`(took 37ms)` 那种）仍要认出是同一类读数 ——
+  // 这条防的是「剥仪表剥过头」：只剥 `[ NN%]`，别把诊断内容也当仪表。
+  const notDecor = keyOf('E       assert 500 == 200   [ 12]')
+  check('D9 反向：方括号里不是百分比时不当仪表剥（内容被保留）', notDecor !== bare, `key=${notDecor}`)
+}
+
+// ── 83b. D7：没有退出码时，尾部认不出失败行也不能默认成功
+//
+// pwsh 不写 `[exit code: N]`（真机 128 条 exit 未知的测量里 96 条来自 pwsh），所以
+// 「exit 缺失 ⇒ 看尾部」是主路径而不是兜底。旧 tailLooksFailed 在同一批聚合规则下
+// 把 short summary 的清单行也跳过了 ⇒ 扫不到失败行 ⇒ `return false` ⇒ ok=true：
+// 一次失败的 pytest 被记成有效测量，blindWrites 洗回 0，C 下一轮还能再喊一次。
+//
+// 形状沿用组 77（3 次 ≠ 路径的编辑上膛 → 测量 → 3 次再上膛）：
+//   · 认成失败 → 第 4 步一条（C 不重新武装，blindWrites 干不到 3）
+//   · 误认成成功 → 第 4 与第 8 步各一条
+{
+  const runNoExit = async (text, id) => {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '' })
+    const agent = { session: makeSession({ id }) }
+    const steps = [
+      [(s, c) => edit('C:/work/src/d1.js')(s, c)],
+      [(s, c) => edit('C:/work/src/d2.js')(s, c)],
+      [(s, c) => edit('C:/work/src/d3.js')(s, c)],
+      [(s, c, st) => tool('m-' + id, 'ops_bash', { args: { command: 'pytest -q --tb=no', description: '跑测试' }, text, isError: false })(s, c, st)],
+      [(s, c) => edit('C:/work/src/d4.js')(s, c)],
+      [(s, c) => edit('C:/work/src/d5.js')(s, c)],
+      [(s, c) => edit('C:/work/src/d6.js')(s, c)],
+      []
+    ]
+    return runTurn(ctx, agent, { turn: 1, steps })
+  }
+  const shortOnly = 'FAILED tests/test_a.py::test_login - assert 500 == 200'
+  const red = await runNoExit(shortOnly, 'd7-red')
+  check(
+    'D7：无退出码的 short summary 判失败，不重新武装 C（只在第 4 步开口）',
+    injections(red) === 'step4',
+    `开口 = ${injections(red)}`
+  )
+  const green = await runNoExit('12 passed in 0.42s', 'd7-green')
+  check(
+    'D7 反向：无退出码的全绿输出照常重新武装 C（第 4 与第 8 步各一条）',
+    injections(green) === 'step4,step8',
+    `开口 = ${injections(green)}`
+  )
+}
 // ── 29. 导出形状
 check('导出 name', name === 'dsh-better-debug', name)
 const failed = results.filter((r) => !r.pass)
