@@ -75,7 +75,7 @@ Seven signals in three layers: the tactical layer detects **repeated actions**, 
 
 | Layer | Signal | Behavioural evidence | Default trigger |
 | --- | --- | --- | --- |
-| Tactical | **A** blind edits | `fs/write-intent` count per absolute path; cleared per directory when a measurement returns | 3 in a row |
+| Tactical | **A** blind edits | `fs/write\|edit\|delete-intent` count per absolute path; cleared per directory when a measurement returns | 3 in a row |
 | Tactical | **B** repeated error | episode count per `tool\|target\|fingerprint`, including `isError:false` measurement failures; a search records the current count as a baseline | 2nd time |
 | Tactical | **C** edit-then-write without verifying | blind writes since the last measurement (cross-file, step numbers irrelevant); arms at N, fires on the **next write** | 3 writes |
 | Strategy | **F** error family · *experimental* | distinct fingerprints and total count per `tool\|target`; a search immunises the fingerprints seen before it | 3 fingerprints and 4 hits |
@@ -254,7 +254,8 @@ O / P thresholds is equivalent to disabling them).
 - the delivery state only recognises a successful `present`; a plain-text final answer relies on the
   `stuck-gate` skill's self-check;
 - all state lives inside a turn, resets on `turn/start`, and is never persisted across turns;
-- no-op writes are not detected: `fs/write-intent` carries no content, so the plugin layer cannot see a diff;
+- no-op writes are not detected: the intent carries only a freshness token and no content. `tool/result.meta.diffs`
+  could flag an empty diff after the fact, but only 1 of 5327 real writes with diffs was a no-op;
 - P counts the failure surface as a set of failing items and requires the current set to be a proper subset
   of the previous one. Moving to a **different file** always counts as progress (fixing different files in
   parallel should not be called spinning), at the cost of staying silent on a genuine "fix A, push the error
@@ -459,7 +460,7 @@ logged; the gate is unaffected.
 ## Local verification
 
 ```bash
-node test/sim.mjs           # 345 cases: gate semantics, four runner corpora, portability
+node test/sim.mjs           # 379 cases: gate semantics, four runner corpora, portability
 node test/panel.mjs         # 100 cases: log parsing, aggregation, generations, instrumentation, admission fence
 node test/client.mjs        # 16 cases: client facade contract (inject declaration, slot registration)
 node scripts/judge-health.mjs test/fixtures/better-debug.sample.log   # criterion health check (sample log should pass)

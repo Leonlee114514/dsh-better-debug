@@ -66,7 +66,7 @@ inject session=… turn=1 step=19 signals=O inj=e7db4417 chars=235 tokens=204 fi
 
 | 层 | 信号 | 行为证据 | 默认触发 |
 | --- | --- | --- | --- |
-| 战术 | **A** 连续盲改 | 同一绝对路径的 `fs/write-intent` 计数，测量返回后按目录清零 | 连续 3 次 |
+| 战术 | **A** 连续盲改 | 同一绝对路径的 `fs/write\|edit\|delete-intent` 计数，测量返回后按目录清零 | 连续 3 次 |
 | 战术 | **B** 重复报错 | 同一 `工具\|目标\|错误指纹` 的 episode 计数，含 `isError:false` 的测量失败；搜索按当时计数记基线 | 第 2 次 |
 | 战术 | **C** 改后未验证又写入 | 自上次测量以来的盲改次数（跨文件、与步号无关），够 N 处则上膛，**再写一处**才触发 | 3 处 |
 | 方案 | **F** 错误族 · *实验性* | 同一 `工具\|目标` 上不同指纹的数量与总次数；换出新错之后搜索过才免疫 | 3 种指纹且共 4 次 |
@@ -225,7 +225,8 @@ M 的完整模板：
 - 测量判据是启发式正则，误判方向不对称：非测量当测量导致漏报，测量当非测量导致误报；
 - 交付态只认成功返回的 `present`，纯文本终稿由 `stuck-gate` 技能的自检兜底；
 - 全部状态活在 turn 内，`turn/start` 重置，不做跨 turn 持久化；
-- 不判定 no-op 写入：`fs/write-intent` 不含内容，插件层拿不到 diff；
+- 不判定 no-op 写入：intent 只带 freshness token、不含内容；`tool/result.meta.diffs` 事后能判「diff 为空」，
+  但真机 5327 次带 diffs 的写入里 no-op 只有 1 次，不值得为它加一条判据；
 - P 的「失败面」按失败条目集合数出来，收缩要求当前集合是上一轮的真子集。换到**别的文件**一律算
   进展（分头修不同文件不该被说成打转），代价是「在 A 里改、把错推到 B」这种真补丁链也说不出话；
 - F 需要能抽出路径。抽不出目标（纯文本报错、只有 `[exit code: 1]`）时只留 B 的记账，不进错误族；
@@ -411,7 +412,7 @@ suppress session=… reason=done
 ## 本地验证
 
 ```bash
-node test/sim.mjs           # 345 个用例：闸门语义、四套 runner 语料、可移植性
+node test/sim.mjs           # 379 个用例：闸门语义、四套 runner 语料、可移植性
 node test/panel.mjs         # 100 个用例：日志解析、聚合、世代判定、埋点、准入闸
 node test/client.mjs        # 16 个用例：客户端 facade 契约（inject 声明、座位注册）
 node scripts/judge-health.mjs test/fixtures/better-debug.sample.log   # 判据体检（样本日志应全 PASS）

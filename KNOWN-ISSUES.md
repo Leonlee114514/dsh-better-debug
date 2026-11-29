@@ -4,7 +4,7 @@
 > 这里每一条都经过实测或逐行核对，并带代码位置；写下来是为了让下一轮审查不再把它们当成新发现重捞一遍。
 >
 > - 对应版本：0.3.6（`package.json` 未提交工作区）
-> - 用例基线：sim 345/345、panel 100/100、client 16/16；`npm run verify` 1452 PASS / 0 FAIL
+> - 用例基线：sim 379/379（默认 / posix / linux 三套变体各一遍）、panel 100/100、client 16/16、slow 101/101；`npm run verify` 1554 PASS / 0 FAIL
 > - 相关文档：`README.md` 的「适用范围与边界」记录的是**设计上接受的边界**，本文件记录的是**实现上尚未修掉的问题**；`CODE-REVIEW.md` 是历次审查的原始记录，已关闭的条目不在本文件重复。
 
 ## 怎么用这份文件
@@ -39,20 +39,34 @@
 | TOOL-3 | `pack-check` 对不存在的路径静默跳过 | P2 | `scripts/pack-check.mjs:36` |
 | ENG-1 | `engines.dsh` 只有下界没有上界 | P2 | `package.json:55` |
 | ENG-2 | 多会话并发与 `session/disposed` 零覆盖 | P2 | `test/sim.mjs` |
-| ENG-3 | 用例数漂移（0.3.6 已改对，但无脚本校验） | P3 | `README.md:403` 等 |
-| SIG-1 | `state` 按 turn 重建，O/P/F 永远看不到跨 turn | P2 | `lib/index.js:2192` |
-| SIG-2 | `errorTargetOf` 抽不出 target，F 的错误族建不起来 | P2 | `lib/index.js:913` |
-| SIG-3 | 一条 FAIL 行被记成两条失败条目，P 的收缩判据失真 | P2 | `lib/index.js:1233` |
-| SIG-4 | `run_code` 里手写断言的测量不可见 | P3（刻意） | `lib/index.js:677-683` |
-| VAL-1 | C 的注入有 61.9% 落在末班车 | SIG | `lib/index.js:2859` |
+| ENG-3 | 用例数漂移（0.3.6 已改对，但无脚本校验） | P3 | `README.md:415` 等 |
+| SIG-1 | `state` 按 turn 重建，O/P/F 永远看不到跨 turn | P2 | `lib/index.js:2639` |
+| SIG-2 | `errorTargetOf` 抽不出 target，F 的错误族建不起来 | P2 | `lib/index.js:1124` |
+| SIG-3 | 一条 FAIL 行被记成两条失败条目，P 的收缩判据失真 | P2 | `lib/index.js:1612` |
+| SIG-4 | `run_code` 里手写断言的测量不可见 | P3（刻意） | `lib/index.js:696-703` |
+| SIG-5 | ~~`errorTargetOf` 把 `//` 注释与 URL 当路径~~（0.3.6 已关闭，见下方「已关闭」） | 已关闭 | `lib/index.js:1025` |
+| SIG-6 | 裸相对路径不落地（绝对路径形态已修，仅剩无 workdir 的相对路径） | P1/P2 | `lib/index.js:858` |
+| SIG-7 | `measureKey` 对无命令参数的测量塌成同一条 series | P2 | `lib/index.js:937` |
+| SIG-8 | `isMeasurement` 对 `run_code` 仍按整段文本匹配命令名 | P2 | `lib/index.js:689` |
+| SIG-9 | 单条超长行（>16 KB）的解析代价 | P2（现实中够不到） | `lib/index.js:1612` |
+| VAL-1 | C 的注入有 61.9% 落在末班车 | SIG | `lib/index.js:3361-3367` |
 | VAL-2 | B 的末班车比例更高（69.0%） | SIG | — |
-| VAL-3 | A 覆盖窄，且日志无 `dir=` 无法估误报率 | SIG | `lib/index.js:1758` |
+| VAL-3 | A 覆盖窄，且日志无 `dir=` 无法估误报率 | SIG | `lib/index.js:2252` |
 | VAL-4 | 「收工闸」受 pre-step 约束，做不了 | SIG（设计限制） | — |
-| TUNE-1 | `oscillationThreshold` 3→2 未验证 | 待验 | `lib/index.js:257` |
-| TUNE-2 | `patchChainThreshold` 3→2 未验证 | 待验 | `lib/index.js:259` |
-| TUNE-3 | `repeatFamilyThreshold` 4→3 未验证 | 待验 | `lib/index.js:254` |
+| TUNE-1 | `oscillationThreshold` 3→2 未验证 | 待验 | `lib/index.js:276` |
+| TUNE-2 | `patchChainThreshold` 3→2 未验证 | 待验 | `lib/index.js:278` |
+| TUNE-3 | `repeatFamilyThreshold` 4→3 未验证 | 待验 | `lib/index.js:273` |
 | IDEA-1 | C-3 跨 turn 升级未实现 | 提案 | — |
 | DOC-1 | ~~F 与 M 未标实验性~~（0.3.6 已关闭） | 已关闭 | `README.md:121` |
+| ALG-1 | ~~失败的测量被当成「验过了」，A 不重新武装~~（D5/D13，0.3.6 已关闭） | 已关闭 | `lib/index.js:2185、:2210` |
+| ALG-2 | ~~`fired.C` 被 F/P/O/M 顺手加满~~（D1，0.3.6 已关闭） | 已关闭 | `lib/index.js:3363` |
+| ALG-3 | ~~`fired.O` 全库零读取点~~（D10，0.3.6 已关闭） | 已关闭 | `lib/index.js:3461` |
+| ALG-4 | ~~C 的指纹恒为空，面板数不到次数~~（D14，0.3.6 已关闭） | 已关闭 | `lib/index.js:3156` |
+| ALG-5 | ~~`quiet` 把 M 一起静音~~（D15，0.3.6 已关闭） | 已关闭 | `lib/index.js:3259` |
+| ALG-6 | ~~pytest short summary 被 `AGGREGATE_LINE` 整条吃掉~~（D2，0.3.6 已关闭） | 已关闭 | `lib/index.js:1399` |
+| ALG-7 | ~~进度行方向判反，同一失败按图案换身份~~（D3，0.3.6 已关闭） | 已关闭 | `lib/index.js:1486` |
+| ALG-8 | ~~无退出码时扫不到失败行就默认成功~~（D7，0.3.6 已关闭） | 已关闭 | `lib/index.js:1589` |
+| ALG-9 | ~~兜底整段哈希把进度仪表写进指纹~~（D9，两侧都已关闭） | 已关闭 | `lib/index.js:1345` |
 
 ---
 
@@ -179,7 +193,7 @@ if (!existsSync(join(ROOT, clean))) continue
 ### ENG-2 多会话并发与 `session/disposed` 零覆盖 — P2
 
 实测 `grep`：`test/sim.mjs` 里 `disposed` 0 命中、`sessions.size` 0 命中。
-而 `lib/index.js:2607-2612` 的 `state.delete(session)` + `seen.delete(session.id)`
+而 `lib/index.js:3064-3069` 的 `state.delete(session)` + `seen.delete(session.id)`
 是唯一释放路径，写错就是内存泄漏或「卸载后还在注入」。
 
 **修法**：两条用例 ——
@@ -189,8 +203,9 @@ if (!existsSync(join(ROOT, clean))) continue
 
 ### ENG-3 用例数文档漂移 — 已关闭（0.3.6）
 
-发现时实测 sim **329**，而 `README.md:403`、`README.en.md:448`、`CHANGELOG.md:30` 与 :34
-写的是 325（P0 那轮新增的 4 条用例没同步）。0.3.6 已把这四处一并改成 329。
+发现时实测 sim **329**，而 `README.md:415`、`README.en.md:463`、`CHANGELOG.md:52` 与 :56
+写的是 325（P0 那轮新增的 4 条用例没同步）。0.3.6 已把这四处一并改成 329，
+后续 P1 又扩到 **379**（同四处已同步）。
 
 留在这里是因为**漂移机制还在**：用例数只写在文档里，没有脚本从 `test/*.mjs` 反算校验。
 下一轮加用例仍可能再次漂移。若要做，就在 `scripts/pack-check.mjs` 里加一条：
@@ -204,15 +219,15 @@ if (!existsSync(join(ROOT, clean))) continue
 
 ### SIG-1 `state` 按 turn 重建，O/P/F 永远看不到跨 turn — P2
 
-`lib/index.js:2192` 的 `const fresh = (turn) => ({ … })` 每个 turn 重建全部状态，
-`turn/end` 时 :2362 直接 `state.delete(session)`。其中：
+`lib/index.js:2639` 的 `const fresh = (turn) => ({ … })` 每个 turn 重建全部状态，
+`turn/end` 时 `lib/index.js:2810` 直接 `state.delete(session)`（`session/disposed` 走 `lib/index.js:3064-3069` 同一条路）。其中：
 
 | 字段 | 位置 | 语义上应该跨越 |
 |---|---|---|
-| `errorFamilies: new Map()` | :2272 | 整个会话（错误族是慢变量） |
-| `measureSeries: new Map()` | :2281 | 整个会话（O 判的是同一条回路反复翻转） |
-| `repairChain: 0` | :2283 | 整个会话（补丁链可以横跨几个 turn） |
-| `lastFailSet: new Set()` | :2287 | 上一次测量，不是本 turn 的上一次 |
+| `errorFamilies: new Map()` | `lib/index.js:2720` | 整个会话（错误族是慢变量） |
+| `measureSeries: new Map()` | `lib/index.js:2729` | 整个会话（O 判的是同一条回路反复翻转） |
+| `repairChain: 0` | `lib/index.js:2731` | 整个会话（补丁链可以横跨几个 turn） |
+| `lastFailSet: new Set()` | `lib/index.js:2735` | 上一次测量，不是本 turn 的上一次 |
 
 结果：**O / P / F 的语义是跨 turn 的，实现只在一个 turn 内看**。
 
@@ -231,13 +246,13 @@ A 9 / B 15 / C 48 / F 1 / O 0 / P 0 / M 10。
 全量数据里最长连续失败段只有 **4**。⇒ **降到 clamp 下限也救不活**，问题在记账层，不在阈值。
 
 **修法（0.4.0 级，60–100 行 + 测试）**：把 `measureSeries` / `repairChain` / `lastFailSet` /
-`errorFamilies` 搬到 session 级（`lib/index.js:2172` 附近新建 `sessionState`，
-:2362 的 `turn/end` 只清 turn 级字段），并补「跨 turn 累积」的用例。
+`errorFamilies` 搬到 session 级（在 `lib/index.js:2639` 的 `fresh()` 之外新建 `sessionState`，
+:2672 的 `turn/end` 只清 turn 级字段），并补「跨 turn 累积」的用例。
 
 ### SIG-2 `errorTargetOf` 抽不出 target，F 的错误族建不起来 — P2
 
-`lib/index.js:913` 的 `errorTargetOf(text)` 从报错文本里抽路径。收集端
-`lib/index.js:2550-2553` 组 `工具|目标|指纹`，:2576 的
+`lib/index.js:1124` 的 `errorTargetOf(text)` 从报错文本里抽路径。收集端
+`lib/index.js:3008-3024` 组 `工具|目标|指纹`，`lib/index.js:3033` 的
 `const familyKey = target.length > 0 ? 工具 + '|' + target : ''` —— **抽不出 target 就不进族**。
 
 实测抽不出的两个高频形态：
@@ -248,15 +263,15 @@ A 9 / B 15 / C 48 / F 1 / O 0 / P 0 / M 10。
 于是 F 在真实数据里只触发过 1 次，而且那次是跨错误计数凑出来的，不是真的「同一个目标在漂移」。
 **F 实际上一直由 B 在替代**（B 的 key 是 `工具|目标|指纹`，F 是 `工具|目标`）。
 
-**修法（约 30 行）**：:2548 的收集端补兜底 —— `args.path` / `args.file_path` / `args.command`
+**修法（约 30 行）**：`lib/index.js:3007` 的收集端补兜底 —— `args.path` / `args.file_path` / `args.command`
 里第一个像路径的 token。工具调用的参数比报错文本可靠得多。
 
 ### SIG-3 一条 FAIL 行被记成两条失败条目，P 的收缩判据失真 — P2
 
-`lib/index.js:1233` 的 `failureSetOf(text)` 从一个输出块里抽失败条目。
+`lib/index.js:1612` 的 `failureSetOf(text)` 从一个输出块里抽失败条目。
 jest 风格的输出会同时抽出「`test/sim.mjs`」与「`C:/x/test/sim.mjs:41:7`」两条
 （FAIL 行一条、栈帧里的 `at` 行一条）。于是同一份输出在不同次运行里给出不同的集合基数，
-P 的 `shrunk` / `unchanged`（`lib/index.js:1917`、:1935）永远判不出来 ——
+P 的 `shrunk` / `unchanged`（`lib/index.js:2364`、`:2362`）永远判不出来 ——
 收缩要求当前集合是上一轮的**真子集**，而集合本身不稳定。
 
 **修法**：`failureSetOf` 里对「同一 file:line 归属」的条目做归并，只保留首个；
@@ -264,13 +279,105 @@ P 的 `shrunk` / `unchanged`（`lib/index.js:1917`、:1935）永远判不出来 
 
 ### SIG-4 `run_code` 里手写断言的测量不可见 — P3（刻意的取舍）
 
-0.3.6 已让 `run_code` 进得了测量（`lib/index.js:662` 的 `classifyTool`、
+0.3.6 已让 `run_code` 进得了测量（`lib/index.js:672` 的 `classifyTool`、
 :677-683 的 `isMeasurement` 只认 `cfg.measureCommands`），但**故意不认** `measureIntent`：
-后者的默认正则（`lib/index.js:137`）含裸 `test|verify|measure|diagnos`，对整段 `code` 测
+后者的默认正则（`lib/index.js:156`）含裸 `test|verify|measure|diagnos`，对整段 `code` 测
 等于「注释里提到测试就算跑过测试」，会把 C 直接洗白。
 
 代价：`run_code` 里用 `node -e` 手写断言那一类不算测量。方向是「宁可漏认，也不误清」，
 与 README 里「测量判据双向不对称」那条边界一致。
+
+### SIG-5 `errorTargetOf` 把 `//` 注释与 URL 当路径 — 已关闭（0.3.6 未发布段）
+
+原文：`lib/index.js:1124` 的 `errorTargetOf(text)` 从报错文本里抽路径，内部走
+`lib/index.js:1034` 的 `matchSourceToken()`，对 `//` 前缀与 scheme 没有判断：
+
+| 输入 | 修复前 | 修复后 |
+|---|---|---|
+| `Error: boom\n    at // see src/a.ts:12:3` | `// see src/a.ts` | `""` |
+| `Error: boom\n    at foo (//comment src/b.ts:3:1)` | `//comment src/b.ts` | `""` |
+| `Error: fetch failed https://a.b/c.ts` | `""` | `""`（方向安全，未变） |
+
+第一行会让 B 与 F 的目标键变成一个**注释里的短语** —— 同一个报错换个注释就换了目标，
+episode 被拆散、F 的错误族永远堆不到 3 种指纹。
+
+**实际修法（比原计划改了地方）**：原计划是「抽 token 前剔掉 `//` 之后的行尾内容」，
+落地时发现真正的原因在候选生成器：`absolute` 正则的根相对分支 `\.{0,2}\/` 放行 `//context`，
+而它比同一段里真正的 `C:/work/src/b.js` **更靠左**（index 0 vs 10）—— 单纯过滤候选会让整段
+返回空串（实测 `'// context\nC:/work/src/b.js'` → `""`，真路径一起丢）。两处都改才对：
+
+1. `lib/index.js:1025` 新增 `inLineComment(text, index)`：只按「同一行、token 起点之前」判注释，
+   所以跨行的 V8 栈帧不受影响；`://` 里的 `//` 不算注释起点。
+2. `lib/index.js:1044` 的 `absolute` 正则加 `(?!\/\/)`，让 `//` 不进根相对分支；
+   否则注释过滤一杀就把后面的真路径一起杀掉。
+3. 裁决循环里对候选加 `if (inLineComment(raw, cand.index)) continue`。
+
+**回归用例**：`test/sim.mjs` 组 82，7 条（两条注释反例 + 四条反向 + 一条纯 URL）。
+反向断言必须用 `samePath()` 比较、期望值写**原始大小写**（`C:/work/src/a.js` 而不是
+`c:/work/src/a.js`）—— 大小写折叠是平台语义（`CASE_INSENSITIVE`），写死小写只在 Windows 上过，
+posix/linux 变体里 `errorTargetOf` 不折叠，直接红。这条踩过一次：单跑 `node test/sim.mjs` 370/370 全绿，
+`npm run verify` 里 368/370 两红，就是这两个期望值。
+### SIG-6 裸相对路径不落地，测量管辖范围为空 — P1/P2（形态相关）
+
+`lib/index.js:858` 的 `measureDirs` 对**没有 workdir** 的命令里出现的相对路径刻意不猜：
+
+| 调用 | 结果 | 说明 |
+|---|---|---|
+| `{command:'npm test -- src/a.test.js'}` | `[]` | 无法知道相对哪个目录 |
+| `{command:'npm test -- src/a.test.js', workdir:'C:/w'}` | `['c:/w']` | ✅ 0.3.6 起按 workdir 落地 |
+| `{code:"await tools.bash({command:'npm test -- src/a.test.js', workdir:'C:/w'})"}` | `['c:/w']` | ✅ γ 已覆盖 PTC 形态 |
+| `{command:'npm test -- C:/a.ts'}` | `['c:']` | ⚠️ 盘符根，靠 `BARE_DRIVE` 守卫只做精确匹配 |
+
+前两行是**设计取舍**（不猜 = 少清一层，误判方向安全）；第三行已修；第四行是 P0 修过的守卫，
+只在「真的只想清 C 盘根下的文件」时才有用 —— 实际上等价于 `cleared=0`。
+**残余问题只有一个**：命令里给绝对路径（`npm test -- C:/a.ts`）时管辖范围塌成盘符根，
+而 `BARE_DRIVE` 守卫让它精确匹配不到任何具体文件 ⇒ 该测量清不掉任何盲改。
+
+**修法（约 10 行）**：`dirOfMatch` 对「末段不含 `.` 且长度 ≤ 3」（即盘符根）的候选返回空，
+让 `dirs` 为空集而不是 `{'c:'}` —— 空集走 `dirs.size === 0` 分支，整轮清空（语义正确：命令里只有
+一个文件，无法知道改了哪些，按「不确定」处理反而更宽松）。
+
+### SIG-7 `measureKey` 对无命令参数的测量塌成同一条 series — P2
+
+`lib/index.js:937` 的 `measureKey(tool, args)` 依次读 `command` → `script_path` → `code`，都没有就返回
+`工具 + '|'`。实测：`measureKey('ops_write', {})` → `"ops_write|"`、
+`measureKey('ops_read_files', {path:'C:/work/src/a.ts'})` → `"ops_read_files|"`、
+`measureKey('lsp_diagnostics', {path:'C:/w/a.ts'})` → `"lsp_diagnostics|"`。
+
+后果：**同一个工具的所有读/诊断操作共享一条 O series**。O 判的是「同一条回路反复翻转」，
+于是「对 a.ts 跑诊断失败 → 对 b.ts 跑诊断成功」会被读成同一条回路的 `fail→ok`，翻转计数失真。
+实际影响有限（诊断类操作很少构成「验证回路」），但 `lsp_diagnostics` 是真测量工具，
+它在多文件项目里天天命中这条。
+
+**修法（约 5 行）**：补一档 `path` / `file_path` 回退，取 `dirOf` 之前的原始值（文件级而不是目录级 ——
+O 判的是同一条回路，同名目录不同文件不是同一条）。
+
+### SIG-8 `isMeasurement` 对 `run_code` 仍按整段文本匹配命令名 — P2
+
+`lib/index.js:696-703` 的 `isMeasurement` 在 `run_code` 分支只看 `cfg.measureCommands.test(code)`
+（`lib/index.js:133-153` 的 17 条交替，含裸 `jest` / `pytest` / `tsc` / `eslint` / `mypy`）。
+注释与字符串里出现工具名同样算测量（0.3.6 实测）：
+
+| code | 现在 | 应该 |
+|---|---|---|
+| `// 回头用 jest 跑一下这个用例` | 算测量 | 不算 |
+| `const p = 'node_modules/jest/bin/jest.js';` | 算测量 | 不算 |
+| `// TODO: tsc 太慢` | 算测量 | 不算 |
+| `await tools.bash({command:'npm test'})` | 算测量 ✅ | 算 |
+
+> 订正（0.3.6 复核）：本节早期版本还记了「`tools.bash({command:'npm test'})` 反向漏认」。
+> 实测不成立 —— `DEFAULT_MEASURE_COMMANDS` 的 `npm` 交替没有行首锚点，命令包在调用里照样命中。
+> 所以这里**只剩误认一个方向**，代价是 C 被洗白（注释里提到测试就当成测过了）。
+
+**修法（约 10 行）**：复用已有的 `stripCodeTrivia()`（`lib/index.js:807`，0.3.6 新增）
+先抹掉注释与字符串，再在剩余文本上匹配。`stripCodeTrivia` 是为 PTC 写入识别写的，函数已经在了；
+写入侧已用它消掉同类误报（见 CHANGELOG「PTC 写入识别把源码文本当写入」），测量侧还没接。
+
+### SIG-9 单条超长行（>16 KB）的解析代价 — P2（现实中够不到）
+
+`failureSetOf` 在无空行的单块输入上会退化：6400 行 / 605 KB 实测 **1279 ms**（`settle()` 里
+`frames.filter` 反复扫）。宿主对工具输出有 16 KB 截断，所以只有 `run_code` 的返回值能超过这个量级。
+现实影响接近 0，列在这里是为了说明「为什么不做流式解析」。
 
 ---
 
@@ -332,9 +439,9 @@ A 是**唯一开口早、留得住动作空间**的信号：注入 25 条、强�
 
 | ID | 键 | 现值 | 建议 | 位置 |
 |---|---|---|---|---|
-| TUNE-1 | `oscillationThreshold` | 3 | 2（clamp 下限） | `lib/index.js:257` |
-| TUNE-2 | `patchChainThreshold` | 3 | 2 | `lib/index.js:259` |
-| TUNE-3 | `repeatFamilyThreshold` | 4 | 3 | `lib/index.js:254` |
+| TUNE-1 | `oscillationThreshold` | 3 | 2（clamp 下限） | `lib/index.js:276` |
+| TUNE-2 | `patchChainThreshold` | 3 | 2 | `lib/index.js:278` |
+| TUNE-3 | `repeatFamilyThreshold` | 4 | 3 | `lib/index.js:273` |
 
 模拟已证明：**在 turn 级记账下，把 O/P 压到 clamp 下限仍然命中 0–1 次**（见 SIG-1 的表）。
 所以这三条的前置条件是 SIG-1 落地。
@@ -352,7 +459,7 @@ A 是**唯一开口早、留得住动作空间**的信号：注入 25 条、强�
 
 ### DOC-1 F 与 M 未标实验性 — 已关闭（0.3.6）
 
-原文：`README.md:121-132` 只把 **O 与 P** 标成了实验性（`README.en.md:132-142` 同），
+原文：`README.md:121-132` 只把 **O 与 P** 标成了实验性（`README.en.md:132-144` 同），
 但实测 F 只触发 1 次（且是凑出来的，见 SIG-2）、M 的建议人群口径也不稳
 （`futile >= 2` 的 10 个 turn 基线 30%，全量 92 turn 是 53.7%）。
 `web/index.html:451-462` 面板柱标题只标了 O/P。
@@ -361,6 +468,136 @@ A 是**唯一开口早、留得住动作空间**的信号：注入 25 条、强�
 改为「F / O / P 是实验性信号」并写清 F 的根因（SIG-2）；`web/index.html` 的 F 柱
 与 F 阈值行加「· 实验性」；`assets/stuck-gate/SKILL.md` 在「与插件的信号的关系」里
 补了三行说明。M 不改标记，改为在「适用范围与边界」里补一句统计基线不稳的告警。
+
+---
+
+## 六·补、ALGO-REVIEW 第一批（D1 / D5 / D10 / D14 / D15）— 已关闭（0.3.6 未发布段）
+
+这五条来自 `ALGO-REVIEW.md` 的 D1–D15 清单（15 条，本批处理 5 条）。它们都不是「算错了」，
+而是**节流判据与信号语义不一致**：状态被不该清的事件清掉、守卫被不该放行的事件放行、
+计数被不该计的信号计满。共同后果是同一信号在真实会话里静默失能，而单元测试全绿。
+
+### ALG-1 = D5/D13　失败的测量被当成「验过了」
+
+`lib/index.js:2210` 现在：`if (ok && (cleared > 0 || dirs.size === 0)) s.fired.A = 0`。
+
+旧口径两级错误：① 解除上膛的 `settled`（`lib/index.js:2185` 附近）与 `fired.A` 的重新武装都不看 `ok`，
+「改 3 处 → 跑一次红的测试 → 再改」只响一次 A；② 解除上膛把 `blindWrites` / `ptcWrites` 无条件清零，
+失败的测量把盲改计数洗白（这正是 D13）。
+
+**第一版修法把 `ok &&` 加到全流程，5 条既有用例红**：`A: 失败的测试仍是有效测量`、
+`P 反例：失败面在收缩（10→9→8→7）`、`P 反例：逐个修独立文件（换现场）`、P1-11、组 72。
+诊断是切太宽 —— A/P 的语义是「中间**没有任何测量**」，跑一次红的测试也算测过，
+`streakEdits` 必须照常清。最终拆成两个变量：
+
+- `touched`：实际删掉几条现场，**不看 ok**（清账依据）
+- `cleared`：**只在 ok 时**累加（重新武装依据）
+- 解除上膛：`if (settled || touched > 0)`；重新武装 A：`if (ok && (cleared > 0 || dirs.size === 0))`
+
+同步改了三条既有断言（它们是实现变更的验收点，改断言不等于放宽测试）：
+`test/sim.mjs` 的 P1-11 由 `hits.length === 2` 改 1（注释重写：该用例剩下的价值是证明 failSeq 照涨，见 30e）、
+30i 的 `fired.A === 0` 改 1、组 72 的 `fired.A === 0` 改 1（`streakEdits.size === 0` 仍成立）。
+
+### ALG-2 = D1　`fired.C` 被 F/P/O/M 顺手加满
+
+`lib/index.js:3363`：`if (signals.some((signal) => signal.kind !== 'C')) s.fired.C += 1`
+→ `if (signals.some((signal) => signal.kind === 'A' || signal.kind === 'B')) s.fired.C += 1`。
+一句错误族提醒（F）就把同现场的 C 记满，之后真正盲改时 C 再也开不了口。只有 A/B 和 C 讲同一个现场。
+
+### ALG-3 = D10　`fired.O` 全库零读取点
+
+O 的真实守卫是 `oscillatedSeries.announced`（push 时就地置 true），`fired.O` 没有任何读取点。
+`lib/index.js:2704` 的 `fired` 表删掉 `O: 0`；`lib/index.js:3461` 的累加循环加
+`if (signal.kind === 'O') continue`；`?? 0` 兜底保留给其它动态键。
+**注意**：当初补 `O: 0` 是为了防 NaN（缺键时 `+= 1` 得 NaN，而 `NaN < 1` 恒为 false ⇒ 永久失声），
+现在改成显式跳过，等价且不再留一个沉默的键。
+
+### ALG-4 = D14　C 的指纹恒为空
+
+`fingerprintOf` 的 C 分支由 `return ''` 改为返回 `C|<blindWrites 水位>`（拼上 `signal.n`，非有限数回落 0），
+用盲改水位当现场标识。不改判据，只让面板的「本会话第 N 次」对 C 可见。
+
+### ALG-5 = D15　`quiet` 把 M 一起静音
+
+`if (s.quiet) return decision` 由信号收集之前移到 M 块之后、通用幂等闸之前（现 `lib/index.js:3259`）。
+quiet 时仍不上膛、不发 A/B/C/F/O/P，只留 M —— M 说的不是「你没验证」（那是用户已明确拒绝的），
+而是「这条路已经失败 N 次」。
+
+### 文件头注释
+
+`lib/index.js:39-40` 去掉已不存在的「快速试」，并写明「除 M 之外整 turn 静音」。
+
+---
+## 六·补二、ALGO-REVIEW 第二批（D2 / D3 / D7 / D9）— 已关闭（0.3.6 未发布段）
+
+四条是同一个病灶的四个出口：**一条失败被读成「不是失败」，或被读成一个每轮都会变的新身份**。
+前者让测量结算得出 `ok = true`（第一批 D5/D13 洗白逻辑的数据源），后者让 F/O/P 三个集合类信号永远攒不满。
+统一改法原则：**「认不出」优于「认错」** —— 宁可返回 `FAILSET_OPAQUE` 让 P/O 什么都不动，
+也不造一个会随输出图案漂移的假身份。
+
+### ALG-6 = D2　pytest short summary 被整条吃掉
+
+`AGGREGATE_LINE`（现 `lib/index.js:1399`）原含 `|^(?:FAILED|ERROR)\s+\S+::`，本意滤掉清单行
+（`FAILED tests/test_a.py::test_login - assert 500 == 200`，它只是重述上面的详细块）。
+但 `pytest -q --tb=no` / `--tb=line` / `unittest -q` **只输出清单行**，于是唯一的失败证据被当噪声丢掉，
+`failureSetOf` 返回空集 ⇒ P 的 `shrunk` 判据读到「大幅收敛」⇒ 补丁链清零。
+
+改法：`AGGREGATE_LINE` 删掉这一段；新增 `TALLY_LINE`（`lib/index.js:1432`）只给 tail 判据用；
+`isShortSummaryLine()`（`lib/index.js:1435`）要求「TALLY 命中**且** `errorTargetOf()` 抽得出路径」才认，
+抽不出路径的照旧当噪声。
+
+**清单行与详细块重复计数**：第一版把清单行直接并进 `items`，完整 `=== FAILURES ===` 块里同一条失败立刻变两条，
+5 条既有用例当场转红（集合只含一条 / 用例名只折进指纹 / 两个连续失败 / 收缩子集）。
+改成独立的 `tally` 档，返回顺序 `items → loose → tally → 兜底整段哈希`：详细块在时用详细块，只有清单行时才用清单行。
+
+### ALG-7 = D3　进度行方向判反，同一失败按图案换身份
+
+`PYTEST_PROGRESS`（现 `lib/index.js:1486`）原为 `^\S+\s+(?:[.FEsxX]+|...)\s*\[\s*\d+%\]$`，要求**文件名在前**：
+verbose 形态 `tests/test_a.py F..  [100%]` 能认，quiet 形态 `..F.  [100%]`（pytest 默认）认不出 ⇒ verbose 被跳过、
+quiet 落兜底整段哈希 ⇒ 同一次失败五个身份（`1db905fa34549587` / `3fac68191e50018b` / `0becd7289005a00c` / `d8049cf0b9482cb8`）。
+
+改成 `^\s*(?:\S+\s+)?(?:[.FEsxX]+|...)\s*\[\s*\d+%\]$`：路径段可选、容忍前导空白、纯点串也认。
+实测四种形态（verbose / quiet / 前导空白 / `[ 45%]`）现在同 key `7ac9d87e2204160f`。
+
+### ALG-8 = D7　无退出码时扫不到失败行就默认成功
+
+δ 的口径是「没有退出码就看尾部」，而尾部扫描用 `isAggregateLine` 跳噪声 —— D2 没修时 short summary 整段被跳过，
+扫不到失败行 ⇒ `return false` ⇒ 判 `ok = true` ⇒ C 被重新武装。
+**真机上 pwsh 不写 `[exit code: N]`**：128 条 exit 未知的测量里 96 条来自 pwsh，这是主路径不是边角。
+
+改法（现 `lib/index.js:1589`）：`return hasFailureEvidence(text)` —— 扫不到可裁决行时**不默认成功**，
+有失败证据就判失败（最坏走 `FAILSET_OPAQUE`，让 P/O 保持原状）。循环内同时显式放行清单行（`const tally = TALLY_LINE.test(line)`）。
+
+### ALG-9 = D9　兜底整段哈希把进度仪表写进指纹（两侧）
+
+**第一侧（兜底分支）**：`failureSetOf` 最后的保底是「整段文本取哈希」，段里含 `[ 45%]` 这类仪表 ⇒ 跑到 66% 时同一条失败换身份。
+新增 `stripProgressDecor()`（现 `lib/index.js:1599`）：`trimEnd()` → 以 `]` 结尾才继续 → 取最后一个 `[` →
+校验 `/^\[\s*\d+\s*%\]$/` → 切掉；兜底分支改为 `core.push(stripProgressDecor(line))`（现 `lib/index.js:1867`）。
+
+**必须用 `trimEnd()` 而不是 `/\s+$/`**：后者在 4 万空格的单行上是 O(n²)，统一 verify 因此多出一红。
+CPU profile（1682 samples）里 95.9% 的采样停在 `RegExp: \s+$`；换成 `trimEnd()` 后 2 298 ms → 2.0 ms，
+规模曲线恢复线性（1 000→0.3 ms / 5 000→0.4 ms / 10 000→0.6 ms / 20 000→1.1 ms / 40 000→2.0 ms）。
+
+**第二侧（loose/items 通道）**：`E       assert 500 == 200   [ 45%]` 这种诊断行走的是
+`pending → settle → failureItemFingerprint`，根本不进兜底 —— 仪表照样留在指纹里（实测 `[ 45%]` / `[ 66%]` / 无仪表是三个 key）。
+把 `stripProgressDecor` 移到 `failureItemFingerprint` 内部、`stripPathAndLocator` 之前（现 `lib/index.js:1345`），
+所有通道共用一道闸。修后三者同 key `95272cc8df5f3370`。
+
+### 回归用例（`test/sim.mjs` 组 83 + 83b，8 条）
+
+| 用例 | 断言 | 实测 |
+|---|---|---|
+| D2：short summary 单行是一条失败 | `failureSetOf(单行清单).size` | 1 |
+| D2：两条清单行是两条失败 | `.size` | 2 |
+| D2 反向：详细块 + 清单行共存不重复计数 | `.size` 且取详细块那份 | 1，key `a6a2e2972d5a8f28` |
+| D3：四种进度图案不改变失败身份 | 四个 key 相同 | 同为 `7ac9d87e2204160f` |
+| D9：行尾百分比不改变身份 | 三个 key 相同 | 同为 `95272cc8df5f3370` |
+| D9 反向：方括号里不是百分比时不剥 | key 与裸文本相同 | `79bc4be8c4d868c3` |
+| D7：无退出码的 short summary 判失败 | 只在第 4 步开口 | `step4` |
+| D7 反向：无退出码的全绿输出照常重新武装 C | 第 4 与第 8 步各一条 | `step4,step8` |
+
+组 83b 复用组 77 的 `runNoExit` 形状（3 次 edit 不同路径 → 测量 → 3 次 edit → 空步）；
+`record()` 是 fire-and-forget 的 `appendFile`，读账本前必须 `await` 一个 30 ms 的 tick。
 
 ---
 
@@ -375,6 +612,7 @@ A 是**唯一开口早、留得住动作空间**的信号：注入 25 条、强�
 | 为了让 O/P 有数据而调阈值 | 不做 | 模拟已证明无效，见 SIG-1 |
 | 改 A 的判据扩覆盖 | 暂不做 | 日志无 `dir=` 字段，无法估误报率（VAL-3） |
 | 删掉 F | 不做 | 等 SIG-2 修完再评估；现在删等于把「错误漂移」这一面永久交给 B |
+| 加 no-op 写入判定（`meta.diffs` 为空就跳过计数） | 不做 | 真机 5327 次带 diffs 的写入里 no-op 只有 1 次（`write` 的 `operation:update` 318 条 0 no-op、`edit` 5009 条 1 no-op），收益接近 0；且 `fs/observed` 不能当写信号（`read` 同样发） |
 
 ---
 
