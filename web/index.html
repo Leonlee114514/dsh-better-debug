@@ -303,20 +303,20 @@
 
   <div class="section">
     <h2>方案层闸门（F / O / P / M）</h2>
-    <p class="hint">阈值来自最近一次 apply 行；无效注入来自 futile 行。这些数字只描述「闸门按配置怎么判」，不证明它判对了。</p>
+    <p class="hint">阈值来自最近一次 apply 行；无效注入来自 futile 行。</p>
     <div class="bars" id="advanced-bars"></div>
     <p class="hint" id="advanced-note"></p>
   </div>
 
   <div class="section">
     <h2>提示之后，模型第一个动作是什么</h2>
-    <p class="hint">描述量：只数「下一个动作落在哪一类」，不推断提示是否促成了它。</p>
+    <p class="hint">描述量：数「下一个动作落在哪一类」。</p>
     <div class="bars" id="outcome-bars"></div>
   </div>
 
   <div class="section">
     <h2>窗口内是否真的转去取得新事实</h2>
-    <p class="hint">只在注入后固定步数窗口内看，超窗不算。中位步数只从这些「真转向」里算。</p>
+    <p class="hint">在注入后固定步数窗口内看。中位步数只从这些「真转向」里算。</p>
     <div class="bars" id="turn-bars"></div>
     <p class="hint" id="turn-note"></p>
   </div>
@@ -335,9 +335,7 @@
   </div>
 
   <div class="foot">
-    <p><b>每个数字都能逐行数出来。</b>触发次数、覆盖会话、信号分布来自 <code>inject</code> 行；「提示后首个动作」来自紧接着的那条 <code>outcome</code> 行；窗口内转向来自 <code>change</code> 行；测量回路来自 <code>measure</code> 行（它是「有没有反馈回路」的直接证据，跟任何动作分类无关）。<span id="suppressed-note"></span></p>
-    <p><b>顶部那条红条只说「现在」。</b>它只数最后一次 <code>apply</code>（也就是最近一次加载）之后的失败行——那之前的关闭/挂载失败已经被这次加载取代，不代表当下状态，只在这里列个数。<span id="hist-note"></span></p>
-    <p><b>这些数字不证明什么。</b>「提示后首个动作」只说明提示之后模型做了什么，它不能证明提示促成了这个动作，更不能证明它发现了缺陷——要回答那个问题需要对照组或历史回放。面板也不估算「省掉了多少 token」：那要先假设模型本来会失败，属于编数。</p>
+    <p><b>每个数字都能逐行数出来。</b>触发次数、覆盖会话、信号分布来自 <code>inject</code> 行；「提示后首个动作」来自紧接着的那条 <code>outcome</code> 行；窗口内转向来自 <code>change</code> 行；测量回路来自 <code>measure</code> 行（它是「有没有反馈回路」的直接证据，跟任何动作分类无关）。<span id="suppressed-note"></span><span id="hist-note"></span></p>
   </div>
 
 <script>
