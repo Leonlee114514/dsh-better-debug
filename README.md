@@ -253,7 +253,7 @@ M 的完整模板：
 dsh plugin --profile web add dsh-better-debug
 
 # 指定版本
-dsh plugin --profile web add dsh-better-debug@0.3.6
+dsh plugin --profile web add dsh-better-debug@0.3.7
 ```
 
 本地 tarball（内容与 npm 包同源，由 `files` 白名单决定；相对路径按**当前工作目录**解析）：

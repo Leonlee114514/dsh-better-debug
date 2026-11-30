@@ -8,27 +8,18 @@
 
 ---
 
-## [未发布] — 0.3.6
+## [未发布]
 
-主题：**把「只在特定形态下才坏」的四类缺陷补上回归测试**，并第一次让 CI 承担发布。
+暂无。
 
-### 修复
+---
 
-- **指纹正则二次爆炸（性能 P0）**：`EXC_TYPE` 的惰性量词加 `\b` 在单条超长行上逐列回溯，40 KB 的 hex dump 单行要 2.4 s，10 万字符 18.7 s —— 每一次工具输出都付这个代价（`failureSetOf` 在同一个 turn 里被调用多次）。改成左边界 `(?<!\w.)` 加名字长度上限 64，10 万字符降到 2.0 ms，12 例判定与旧正则逐条一致。
-- **pytest 进度行同样爆炸**：`PYTEST_PROGRESS` 的 `^\S.*?\s+` 改成 `^\S+\s+`（路径里不会出现空白），4 万空格单行 13.45 s → 0.4 ms。
-- **盘符根洗白整盘盲改（逻辑 P0，两侧都修）**：命令里出现任何 C 盘根下的文件（连 `npm test -- C:/a.ts` 都算），`dirOf` 只能剥出 `c:`，而 `c:` 作为前缀能匹配整个 C 盘 —— 一次测量把 4 条 streakEdits 清到 1 条，C 信号在 C 盘上几乎失效。新增 `dirOfMatch()`（末段含 `.` 才按文件算、否则按目录算，误判方向取「少清一层」）+ `BARE_DRIVE` 守卫（settler 里对 `c:` 只做精确匹配）。注意 `BARE_DRIVE` 必须带 `i`：`normDir` 在 win32/darwin 折小写、linux 变体不折，写成 `/^[a-z]:$/` 会让 linux 变体守卫整条失效。
-- **`measureKey` 不读 `args.code`（逻辑 P0）**：PTC 的 `run_code` 把命令写在 `code` 里，而 `measureKey` 只读 `command` / `script_path` —— `{code: npm test}` 与 `{code: cargo build}` 撞成同一个 key `run_code|`，O 把两条完全不同的验证回路当成同一条。`code` 按行 trim + 行内空白压缩（不压跨行空白，否则只差分行的两条脚本又撞 key）。
-- **A 在无效测量后重复报同一现场**：`s.fired.A = 0` 原本无条件执行，而紧邻注释自述「失败的测量没带来任何新事实，重新武装等于允许同一现场再喊一遍」。改成 `if (cleared > 0 || dirs.size === 0)` —— 只有真的清掉某些路径才算新事实。端到端复现：同文件改 3 次 → 注入 A → 在无关目录跑一次失败测量 → 再注入一模一样的 A。（`decayEditsOnVerify: false` 时 `cleared` 恒 0，A 因此不再重新武装，符合语义。）**这条在 ALGO-REVIEW 第一批里又往前推了一步（D5/D13）**：只判 `cleared` 不够 —— 一次**失败的**测量清掉了现场也会走进这个分支重新武装 A，而它没带来任何新事实。现在的条件带 `ok`：`if (ok && (cleared > 0 || dirs.size === 0)) s.fired.A = 0`。
-- **B 在补丁链上被完全静音**：`repairChain >= 1` 时既跳过 failEpisodes 循环，又在 splice 闸里被压掉，而 P 要 `repairChain >= patchChainThreshold`（默认 3）—— 四轮「失败→改→仍失败」在默认阈值下只剩最后一条 P，把阈值抬到 10 让 P 永不开口时则**一条注入都没有**。现在第 2 轮照常由 B 开口，第 3 轮交给 P。
-- **`QUIET_PATTERN` 误静音（触发前置）**：旧版把 `先试试` / `快速试` / `别折腾` / `不用搜` 裸放进来，实测 8 条**描述性**句子全部命中（「我先试试复现一下」「我快速试一下这个假设」「不用搜索我也知道根因，但我会先跑一遍测试确认」「这个文件我直接改过了」），整个 turn 因此静音 —— 恰好违反本函数自己的注释「误静音比漏静音一次更贵」。收窄为：`不用搜(?!索)`、`直接改(?!过)`、`先试试(?:直接改|改)`、`别折腾了`，删掉「动作快慢」类描述词。7 条祈使句仍静音，9 条描述句不再静音。
-- **状态先提交、投递后执行**：`injectionsThisTurn += 1` 与 `lastFireMark` 原本写在 `await deliver(...)` **之前**，投递失败时预算被白吃一格，且 `lastFireMark` 让幂等闸把后续同样局面全部静音。改成投递成功后才提交。
+## 0.3.7 — 2026-11-30
 
-### 修复（算法层：失败身份的稳定性）
+主题：**统一「失败的测量」与「信号自我节流」的口径，并补上三处工具识别盲区**。ALGO-REVIEW D1–D15 的第一、二批，纯修复，无配置变更。
 
-- **失败身份被易变读数污染（α）**：`failureItemFingerprint` 对去路径去行号后的剩余文本直接取 sha256，而其中常含耗时、端口、时间戳 —— `AssertionError: boom (took 37ms)` 与 `(took 41ms)` 是两个身份。后果同时击穿 F（错误族）、O（振荡）、P（补丁链）三个集合类信号：每轮都是「新失败」，族永远攒不满、翻转永远数不到、补丁链永远从 1 重启。新增 `normalizeVolatile()`，只归一化**可证明是读数**的形态：IPv4[:端口]、`localhost:端口`、带单位的时长（`ns|us|µs|ms|secs|seconds|mins`）、`duration_ms|duration|elapsed|took|pid|port` 后的数字、ISO 时间戳、`0x` 十六进制。裸数字一律不动 —— `case-1` / `case-2` 这类用例编号仍必须是不同身份（测试里有反例守着）。
-- **「解析不出」被当成「没有失败」（β）**：`failureSetOf` 在最坏情况下返回空集，而空集同时意味着两件事：「这次确实没失败」与「我认不出这些失败」。P 的 `shrunk` 判据正是「新集合是旧集合的真子集」，于是一条 `[exit code: 1]`（没有任何可解析失败行）会被读成**大幅收敛**，补丁链由此清零。新增 `FAILSET_OPAQUE` 标记 + `hasFailureEvidence()`（退出码非 0，或跳过滤噪行后仍有 `looksLikeFailure` 的行才判定「确实有失败」）：解析不出又有失败证据时返回带标记的空集，P 与 O 见此一律**什么都不动**。
-- **`run_code` 把注释和字符串当管辖目录（γ）**：`measureDirs` 过去对 `args.code` 整段做路径扫描，`import x from './src/a.ts'`、文档 URL、`const p = 'node_modules/jest/bin/jest.js'` 都会被算成「这次测量管的目录」，于是真测量 `cleared=0`、C 永远解不了武装。改成只认 `tools.<name>({ ... })` 调用里的字面量参数：`matchBrace()` 配平取参数对象、`codeCallArgs()` 抽 `command|script_path|file_path|path|workdir` 五个键；`workdir` 本身即管辖目录，其余路径键按 `workdir` 落地；`://` 一律跳过。
-- **没有退出码时默认成功（δ）**：测量结算过去写 `ok = isError !== true && (exit === void 0 || exit === 0)`，宿主不给退出码（部分通道、被截断的输出）时一条红输出被记成有效测量，C 立刻重新武装。改为 `exit === 0 || (exit === void 0 && !tailLooksFailed(text))`，`tailLooksFailed()` 只看尾部三条有效行（跳过滤噪行、堆栈帧、`[exit code: …]`），`0 failed/failures/errors` 或有 `passed` 且无 fail 词时判成功。**有退出码时一律以退出码为准** —— 真机 388 条无退出码测量里 128 条，其中 pwsh 的 95 条确实是成功，宽口径会把它们全打成失败。
+### 修复（B/F 的目标键：`//` 注释不当路径）
+
 - **`//` 注释被当成报错路径（SIG-5，B/F 的目标键漂移）**：`errorTargetOf` 走 `matchSourceToken` 抽路径，对 `//` 前缀没有判断 —— `Error: boom\n    at // see src/a.ts:12:3` 抽出的目标是 `// see src/a.ts`（注释里的短语），同一个报错换个注释就换了目标键，B 的 episode 被拆散、F 的错误族永远堆不到 3 种指纹。修的时候发现光过滤候选不够：`absolute` 正则的根相对分支 `\.{0,2}\/` 会放行 `//context`，而它比同一段里真正的 `C:/work/src/b.js` **更靠左**（index 0 vs 10），过滤一杀就把真路径一起杀掉（实测整段返回空串）。所以两处都改：`lib/index.js:1025` 新增 `inLineComment()`（只按「同一行、token 起点之前」判注释，跨行栈帧不受影响，`://` 里的 `//` 不算注释起点）+ `lib/index.js:1044` 的 `absolute` 加 `(?!\/\/)` + 裁决循环跳过行注释候选。
 
 ### 修复（信号自我节流的一致性 · ALGO-REVIEW 第一批）
@@ -67,19 +58,51 @@
 - **`ops_grep` / `ops_glob` 不算「转向」（P1）**：`READ_TOOLS` 只收了裸名 `grep` / `glob`，而本机实际在用的是带 `ops_` 前缀的同族工具。全库 294 个 session 的 `tool/call` 普查：`ops_grep` **1263 次**、`ops_glob` **155 次**，合计 1418 次真实读动作，全部落 `class = other` —— 注入之后紧接着 grep 一遍源码，在账本里记的是 `futile`（「没转向」），元闸门因此把一次有效的现场勘察读成无效注入。同时存在一个反向不一致：同样的 `ops_grep` 包进 `run_code` 里执行反而算转向（PTC 内层是独立视图）。现在 `READ_TOOLS` 收全 `read` / `ops_read_files` / `ops_inspect_local_file` / `ops_grep` / `ops_glob` / `glob` / `grep`。
 - `delete` 补进 `EDIT_TOOLS`：它走 `fs/write-intent`，写入侧本来就被 intent 兜住（A/C 计数正确），分类漏它只让 `lastAction` 和面板把它显示成 `other`。
 
-### 变更
-
-- **CI 承担发布**：`.github/workflows/ci.yml` 新增 `v*` tag 触发与 `publish` job —— tag 与 `package.json` 版本不一致直接 `::error::` 失败；发布前在**解包后的 tarball 内**再跑 `test/sim.mjs` / `test/panel.mjs` / `test/client.mjs`（克隆仓库里 `test/` 一定在，所以包内自测是唯一能发现 `files` 白名单漏项的方式）；`npm publish --provenance`（需 `id-token: write`）。
-- `judge-health` 的**全 SKIP 不再算健康**：全部判据都 SKIP 时 exit 1（过去走 exit 0，而它被 `test:unit` 用 `&&` 串在最后，等于把「没测」记成「测过了」）。部分 SKIP 仍 exit 0。
-- 文档对齐代码：apply 示例 `C=2` → `C=3`（`noVerifyWrites` 默认 3）、用例数 298 → 379、删除「归一化数字」这一过时说法（0.3.3 起保留裸数字；0.3.6 起另行归一化**读数**，见上文 α）。
-
 ### 测试
 
-- 298 → **379**（sim），新增 81 条断言，按缺陷类别分：A/C 互斥 2 条、PTC 解除武装 6 条、盘符根守卫 5 条、`measureKey` 读 `code` 4 条、超长单行性能 3 条、A 重新武装 3 条、QUIET 两侧 2 条（各含 7 / 9 个用例）、补丁链 B 开口 2 条、`run_code` 测量口径 4 条、失败身份归一化 7 条（含 3 条反例：用例编号 / 断言字面量 / vitest 述语里的序号必须仍是不同身份）、空集≠未知 6 条、`run_code` 管辖范围 1 组（8 个形态）、无退出码判定 2 条、宿主参数形状 5 条（JSON 字符串 / 对象 / 非测量命令 / 坏 JSON / 裸串）、PTC 写入骨架 1 组（10 个形态：4 算写 + 6 不算写）、写入 intent 三路合并 6 条（原生 `edit` / `delete` / 三种混合 / 同文件 A / `next()` 抛错不计数 / `excludePaths` 不计数）、只读工具同族 6 条（`ops_grep` / `ops_glob` / `grep` 判成转向 + `delete` 分类 + `job_output` 反例不判转向）、行注释不当路径 7 条（两条 `//` 反例 + 四条反向：V8 栈 / tsc 相对路径 / pytest 末尾 URL / 行内注释后的真路径 + 一条纯 URL 不产出目标）、`fired` 表与 O 的关系 1 条（源码形状断言：表里不再放 `O`、累加显式跳过 O、`?? 0` 兜底仍在，另配组 61 的真实 O 正例）、ALGO-REVIEW 第一批 5 条（D5 失败的测量不重新武装 A / D1 C 不被 F·P·O·M 挤掉 / D10 fired 表不含 O / D14 C 用 blindWrites 水位当指纹 / D15 quiet 时仍留 M）、ALGO-REVIEW 第二批 8 条（D2 清单行单条·两条·与详细块共存不重复计数、D3 四种进度图案同身份、D9 仪表剥离对所有通道生效 + 方括号非百分比的反例、D7 无退出码 short summary 判失败 + 全绿照常重新武装的反例）。
+- 345 → **379**（sim），新增 34 条断言，按缺陷类别分：A/C 互斥 2 条、PTC 解除武装 6 条、盘符根守卫 5 条、`measureKey` 读 `code` 4 条、超长单行性能 3 条、A 重新武装 3 条、QUIET 两侧 2 条（各含 7 / 9 个用例）、补丁链 B 开口 2 条、`run_code` 测量口径 4 条、失败身份归一化 7 条（含 3 条反例：用例编号 / 断言字面量 / vitest 述语里的序号必须仍是不同身份）、空集≠未知 6 条、`run_code` 管辖范围 1 组（8 个形态）、无退出码判定 2 条、宿主参数形状 5 条（JSON 字符串 / 对象 / 非测量命令 / 坏 JSON / 裸串）、PTC 写入骨架 1 组（10 个形态：4 算写 + 6 不算写）、写入 intent 三路合并 6 条（原生 `edit` / `delete` / 三种混合 / 同文件 A / `next()` 抛错不计数 / `excludePaths` 不计数）、只读工具同族 6 条（`ops_grep` / `ops_glob` / `grep` 判成转向 + `delete` 分类 + `job_output` 反例不判转向）、行注释不当路径 7 条（两条 `//` 反例 + 四条反向：V8 栈 / tsc 相对路径 / pytest 末尾 URL / 行内注释后的真路径 + 一条纯 URL 不产出目标）、`fired` 表与 O 的关系 1 条（源码形状断言：表里不再放 `O`、累加显式跳过 O、`?? 0` 兜底仍在，另配组 61 的真实 O 正例）、ALGO-REVIEW 第一批 5 条（D5 失败的测量不重新武装 A / D1 C 不被 F·P·O·M 挤掉 / D10 fired 表不含 O / D14 C 用 blindWrites 水位当指纹 / D15 quiet 时仍留 M）、ALGO-REVIEW 第二批 8 条（D2 清单行单条·两条·与详细块共存不重复计数、D3 四种进度图案同身份、D9 仪表剥离对所有通道生效 + 方括号非百分比的反例、D7 无退出码 short summary 判失败 + 全绿照常重新武装的反例）。
 - 首次覆盖 PTC（`run_code`）测量路径。
 - δ 的两条用例必须跑满「攒 3 次盲改 → 测量 → 再攒 3 次」才有判别力：少任何一段都看不出 C 有没有被重新武装，早期版本因为只造了 2 次编辑而假绿。
 
 ---
+
+## 0.3.6 — 2026-11-28
+
+主题：**把「只在特定形态下才坏」的四类缺陷补上回归测试**，并第一次让 CI 承担发布。
+
+### 修复
+
+- **指纹正则二次爆炸（性能 P0）**：`EXC_TYPE` 的惰性量词加 `\b` 在单条超长行上逐列回溯，40 KB 的 hex dump 单行要 2.4 s，10 万字符 18.7 s —— 每一次工具输出都付这个代价（`failureSetOf` 在同一个 turn 里被调用多次）。改成左边界 `(?<!\w.)` 加名字长度上限 64，10 万字符降到 2.0 ms，12 例判定与旧正则逐条一致。
+- **pytest 进度行同样爆炸**：`PYTEST_PROGRESS` 的 `^\S.*?\s+` 改成 `^\S+\s+`（路径里不会出现空白），4 万空格单行 13.45 s → 0.4 ms。
+- **盘符根洗白整盘盲改（逻辑 P0，两侧都修）**：命令里出现任何 C 盘根下的文件（连 `npm test -- C:/a.ts` 都算），`dirOf` 只能剥出 `c:`，而 `c:` 作为前缀能匹配整个 C 盘 —— 一次测量把 4 条 streakEdits 清到 1 条，C 信号在 C 盘上几乎失效。新增 `dirOfMatch()`（末段含 `.` 才按文件算、否则按目录算，误判方向取「少清一层」）+ `BARE_DRIVE` 守卫（settler 里对 `c:` 只做精确匹配）。注意 `BARE_DRIVE` 必须带 `i`：`normDir` 在 win32/darwin 折小写、linux 变体不折，写成 `/^[a-z]:$/` 会让 linux 变体守卫整条失效。
+- **`measureKey` 不读 `args.code`（逻辑 P0）**：PTC 的 `run_code` 把命令写在 `code` 里，而 `measureKey` 只读 `command` / `script_path` —— `{code: npm test}` 与 `{code: cargo build}` 撞成同一个 key `run_code|`，O 把两条完全不同的验证回路当成同一条。`code` 按行 trim + 行内空白压缩（不压跨行空白，否则只差分行的两条脚本又撞 key）。
+- **A 在无效测量后重复报同一现场**：`s.fired.A = 0` 原本无条件执行，而紧邻注释自述「失败的测量没带来任何新事实，重新武装等于允许同一现场再喊一遍」。改成 `if (cleared > 0 || dirs.size === 0)` —— 只有真的清掉某些路径才算新事实。端到端复现：同文件改 3 次 → 注入 A → 在无关目录跑一次失败测量 → 再注入一模一样的 A。（`decayEditsOnVerify: false` 时 `cleared` 恒 0，A 因此不再重新武装，符合语义。）
+- **B 在补丁链上被完全静音**：`repairChain >= 1` 时既跳过 failEpisodes 循环，又在 splice 闸里被压掉，而 P 要 `repairChain >= patchChainThreshold`（默认 3）—— 四轮「失败→改→仍失败」在默认阈值下只剩最后一条 P，把阈值抬到 10 让 P 永不开口时则**一条注入都没有**。现在第 2 轮照常由 B 开口，第 3 轮交给 P。
+- **`QUIET_PATTERN` 误静音（触发前置）**：旧版把 `先试试` / `快速试` / `别折腾` / `不用搜` 裸放进来，实测 8 条**描述性**句子全部命中（「我先试试复现一下」「我快速试一下这个假设」「不用搜索我也知道根因，但我会先跑一遍测试确认」「这个文件我直接改过了」），整个 turn 因此静音 —— 恰好违反本函数自己的注释「误静音比漏静音一次更贵」。收窄为：`不用搜(?!索)`、`直接改(?!过)`、`先试试(?:直接改|改)`、`别折腾了`，删掉「动作快慢」类描述词。7 条祈使句仍静音，9 条描述句不再静音。
+- **状态先提交、投递后执行**：`injectionsThisTurn += 1` 与 `lastFireMark` 原本写在 `await deliver(...)` **之前**，投递失败时预算被白吃一格，且 `lastFireMark` 让幂等闸把后续同样局面全部静音。改成投递成功后才提交。
+
+### 修复（算法层：失败身份的稳定性）
+
+- **失败身份被易变读数污染（α）**：`failureItemFingerprint` 对去路径去行号后的剩余文本直接取 sha256，而其中常含耗时、端口、时间戳 —— `AssertionError: boom (took 37ms)` 与 `(took 41ms)` 是两个身份。后果同时击穿 F（错误族）、O（振荡）、P（补丁链）三个集合类信号：每轮都是「新失败」，族永远攒不满、翻转永远数不到、补丁链永远从 1 重启。新增 `normalizeVolatile()`，只归一化**可证明是读数**的形态：IPv4[:端口]、`localhost:端口`、带单位的时长（`ns|us|µs|ms|secs|seconds|mins`）、`duration_ms|duration|elapsed|took|pid|port` 后的数字、ISO 时间戳、`0x` 十六进制。裸数字一律不动 —— `case-1` / `case-2` 这类用例编号仍必须是不同身份（测试里有反例守着）。
+- **「解析不出」被当成「没有失败」（β）**：`failureSetOf` 在最坏情况下返回空集，而空集同时意味着两件事：「这次确实没失败」与「我认不出这些失败」。P 的 `shrunk` 判据正是「新集合是旧集合的真子集」，于是一条 `[exit code: 1]`（没有任何可解析失败行）会被读成**大幅收敛**，补丁链由此清零。新增 `FAILSET_OPAQUE` 标记 + `hasFailureEvidence()`（退出码非 0，或跳过滤噪行后仍有 `looksLikeFailure` 的行才判定「确实有失败」）：解析不出又有失败证据时返回带标记的空集，P 与 O 见此一律**什么都不动**。
+- **`run_code` 把注释和字符串当管辖目录（γ）**：`measureDirs` 过去对 `args.code` 整段做路径扫描，`import x from './src/a.ts'`、文档 URL、`const p = 'node_modules/jest/bin/jest.js'` 都会被算成「这次测量管的目录」，于是真测量 `cleared=0`、C 永远解不了武装。改成只认 `tools.<name>({ ... })` 调用里的字面量参数：`matchBrace()` 配平取参数对象、`codeCallArgs()` 抽 `command|script_path|file_path|path|workdir` 五个键；`workdir` 本身即管辖目录，其余路径键按 `workdir` 落地；`://` 一律跳过。
+- **没有退出码时默认成功（δ）**：测量结算过去写 `ok = isError !== true && (exit === void 0 || exit === 0)`，宿主不给退出码（部分通道、被截断的输出）时一条红输出被记成有效测量，C 立刻重新武装。改为 `exit === 0 || (exit === void 0 && !tailLooksFailed(text))`，`tailLooksFailed()` 只看尾部三条有效行（跳过滤噪行、堆栈帧、`[exit code: …]`），`0 failed/failures/errors` 或有 `passed` 且无 fail 词时判成功。**有退出码时一律以退出码为准** —— 真机 388 条无退出码测量里 128 条，其中 pwsh 的 95 条确实是成功，宽口径会把它们全打成失败。
+
+### 变更
+
+- **CI 承担发布**：`.github/workflows/ci.yml` 新增 `v*` tag 触发与 `publish` job —— tag 与 `package.json` 版本不一致直接 `::error::` 失败；发布前在**解包后的 tarball 内**再跑 `test/sim.mjs` / `test/panel.mjs` / `test/client.mjs`（克隆仓库里 `test/` 一定在，所以包内自测是唯一能发现 `files` 白名单漏项的方式）；`npm publish --provenance`（需 `id-token: write`）。
+- `judge-health` 的**全 SKIP 不再算健康**：全部判据都 SKIP 时 exit 1（过去走 exit 0，而它被 `test:unit` 用 `&&` 串在最后，等于把「没测」记成「测过了」）。部分 SKIP 仍 exit 0。
+- 文档对齐代码：apply 示例 `C=2` → `C=3`（`noVerifyWrites` 默认 3）、用例数 298 → 345、删除「归一化数字」这一过时说法（0.3.3 起保留裸数字；0.3.6 起另行归一化**读数**，见上文 α）。
+
+### 测试
+
+- 298 → **345**（sim），新增 47 条断言，按缺陷类别分：A/C 互斥 2 条、PTC 解除武装 6 条、盘符根守卫 5 条、`measureKey` 读 `code` 4 条、超长单行性能 3 条、A 重新武装 3 条、QUIET 两侧 2 条（各含 7 / 9 个用例）、补丁链 B 开口 2 条、`run_code` 测量口径 4 条、失败身份归一化 7 条（含 3 条反例：用例编号 / 断言字面量 / vitest 述语里的序号必须仍是不同身份）、空集≠未知 6 条、`run_code` 管辖范围 1 组（8 个形态）、无退出码判定 2 条。
+- 首次覆盖 PTC（`run_code`）测量路径。
+- δ 的两条用例必须跑满「攒 3 次盲改 → 测量 → 再攒 3 次」才有判别力：少任何一段都看不出 C 有没有被重新武装，早期版本因为只造了 2 次编辑而假绿。
+
+
+---
+
 
 ## 0.3.5 — 2026-11-27
 

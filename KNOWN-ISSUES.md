@@ -3,7 +3,7 @@
 > 本文件记录 **当前版本里已知但尚未解决** 的问题，按「影响面 × 可观察性」分级。
 > 这里每一条都经过实测或逐行核对，并带代码位置；写下来是为了让下一轮审查不再把它们当成新发现重捞一遍。
 >
-> - 对应版本：0.3.6（`package.json` 未提交工作区）
+> - 对应版本：0.3.7（`package.json` 与 tag `v0.3.7` 一致）
 > - 用例基线：sim 379/379（默认 / posix / linux 三套变体各一遍）、panel 100/100、client 16/16、slow 101/101；`npm run verify` 1554 PASS / 0 FAIL
 > - 相关文档：`README.md` 的「适用范围与边界」记录的是**设计上接受的边界**，本文件记录的是**实现上尚未修掉的问题**；`CODE-REVIEW.md` 是历次审查的原始记录，已关闭的条目不在本文件重复。
 
@@ -44,7 +44,7 @@
 | SIG-2 | `errorTargetOf` 抽不出 target，F 的错误族建不起来 | P2 | `lib/index.js:1124` |
 | SIG-3 | 一条 FAIL 行被记成两条失败条目，P 的收缩判据失真 | P2 | `lib/index.js:1612` |
 | SIG-4 | `run_code` 里手写断言的测量不可见 | P3（刻意） | `lib/index.js:696-703` |
-| SIG-5 | ~~`errorTargetOf` 把 `//` 注释与 URL 当路径~~（0.3.6 已关闭，见下方「已关闭」） | 已关闭 | `lib/index.js:1025` |
+| SIG-5 | ~~`errorTargetOf` 把 `//` 注释与 URL 当路径~~（0.3.7 已关闭，见下方「已关闭」） | 已关闭 | `lib/index.js:1025` |
 | SIG-6 | 裸相对路径不落地（绝对路径形态已修，仅剩无 workdir 的相对路径） | P1/P2 | `lib/index.js:858` |
 | SIG-7 | `measureKey` 对无命令参数的测量塌成同一条 series | P2 | `lib/index.js:937` |
 | SIG-8 | `isMeasurement` 对 `run_code` 仍按整段文本匹配命令名 | P2 | `lib/index.js:689` |
@@ -57,15 +57,15 @@
 | TUNE-2 | `patchChainThreshold` 3→2 未验证 | 待验 | `lib/index.js:278` |
 | TUNE-3 | `repeatFamilyThreshold` 4→3 未验证 | 待验 | `lib/index.js:273` |
 | IDEA-1 | C-3 跨 turn 升级未实现 | 提案 | — |
-| DOC-1 | ~~F 与 M 未标实验性~~（0.3.6 已关闭） | 已关闭 | `README.md:121` |
-| ALG-1 | ~~失败的测量被当成「验过了」，A 不重新武装~~（D5/D13，0.3.6 已关闭） | 已关闭 | `lib/index.js:2185、:2210` |
-| ALG-2 | ~~`fired.C` 被 F/P/O/M 顺手加满~~（D1，0.3.6 已关闭） | 已关闭 | `lib/index.js:3363` |
-| ALG-3 | ~~`fired.O` 全库零读取点~~（D10，0.3.6 已关闭） | 已关闭 | `lib/index.js:3461` |
-| ALG-4 | ~~C 的指纹恒为空，面板数不到次数~~（D14，0.3.6 已关闭） | 已关闭 | `lib/index.js:3156` |
-| ALG-5 | ~~`quiet` 把 M 一起静音~~（D15，0.3.6 已关闭） | 已关闭 | `lib/index.js:3259` |
-| ALG-6 | ~~pytest short summary 被 `AGGREGATE_LINE` 整条吃掉~~（D2，0.3.6 已关闭） | 已关闭 | `lib/index.js:1399` |
-| ALG-7 | ~~进度行方向判反，同一失败按图案换身份~~（D3，0.3.6 已关闭） | 已关闭 | `lib/index.js:1486` |
-| ALG-8 | ~~无退出码时扫不到失败行就默认成功~~（D7，0.3.6 已关闭） | 已关闭 | `lib/index.js:1589` |
+| DOC-1 | ~~F 与 M 未标实验性~~（0.3.7 已关闭） | 已关闭 | `README.md:121` |
+| ALG-1 | ~~失败的测量被当成「验过了」，A 不重新武装~~（D5/D13，0.3.7 已关闭） | 已关闭 | `lib/index.js:2185、:2210` |
+| ALG-2 | ~~`fired.C` 被 F/P/O/M 顺手加满~~（D1，0.3.7 已关闭） | 已关闭 | `lib/index.js:3363` |
+| ALG-3 | ~~`fired.O` 全库零读取点~~（D10，0.3.7 已关闭） | 已关闭 | `lib/index.js:3461` |
+| ALG-4 | ~~C 的指纹恒为空，面板数不到次数~~（D14，0.3.7 已关闭） | 已关闭 | `lib/index.js:3156` |
+| ALG-5 | ~~`quiet` 把 M 一起静音~~（D15，0.3.7 已关闭） | 已关闭 | `lib/index.js:3259` |
+| ALG-6 | ~~pytest short summary 被 `AGGREGATE_LINE` 整条吃掉~~（D2，0.3.7 已关闭） | 已关闭 | `lib/index.js:1399` |
+| ALG-7 | ~~进度行方向判反，同一失败按图案换身份~~（D3，0.3.7 已关闭） | 已关闭 | `lib/index.js:1486` |
+| ALG-8 | ~~无退出码时扫不到失败行就默认成功~~（D7，0.3.7 已关闭） | 已关闭 | `lib/index.js:1589` |
 | ALG-9 | ~~兜底整段哈希把进度仪表写进指纹~~（D9，两侧都已关闭） | 已关闭 | `lib/index.js:1345` |
 
 ---
@@ -287,7 +287,7 @@ P 的 `shrunk` / `unchanged`（`lib/index.js:2364`、`:2362`）永远判不出�
 代价：`run_code` 里用 `node -e` 手写断言那一类不算测量。方向是「宁可漏认，也不误清」，
 与 README 里「测量判据双向不对称」那条边界一致。
 
-### SIG-5 `errorTargetOf` 把 `//` 注释与 URL 当路径 — 已关闭（0.3.6 未发布段）
+### SIG-5 `errorTargetOf` 把 `//` 注释与 URL 当路径 — 已关闭（0.3.7）
 
 原文：`lib/index.js:1124` 的 `errorTargetOf(text)` 从报错文本里抽路径，内部走
 `lib/index.js:1034` 的 `matchSourceToken()`，对 `//` 前缀与 scheme 没有判断：
@@ -471,7 +471,7 @@ A 是**唯一开口早、留得住动作空间**的信号：注入 25 条、强�
 
 ---
 
-## 六·补、ALGO-REVIEW 第一批（D1 / D5 / D10 / D14 / D15）— 已关闭（0.3.6 未发布段）
+## 六·补、ALGO-REVIEW 第一批（D1 / D5 / D10 / D14 / D15）— 已关闭（0.3.7）
 
 这五条来自 `ALGO-REVIEW.md` 的 D1–D15 清单（15 条，本批处理 5 条）。它们都不是「算错了」，
 而是**节流判据与信号语义不一致**：状态被不该清的事件清掉、守卫被不该放行的事件放行、
@@ -528,7 +528,7 @@ quiet 时仍不上膛、不发 A/B/C/F/O/P，只留 M —— M 说的不是「�
 `lib/index.js:39-40` 去掉已不存在的「快速试」，并写明「除 M 之外整 turn 静音」。
 
 ---
-## 六·补二、ALGO-REVIEW 第二批（D2 / D3 / D7 / D9）— 已关闭（0.3.6 未发布段）
+## 六·补二、ALGO-REVIEW 第二批（D2 / D3 / D7 / D9）— 已关闭（0.3.7）
 
 四条是同一个病灶的四个出口：**一条失败被读成「不是失败」，或被读成一个每轮都会变的新身份**。
 前者让测量结算得出 `ok = true`（第一批 D5/D13 洗白逻辑的数据源），后者让 F/O/P 三个集合类信号永远攒不满。
