@@ -70,9 +70,9 @@ inject session=… turn=1 step=19 signals=O inj=e7db4417 chars=235 tokens=204 fi
 
 | 层 | 信号 | 行为证据 | 默认触发 |
 | --- | --- | --- | --- |
-| 战术 | **A** 连续盲改 | 同一绝对路径的 `fs/write\|edit\|delete-intent` 计数，测量返回后按目录清零 | 连续 3 次 |
+| 战术 | **A** 连续盲改 | 同一绝对路径的 `fs/write\|edit\|delete-intent` 计数，测量返回后按目录清零 | 连续 4 次 |
 | 战术 | **B** 重复报错 | 同一 `工具\|目标\|错误指纹` 的 episode 计数，含 `isError:false` 的测量失败；搜索按当时计数记基线 | 第 2 次 |
-| 战术 | **C** 改后未验证又写入 | 自上次测量以来的盲改次数（跨文件、与步号无关），够 N 处则上膛，**再写一处**才触发 | 3 处 |
+| 战术 | **C** 改后未验证又写入 | 自上次测量以来的盲改次数（跨文件、与步号无关），够 N 处则上膛，**再写一处**才触发 | 4 处 |
 | 方案 | **F** 错误族 · *实验性* | 同一 `工具\|目标` 上不同指纹的数量与总次数；换出新错之后搜索过才免疫 | 3 种指纹且共 4 次 |
 | 方案 | **O** 验证振荡 · *实验性* | 同一回路中**绿过的失败条目复发**，且两次结果之间有写入 | 第 3 次翻转 |
 | 方案 | **P** 补丁链 · *实验性* | 连续「测量失败 → 写入 → 仍失败」且**失败面没有收缩** | 连续 3 轮 |
@@ -257,7 +257,7 @@ M 的完整模板：
 dsh plugin --profile web add dsh-better-debug
 
 # 指定版本
-dsh plugin --profile web add dsh-better-debug@0.3.7
+dsh plugin --profile web add dsh-better-debug@0.3.8
 ```
 
 本地 tarball（内容与 npm 包同源，由 `files` 白名单决定；相对路径按**当前工作目录**解析）：
@@ -324,9 +324,9 @@ profile 的 patch 里。
   name: dsh-better-debug
   config:
     enabled: true
-    repeatEditThreshold: 3        # A：同一文件连续改几次算盲改（2–20）
+    repeatEditThreshold: 4        # A：同一文件连续改几次算盲改（2–20）
     repeatErrorThreshold: 2       # B：同一 episode 错几次算打转（2–20）
-    noVerifyWrites: 3             # C：盲改几处还没测量才上膛（1–20）
+    noVerifyWrites: 4             # C：盲改几处还没测量才上膛（1–20）
     maxInjectsPerTurn: 3          # 单轮普通提醒预算（1–10，M 不受限）
     changedWindow: 6              # 注入后的转向观察窗口（1–30 步）
     repeatFamilyThreshold: 4      # F：错误族累计次数（3–20）
@@ -368,7 +368,7 @@ profile 的 patch 里。
 加载成功必有一行：
 
 ```
-apply pid=… logFile=… A=3 B=2 C=3 budget=3 window=6 panel=true F=4/3 O=3 P=3 M=2/1 logMax=2097152 logKeep=2
+apply pid=… logFile=… A=4 B=2 C=4 budget=3 window=6 panel=true F=4/3 O=3 P=3 M=2/1 logMax=2097152 logKeep=2
 ```
 
 **没有 `apply` 行即未挂载。** 其余行型：
@@ -379,7 +379,7 @@ outcome  session=… inj=… after=A first=ops_bash class=verify steps=1 before=
 measure  session=… tool=ops_bash ok=false exit=1 cleared=1
 change   session=… inj=… after=A tool=ops_bash class=verify steps=1
 futile   session=… inj=… after=A count=1 window=6
-arm      session=… turn=… writes=3
+arm      session=… turn=… writes=4
 suppress session=… reason=done
 ```
 
@@ -416,7 +416,7 @@ suppress session=… reason=done
 ## 本地验证
 
 ```bash
-node test/sim.mjs           # 379 个用例：闸门语义、四套 runner 语料、可移植性
+node test/sim.mjs           # 382 个用例：闸门语义、四套 runner 语料、可移植性
 node test/panel.mjs         # 100 个用例：日志解析、聚合、世代判定、埋点、准入闸
 node test/client.mjs        # 16 个用例：客户端 facade 契约（inject 声明、座位注册）
 node scripts/judge-health.mjs test/fixtures/better-debug.sample.log   # 判据体检（样本日志应全 PASS）

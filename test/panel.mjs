@@ -324,29 +324,29 @@ function check(label, pass, detail) {
   const agent = { session, status: 'running' }
 
   await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
-  // 三步都改同一个文件 → 第 4 步 pre-step 命中 A
+  // 改同一个文件 4 次 → 第 5 步 pre-step 命中 A（默认 repeatEditThreshold=4）
   let injectedAt = 0
-  for (let step = 1; step <= 4; step += 1) {
+  for (let step = 1; step <= 5; step += 1) {
     const decision = await ctx.emitWaterfall(
       'agent/pre-step',
       { agent, turn: 1, step, signal: { aborted: false } },
       () => ({ kind: 'enter', messages: [] })
     )
     if (decision.messages.some((m) => m.source?.kind === 'dsh-better-debug')) injectedAt = step
-    if (step <= 3) {
+    if (step <= 4) {
       await ctx.emitWaterfall('fs/write-intent', 'C:/work/src/a.js', { agent: { session } }, () => ({ ok: true }))
     }
   }
   // 注入后：一次真测量（命令命中判据）+ 它的结果
   await ctx.emitPlain('session/event', session, {
     type: 'tool/call',
-    data: { turn: 1, step: 5, callId: 'c1', name: 'ops_bash', arguments: { command: 'npm test' } }
+    data: { turn: 1, step: 6, callId: 'c1', name: 'ops_bash', arguments: { command: 'npm test' } }
   })
   await ctx.emitPlain('session/event', session, {
     type: 'tool/result',
     data: {
       turn: 1,
-      step: 5,
+      step: 6,
       message: {
         id: 'm-c1',
         role: 'tool',
@@ -385,7 +385,7 @@ function check(label, pass, detail) {
       // 上一动作是「写入」本身（走 fs/write-intent，没有对应的 tool/call），
       // 不能变成 '-' —— 否则面板没法说「从改转到了测」。
       outcome.before === 'write' &&
-      outcome.steps === 5 - injectedAt,
+      outcome.steps === 6 - injectedAt,
     outcome ? `${outcome.cls}/${outcome.first} steps=${outcome.steps} before=${outcome.before}` : 'no outcome line'
   )
   check(
@@ -395,7 +395,7 @@ function check(label, pass, detail) {
   )
   check(
     '埋点：窗口内转向写出 change 行',
-    change !== void 0 && change.after === 'A' && change.tool === 'ops_bash' && change.steps === 5 - injectedAt,
+    change !== void 0 && change.after === 'A' && change.tool === 'ops_bash' && change.steps === 6 - injectedAt,
     change ? `${change.tool} steps=${change.steps}` : 'no change line'
   )
   const a = aggregate(records, { logFile, exists: true, bytes: text.length })

@@ -247,7 +247,7 @@ const injections = (injected) =>
 // ── 1. A 信号：同一文件改 3 次，第 4 步注入
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/a.js'
   const steps = [[(s, c) => edit(P)(s, c)], [(s, c) => edit(P)(s, c)], [(s, c) => edit(P)(s, c)], [], []]
@@ -259,7 +259,7 @@ const injections = (injected) =>
 // ── 2. A 反例：改 2 次不响
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/a.js'
   const steps = [[(s, c) => edit(P)(s, c)], [(s, c) => edit(P)(s, c)], [], []]
@@ -271,7 +271,7 @@ const injections = (injected) =>
 //    旧实现把 `ops_bash` 一律当验证，`ls` 就把盲改计数洗白了 → 漏报。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/ls.js'
   const steps = [
@@ -289,7 +289,7 @@ const injections = (injected) =>
 // ── 4. 反例：真测量夹在中间 → 不响（有回路的收敛不算打转）
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/converge.js'
   const steps = [
@@ -306,7 +306,7 @@ const injections = (injected) =>
 //    失败的测试给了新事实（错在哪一行），它仍然是有效测量。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/failfast.js'
   const steps = [
@@ -323,7 +323,7 @@ const injections = (injected) =>
 // ── 6. 「发起调用」不等于「测量完成」：只 call 不 result，不能清零
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/noreturn.js'
   const steps = [
@@ -346,7 +346,7 @@ const injections = (injected) =>
 // ── 7. 评审第 7 条：无关目录的测量不清空目标文件的盲改状态
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/target.js'
   const steps = [
@@ -364,7 +364,7 @@ const injections = (injected) =>
 // ── 8. 生成物 / 锁文件不计入盲改
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const L = 'C:/work/package-lock.json'
   const steps = [
@@ -385,7 +385,7 @@ const injections = (injected) =>
 // 行号在正文里时就该分开（见组 66 的反例与组 65 的正例）。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const steps = [
     [(s, c, st) => fail('c1', "Error: ENOENT: no such file or directory, open 'C:/work/a.js:42:5'")(s, c, st)],
@@ -400,7 +400,7 @@ const injections = (injected) =>
 // ── 10. 评审第 3 条：两个不同文件各错一次 ENOENT → 不触发 B
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const steps = [
     [(s, c, st) => fail('c1', "Error: ENOENT: no such file or directory, open 'C:/work/a.js' line 42")(s, c, st)],
@@ -414,7 +414,7 @@ const injections = (injected) =>
 // ── 11. B 反例：这个 episode 之后搜过 → 不响
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const steps = [
     [(s, c, st) => fail('c1', 'TypeError: x is not a function')(s, c, st)],
@@ -429,7 +429,7 @@ const injections = (injected) =>
 // ── 12. 但「搜的是别的事」不该替这个 episode 免单
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const steps = [
     [(s, c, st) => tool('s1', 'web_search', { args: { queries: ['unrelated'] } })(s, c, st)],
@@ -444,7 +444,7 @@ const injections = (injected) =>
 // ── 13. 评审第 4 条：C 不在阅读阶段打断，只上膛；下一次写入之后才开口
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/read-log.js'
   const steps = [
@@ -467,7 +467,7 @@ const injections = (injected) =>
 {
   // 14a. 改 → 读 → 改：只有 2 次盲改，不该上膛，更不该开口。
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/read-between.js'
   const steps = [
@@ -483,7 +483,7 @@ const injections = (injected) =>
 {
   // 14b. 改 → 读三次 → 改：读数次再多也不推进判据（旧轴会一路把 gap 顶上去）。
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/read-more.js'
   const steps = [
@@ -502,7 +502,7 @@ const injections = (injected) =>
   // 14c. 跨文件连写 4 处、一次没测 → 必须响（正例：这才是 C 要抓的现场）。
   // 每个文件只改一次，所以 A（同文件连改 3 次）不会命中，命中的只能是 C。
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const steps = [
     [(s, c) => edit('C:/work/src/a.js')(s, c)],
@@ -519,7 +519,7 @@ const injections = (injected) =>
 {
   // 14d. 改×2 → 测量 → 改：测量把计数清零，第三次写入不够阈值，不响。
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/measured.js'
   const steps = [
@@ -547,7 +547,7 @@ const injections = (injected) =>
 // blindWrites 直接判之后，第 4 步 C 就先开口了，这条构造不再能测「同一步互斥」。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const A1 = 'C:/work/src/mutex-a.js'
   const steps = [
@@ -572,7 +572,7 @@ const injections = (injected) =>
 // 这条用例锁住的就是「第 3 次写入之后、第 4 次请求之前必须开口」。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const steps = [
     [(s, c) => edit('C:/work/src/a.js')(s, c)],
@@ -589,7 +589,7 @@ const injections = (injected) =>
 // ── 15. 评审第 5 条：A 提醒 → 有效测量恢复 → 新阶段再盲改，允许第二次提醒
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/twice.js'
   const steps = [
@@ -611,7 +611,7 @@ const injections = (injected) =>
 // ── 16. 但每 turn 有总预算，不能变成连击
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '', maxInjectsPerTurn: 2 })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, maxInjectsPerTurn: 2 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/budget.js'
   const steps = []
@@ -628,7 +628,7 @@ const injections = (injected) =>
 // ── 17. 评审第 6 条：present 失败不得进入交付休眠
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   // 判据换轴后这里要用「够阈值的盲改次数」而不是「隔了一步」，否则测不出 done 有没有被置上。
   // 每个文件只改一次，避免 A 先命中把 C 挡掉（C 与 A 互斥）。
@@ -648,7 +648,7 @@ const injections = (injected) =>
 // ── 18. present 成功 → 休眠；之后再次写入 → 重新武装
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/present-ok.js'
   const steps = [
@@ -665,7 +665,7 @@ const injections = (injected) =>
 // ── 19. 幂等：同一局面不会每步念一次
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/once.js'
   const steps = [
@@ -683,7 +683,7 @@ const injections = (injected) =>
 // ── 20. D 段例外：用户说「直接改」
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/quiet.js'
   const steps = [
@@ -701,7 +701,7 @@ const injections = (injected) =>
 //     "just do it, skip the search" 却继续被提醒，是最刺人的那种误报。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/quiet-en.js'
   const steps = [
@@ -718,7 +718,7 @@ const injections = (injected) =>
 // ── 20c. 反过来也要成立：描述性提到搜索不得静音（误静音比漏静音更贵）。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/quiet-neg.js'
   const steps = [
@@ -739,7 +739,7 @@ const injections = (injected) =>
 // ── 21. 子会话不管
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession({ origin: 'subagent', delegationDepth: 1 }) }
   const P = 'C:/work/src/sub.js'
   const steps = [
@@ -771,7 +771,7 @@ const injections = (injected) =>
 // ── 23. decayEditsOnVerify:false → 退回旧行为（测量也不清零）
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '', decayEditsOnVerify: false })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, decayEditsOnVerify: false })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/converge-old.js'
   const steps = [
@@ -787,7 +787,7 @@ const injections = (injected) =>
 // ── 24. enabled:false 不安装任何 listener
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '', enabled: false })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, enabled: false })
   const agent = { session: makeSession() }
   const injected = await runTurn(ctx, agent, { turn: 1, steps: [[], []] })
   check('enabled:false 静默', injected.length === 0)
@@ -796,7 +796,7 @@ const injections = (injected) =>
 // ── 25. 自带技能注册 + 正文可取
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const provider = ctx.providers[0]
   const candidates = provider === void 0 ? [] : await provider.list()
   const candidate = candidates[0]
@@ -834,7 +834,7 @@ const injections = (injected) =>
   const ctx = makeCtx({ skills: false })
   let threw = null
   try {
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   } catch (error) {
     threw = error
   }
@@ -858,7 +858,7 @@ const injections = (injected) =>
 // ── 27. 注入文本：只陈述观察，不替模型下诊断
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/wording.js'
   const steps = [
@@ -1015,7 +1015,7 @@ check(
 // ── 28f. skills / webServer 都不在时，apply 仍然把闸门装好
 {
   const ctx = makeCtx({ skills: false })
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/bare.js'
   const steps = [[(s, c) => edit(P)(s, c)], [(s, c) => edit(P)(s, c)], [(s, c) => edit(P)(s, c)], []]
@@ -1148,7 +1148,7 @@ check(
 // ── 28j. 端到端：两个不同文件的报错不得触发 B
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const stack = (dir) =>
     "TypeError: Cannot read properties of undefined (reading 'x')\n" +
@@ -1168,7 +1168,7 @@ check(
 // 把 B 整个禁掉也能绿。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const stack =
     "TypeError: Cannot read properties of undefined (reading 'x')\n" +
@@ -1224,7 +1224,7 @@ check(
 // ── 28l. 端到端：兄弟目录的测试不得洗白这个目录的盲改
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const mine = '/home/u/projA/src/a.js'
   const steps = [
@@ -1245,7 +1245,7 @@ check(
 // B 被压掉：留着它只是把同一件事说两遍。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const at = (msg) => `${msg}\n    at parse (file:///C:/work/src/a.mjs:12:29)`
   const steps = [
@@ -1274,7 +1274,7 @@ check(
 // 编号是造不出第二种指纹的（实测踩过，整族只剩一个指纹，F 永远不亮）。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const at = (file, msg) => `${msg}\n    at parse (file:///C:/work/src/${file}:3:11)`
   const alpha = [
@@ -1313,7 +1313,7 @@ check(
 // 所以必须用同一段断言文本（数字被归一）来喂，才叫回到原地。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   // 必须带 [exit code: 1]：没有退出码时 ok 判为 true（工具没报错 = 这次跑成功了），
   // 失败的测量就变成一次成功，O 永远数不到翻转。
@@ -1338,7 +1338,7 @@ check(
 // ── 32. P 正例：失败 → 改 → 仍失败，每一轮都换一个新的失败 → 补丁链
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const red = (n) => `AssertionError: case-${n} failed\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]`
   const file = '/work/src/a.js'
@@ -1365,7 +1365,7 @@ check(
 // 只写 (s, c) => … 的话 step 是 undefined，pending 永不过期，M 永远不会亮。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const file = '/work/src/a.js'
   const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
@@ -1410,7 +1410,7 @@ check(
 // ── 34. M 反例：每次提醒之后窗口内都有验证 → futile 一直是 0，不落 M
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const file = '/work/src/a.js'
   const steps = [
@@ -1438,7 +1438,7 @@ check(
 // 差别只在于每轮的红是**新的**失败，且每轮都真的绿了。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const red = (n) => `AssertionError: case-${n} not implemented\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]`
   const file = '/work/src/a.js'
@@ -1458,7 +1458,7 @@ check(
 // ── 36. 反例：没有写入的 flaky 交替不算振荡
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const red = 'Error: flaky\n    at C:/work/test/a.test.mjs:9:1\n[exit code: 1]'
   const steps = [
@@ -1477,7 +1477,7 @@ check(
 // ── 37. 反例：同一条命令原地重跑、不改任何东西，不算补丁链
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const red = (n) => `Error: variant-${n}\n    at C:/work/test/a.test.mjs:2:2\n[exit code: 1]`
   const steps = [
@@ -1493,7 +1493,7 @@ check(
 // ── 38. 反例：多文件正常重构不触发 F / O / P
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const steps = [
     [(s, c) => edit('/work/src/a.js')(s, c), (s, c) => measure('w1')(s, c)],
@@ -1508,7 +1508,7 @@ check(
 // ── 39. 配置：metaGate:false 关掉元闸门，其余信号照旧
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '', metaGate: false })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, metaGate: false })
   const agent = { session: makeSession() }
   const file = '/work/src/a.js'
   const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
@@ -1543,7 +1543,7 @@ check(
 // 判据改为「绿过的失败又出现」后，A、B 都在近期集合里，第三次失败即可连续计数。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const redA = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
   const redB = 'TypeError: cannot read properties of undefined\n    at C:/work/test/b.test.mjs:8:5\n[exit code: 1]'
@@ -1568,7 +1568,7 @@ check(
 // 34 覆盖的是「验证」这条转向路径；搜索是另一条（外部先验），M 的输入必须同样认。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const file = '/work/src/a.js'
   const search = (id) => tool(id, 'web_search', { args: { query: 'TypeError boom' }, text: 'ok' })
@@ -1602,7 +1602,7 @@ check(
 // 0.3.0 的判据只比写入序号，于是「每轮都变少」也被算成「每轮修出下一个失败」。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const lint = (n) =>
     `${Array.from({ length: n }, (_, i) => `src/f${i}.js:${i + 1}:5  error  'v${i}' is defined but never used  no-unused-vars`).join('\n')}\n\n✖ ${n} problems (${n} errors, 0 warnings)\n[exit code: 1]`
@@ -1620,7 +1620,7 @@ check(
 // 0.3.0 在这里的文案与事实正好相反：错一个字都没变，却说「每一轮都修出了下一个失败」。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const same = 'TypeError: Cannot read properties of undefined (reading \'x\')\n    at C:/work/src/a.js:9:3\n[exit code: 1]'
   const steps = [
@@ -1655,7 +1655,7 @@ check(
 // 判据里必须有「换现场直接归零」这一条（宁可漏判，也不要把分头修好说成打转）。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const rows = [
     ['src/m1.ts', 2322, 'Type string is not assignable to type number'],
@@ -1678,7 +1678,7 @@ check(
 // familyKey 全变成 `ops_read_files|`，四个无关项目被算成「同一个目标上换了四种报错」。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const rows = [
     "projA/src/a.ts(1,1): error TS2304: Cannot find name 'foo'.",
@@ -1740,7 +1740,7 @@ check(
 // 说一次，两次文案逐字相同。静音必须属于「这一条回路」。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const red = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
   const file = '/work/src/a.js'
@@ -1773,7 +1773,7 @@ check(
 // 「改来改去只换来下一个错」正好相反。改成比 lastNewClock（最近一次真的换了个新错）。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const at = (msg) => `${msg}\n    at parse (file:///C:/work/src/a.mjs:12:29)`
   const steps = [
@@ -1802,7 +1802,7 @@ check(
 //   · 只测「搜索后达阈值要报」→ 搜索后第一次就报也能过。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const boom = 'TypeError: x is not a function'
   const steps = [
@@ -1821,7 +1821,7 @@ check(
 
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const boom = 'TypeError: y is not a function'
   const steps = [
@@ -1842,7 +1842,7 @@ check(
 
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const boom = 'TypeError: z is not a function'
   const steps = [
@@ -1864,7 +1864,7 @@ check(
 
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const boom = 'TypeError: w is not a function'
   const steps = [
@@ -1961,7 +1961,7 @@ check(
 {
   const redAt = (file, message) => `AssertionError: ${message}\n    at C:/work/test/${file}.test.mjs:4:9\n[exit code: 1]`
   const ctxA = makeCtx()
-  apply(ctxA, { logFile: '' })
+  apply(ctxA, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agentA = { session: makeSession() }
   const steps = [
     [(s, c) => edit('C:/work/src/a1.mjs')(s, c), (s, c) => runFail('o-1', redAt('a', 'base'))(s, c)],
@@ -1989,7 +1989,7 @@ check(
   // 第二次 B 就被「什么都没变」挡掉（实测只注入 1 次）。
   const boom = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
   const ctxA = makeCtx()
-  apply(ctxA, { logFile: '' })
+  apply(ctxA, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agentA = { session: makeSession() }
   const steps = [
     [(s, c) => runFail('fq-1', boom)(s, c)],
@@ -2022,7 +2022,7 @@ check(
 // 断言 1 次而非 2 次是 D5 的口径变更，不是能力回退。
 {
   const ctxB = makeCtx()
-  apply(ctxB, { logFile: '', decayEditsOnVerify: false })
+  apply(ctxB, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, decayEditsOnVerify: false })
   const agentB = { session: makeSession() }
   const opaque = '[exit code: 1]'
   const steps = [
@@ -2449,7 +2449,7 @@ check(
   // 不得因为「看不见」而攒出无效注入、最后落 M。
   {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession() }
     const file = 'C:/work/src/ptc-a.js'
     const steps = [
@@ -2478,7 +2478,7 @@ check(
   // 56b. PTC 子调用里的搜索同样算转向。
   {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession() }
     const steps = [
       [(s, c) => edit('C:/work/src/ptc-b.js')(s, c)],
@@ -2506,7 +2506,7 @@ check(
   // 56c. PTC 子调用的失败要进 episode：同一个错两次仍然触发 B。
   {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession() }
     const boom = 'TypeError: boom is not a function'
     const steps = [
@@ -2522,7 +2522,7 @@ check(
   // 56d. 根 run_code 的 isError 只是子调用失败的回声：不能把同一次失败数成两次。
   {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession() }
     const boom = 'TypeError: echo is not a function'
     const steps = [
@@ -2540,7 +2540,7 @@ check(
   // 56e. 反面：真正的两次失败（两个不同的 run_code）仍然要数两次。
   {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession() }
     const boom = 'TypeError: twice is not a function'
     const steps = [
@@ -2559,7 +2559,7 @@ check(
   // 56f. PTC 子调用里的测量结果要清零盲改计数：A 不该在测量之后立刻再响。
   {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession() }
     const file = 'C:/work/src/ptc-c.js'
     const steps = [
@@ -3530,7 +3530,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const run = async (extra) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', ...extra })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
     const steps = [
       [(s, c) => edit('/work/src/a.js')(s, c)],
@@ -3567,7 +3567,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const msgs = ['TypeError: alpha', 'RangeError: beta', 'SyntaxError: gamma', 'EvalError: delta', 'URIError: epsilon']
   const run = async (extra) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', ...extra })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
     // 每步换一个文件：避免 streakEdits 攒够 3 次把 A 引进来。
     const steps = msgs.map((m, i) => [
@@ -3593,7 +3593,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const msgs = ['TypeError: alpha', 'RangeError: beta', 'SyntaxError: gamma', 'EvalError: delta', 'URIError: epsilon']
   const run = async (extra) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', ...extra })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
     const steps = msgs.map((m, i) => [
       [(s, c) => edit('/work/src/g' + i + '.js')(s, c)],
@@ -3620,7 +3620,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const red = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
   const run = async (extra) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', ...extra })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
     const file = '/work/src/a.js'
     const steps = [
@@ -3649,7 +3649,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const red = (n) => 'AssertionError: case-' + n + ' failed\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]'
   const run = async (extra) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', ...extra })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
     const file = '/work/src/a.js'
     const steps = [
@@ -3673,7 +3673,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const run = async (extra) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', ...extra })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
     const file = '/work/src/a.js'
     const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
@@ -3708,7 +3708,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const run = async (extra, target) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', ...extra })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
     const steps = [
       [(s, c) => edit(target)(s, c)],
@@ -3734,7 +3734,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const red = (n) => 'AssertionError: case-' + n + ' failed\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]'
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const file = '/work/src/a.js'
   const names = ['one', 'two', 'three', 'four', 'five']
@@ -3759,7 +3759,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const at = (line) => 'AssertionError: boom\n    at C:/work/test/a.test.mjs:' + line + ':9\n[exit code: 1]'
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const file = '/work/src/a.js'
   const steps = [
@@ -3779,7 +3779,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 这里让**子调用**故意是非测量（ls -la），唯一的测量来源就是根 code 文本。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const file = '/work/src/a.js'
   const steps = [
@@ -3804,7 +3804,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // / appendFile / fs.write 就记一次盲改）：宁可偶尔多算，也不能整条通道失明。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const code = 'await tools.write({path:"C:/work/src/a.js", content:"x"})'
   const steps = []
@@ -3826,7 +3826,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   // 第 12 / 13 步过期，futile 攒到 2 —— 只有「读文件算不算转向」这一个变量不同。
   const run = async (actionName) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession() }
     const file = '/work/src/a.js'
     const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
@@ -3872,7 +3872,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('fired 累加仍兜住动态键', src.includes('(s.fired[signal.kind] ?? 0) + 1'), 'lib/index.js')
   const red = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const file = '/work/src/a.js'
   const steps = [
@@ -3947,7 +3947,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 这里两种用法各列一组：祈使的被静音、描述性的照常开口，任一条判反就红。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '' })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const injectsFor = async (quietText, id) => {
     const agent = { session: makeSession({ id }) }
     const steps = [
@@ -4032,7 +4032,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     "src/a.ts(12,9): error TS2322: Type 'string' is not assignable to type 'number'.\n[exit code: 1]"
   const runChain = async (extra, id) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', ...extra })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession({ id }) }
     const verify = (n) => (s, c, step) =>
       tool('v' + n, 'ops_bash', { args: { command: 'npx tsc --noEmit', description: 'typecheck' }, text: tscFail })(s, c, step)
@@ -4187,7 +4187,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const runNoExit = async (text, id) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession({ id }) }
     const steps = [
       [(s, c) => edit('C:/work/src/d1.js')(s, c)],
@@ -4230,7 +4230,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const runShape = async (argShape, id) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession({ id }) }
     const steps = [
       [(s, c) => edit('C:/work/src/s1.js')(s, c)],
@@ -4265,7 +4265,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const runCode = async (code, id) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession({ id }) }
     const steps = []
     for (let i = 1; i <= 6; i += 1) {
@@ -4311,7 +4311,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const runShape = async (actions, id, opts = {}) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', ...opts })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...opts })
     const agent = { session: makeSession({ id }) }
     const steps = actions.map((a) => [a])
     steps.push([])
@@ -4380,6 +4380,9 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 用 M 的输入当探针：注入后窗口内的动作若被认成转向，`s.futile` 会归零；
 // 连续两次不归零才落元闸门。changedWindow=0 让「同一个 step 之后立刻结算」，
 // 省掉构造长窗口的噪音。
+//
+// 阈值不钉死，跑默认值（0.3.8 起 A=4）：连续改 4 次才开口 —— 顺带证明默认值真的是 4，
+// 而不是「用例里钉成 3、默认值挪了没人发现」。
 {
   // 行为侧不看「有没有注入」，而看账本：`change` 行 = 被判成转向、`futile` 行 = 没转。
   // changedWindow=0 让「注入后第一个动作」当步结算，形状短且判定确定。
@@ -4394,9 +4397,10 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       [(s, c, st) => edit(file)(s, c, st)],
       [(s, c, st) => edit(file)(s, c, st)],
       [(s, c, st) => edit(file)(s, c, st)],
-      [], // 第 4 步 pre-step 落 A
+      [(s, c, st) => edit(file)(s, c, st)],
+      [], // 第 5 步 pre-step 落 A（默认 repeatEditThreshold=4，改满 4 次才开口）
       [(s, c, st) => tool(id + '-p', toolName, { text: 'ok' })(s, c, st)],
-      // 第 5 步只是为了把窗口推过 atStep+0：没有它，窗口 0 的 pending 永远不会过期，
+      // 后一步只是为了把窗口推过 atStep+0：没有它，窗口 0 的 pending 永远不会过期，
       // 「不转向」那一支就永远算不出 futile（会假绿）。
       [(s, c, st) => tool(id + '-q', toolName, { text: 'ok' })(s, c, st)]
     ]
@@ -4415,7 +4419,11 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     return {
       injected: [],
       // 诊断用：inject 行数告诉我们「没结算」是没开口，还是开口了但账本没读完。
+      // 开口数必须正好 1：0 说明阈值比 edit 次数高（判据失效会假绿），
+      // 2 说明 A 被重复武装（那 change/futile 的计数就不可信了）。
       inject: (text.match(/ inject /g) ?? []).length,
+      // apply 行里的实际阈值，用来证明「跑的是默认值 4」。
+      aLine: (text.match(/A=\d+ B=\d+ C=\d+/) ?? [''])[0],
       change: (text.match(/ change /g) ?? []).length,
       futile: (text.match(/ futile /g) ?? []).length
     }
@@ -4434,6 +4442,12 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       '只读同族：注入后的 ' + toolName + ' 判成转向（change 有、futile 无）',
       r.change === 1 && r.futile === 0,
       'change=' + r.change + ' futile=' + r.futile + ' inject=' + r.inject
+    )
+    // 同一条回路顺带证明默认阈值：A 开口了 ⇒ 4 次盲改就够，缺口径会在这里先红。
+    check(
+      '默认阈值：' + toolName + ' 回路走的是 A=4 / C=4，且 A 只开口一次',
+      r.inject === 1 && r.aLine === 'A=4 B=2 C=4',
+      'inject=' + r.inject + ' apply=[' + r.aLine + ']'
     )
   }
 
@@ -4572,7 +4586,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 {
   const runNoExit = async (text, id) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '' })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession({ id }) }
     const steps = [
       [(s, c) => edit('C:/work/src/d1.js')(s, c)],

@@ -79,9 +79,9 @@ Seven signals in three layers: the tactical layer detects **repeated actions**, 
 
 | Layer | Signal | Behavioural evidence | Default trigger |
 | --- | --- | --- | --- |
-| Tactical | **A** blind edits | `fs/write\|edit\|delete-intent` count per absolute path; cleared per directory when a measurement returns | 3 in a row |
+| Tactical | **A** blind edits | `fs/write\|edit\|delete-intent` count per absolute path; cleared per directory when a measurement returns | 4 in a row |
 | Tactical | **B** repeated error | episode count per `tool\|target\|fingerprint`, including `isError:false` measurement failures; a search records the current count as a baseline | 2nd time |
-| Tactical | **C** edit-then-write without verifying | blind writes since the last measurement (cross-file, step numbers irrelevant); arms at N, fires on the **next write** | 3 writes |
+| Tactical | **C** edit-then-write without verifying | blind writes since the last measurement (cross-file, step numbers irrelevant); arms at N, fires on the **next write** | 4 writes |
 | Strategy | **F** error family · *experimental* | distinct fingerprints and total count per `tool\|target`; a search immunises the fingerprints seen before it | 3 fingerprints and 4 hits |
 | Strategy | **O** verification oscillation · *experimental* | a **previously-green failing item recurs** in the same loop, with an edit between the two results | 3rd flip |
 | Strategy | **P** patch chain · *experimental* | consecutive "measurement fails → edit → still fails" with **no shrinkage of the failure surface** | 3 rounds |
@@ -292,7 +292,7 @@ app: Settings → Built-in plugins → Discover, search for `dsh-better-debug`, 
 dsh plugin --profile web add dsh-better-debug
 
 # pin a version
-dsh plugin --profile web add dsh-better-debug@0.3.7
+dsh plugin --profile web add dsh-better-debug@0.3.8
 ```
 
 Local tarball (same content as the npm package, decided by the `files` allowlist; a relative path is
@@ -363,9 +363,9 @@ Add a `config:` block for the same id in your profile's `cordis.patch.yml`:
   name: dsh-better-debug
   config:
     enabled: true
-    repeatEditThreshold: 3        # A: blind edits to one file before firing (2–20)
+    repeatEditThreshold: 4        # A: blind edits to one file before firing (2–20)
     repeatErrorThreshold: 2       # B: repeats of one episode before firing (2–20)
-    noVerifyWrites: 3             # C: blind writes without a measurement before arming (1–20)
+    noVerifyWrites: 4             # C: blind writes without a measurement before arming (1–20)
     maxInjectsPerTurn: 3          # per-turn budget for ordinary reminders (1–10; M is exempt)
     changedWindow: 6              # observation window after an injection (1–30 steps)
     repeatFamilyThreshold: 4      # F: total hits in an error family (3–20)
@@ -408,7 +408,7 @@ The log is the only acceptance surface: `ctx.logger` goes to the host process st
 afterwards, so every key event has a persisted line type. A successful load always writes:
 
 ```
-apply pid=… logFile=… A=3 B=2 C=3 budget=3 window=6 panel=true F=4/3 O=3 P=3 M=2/1 logMax=2097152 logKeep=2
+apply pid=… logFile=… A=4 B=2 C=4 budget=3 window=6 panel=true F=4/3 O=3 P=3 M=2/1 logMax=2097152 logKeep=2
 ```
 
 **No `apply` line means the plugin is not mounted.** The other line types:
@@ -419,7 +419,7 @@ outcome  session=… inj=… after=A first=ops_bash class=verify steps=1 before=
 measure  session=… tool=ops_bash ok=false exit=1 cleared=1
 change   session=… inj=… after=A tool=ops_bash class=verify steps=1
 futile   session=… inj=… after=A count=1 window=6
-arm      session=… turn=… writes=3
+arm      session=… turn=… writes=4
 suppress session=… reason=done
 ```
 
@@ -464,7 +464,7 @@ logged; the gate is unaffected.
 ## Local verification
 
 ```bash
-node test/sim.mjs           # 379 cases: gate semantics, four runner corpora, portability
+node test/sim.mjs           # 382 cases: gate semantics, four runner corpora, portability
 node test/panel.mjs         # 100 cases: log parsing, aggregation, generations, instrumentation, admission fence
 node test/client.mjs        # 16 cases: client facade contract (inject declaration, slot registration)
 node scripts/judge-health.mjs test/fixtures/better-debug.sample.log   # criterion health check (sample log should pass)

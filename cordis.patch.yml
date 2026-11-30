@@ -4,9 +4,9 @@
 # own profile's cordis.patch.yml:
 #
 #   enabled: false              → installed but inert (no listener registered)
-#   repeatEditThreshold: 4      → loosen "same file re-edited" from 3 to 4
-#   repeatErrorThreshold: 3     → loosen "same error repeated" from 2 to 3
-#   noVerifyWrites: 5           → loosen from 3: 盲改 N 处还没测量才「上膛」（不等于立刻提醒）
+#   repeatEditThreshold: 6      → 放宽「同一文件连续改几次算盲改」（默认 4，范围 2–20）
+#   repeatErrorThreshold: 3     → 放宽「同一个错重复几次算重复」（默认 2）
+#   noVerifyWrites: 6           → 放宽：盲改 N 处还没测量才「上膛」（默认 4，不等于立刻提醒）
 #   maxInjectsPerTurn: 5        → 单轮最多提醒 5 次（默认 3）
 #   changedWindow: 10           → 注入后多少步内算「转向」窗口（默认 6）
 #   measureCommands: "npm|pnpm" → 覆盖「什么命令算测量」的正则
