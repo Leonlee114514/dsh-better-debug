@@ -302,13 +302,6 @@
   </div>
 
   <div class="section">
-    <h2>方案层闸门（F / O / P / M）</h2>
-    <p class="hint">阈值来自最近一次 apply 行；无效注入来自 futile 行。</p>
-    <div class="bars" id="advanced-bars"></div>
-    <p class="hint" id="advanced-note"></p>
-  </div>
-
-  <div class="section">
     <h2>提示之后，模型第一个动作是什么</h2>
     <p class="hint">描述量：数「下一个动作落在哪一类」。</p>
     <div class="bars" id="outcome-bars"></div>
@@ -449,23 +442,6 @@
       bar('O 同一组验证来回翻转 · 实验性', bs.O || 0, total, 'e') +
       bar('P 补丁链：每轮修出下一个失败 · 实验性', bs.P || 0, total, 'd') +
       bar('M 元闸门：提醒过仍无转向', bs.M || 0, total, 'g')
-
-    var adv = d.advanced || {}
-    var fut = d.futile || {}
-    $('advanced-bars').innerHTML =
-      bar('F 阈值（族次数/指纹数）· 实验性', 0, 1, 'f').replace('<span class="num">0</span>',
-        '<span class="num">' + esc(adv.family || '—') + '</span>') +
-      bar('O 阈值（翻转次数）· 实验性', 0, 1, 'e').replace('<span class="num">0</span>',
-        '<span class="num">' + esc(String(adv.oscillation || 0)) + '</span>') +
-      bar('P 阈值（补丁链轮数）· 实验性', 0, 1, 'd').replace('<span class="num">0</span>',
-        '<span class="num">' + esc(String(adv.patchChain || 0)) + '</span>') +
-      bar('M 阈值（无效注入/开关）', 0, 1, 'g').replace('<span class="num">0</span>',
-        '<span class="num">' + esc(adv.meta || '—') + '</span>') +
-      bar('无效注入累计（futile 行）', fut.total || 0, Math.max(1, fut.total || 0), 'b')
-    $('advanced-note').textContent = (fut.total || 0) === 0
-      ? '还没有 futile 行：要么没注入过，要么每条注入之后都在窗口内转向了。'
-      : '共 ' + fut.total + ' 条 futile 行，最近一条累计 count=' + (fut.lastCount || 0) +
-        '（同一 turn 内累加，达到 M 阈值就开口一次并清零）。'
 
     var outTotal = Math.max(1, reported)
     $('outcome-bars').innerHTML = reported === 0

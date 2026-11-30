@@ -426,8 +426,8 @@ line for M carries an extra `futile=N`.
 
 The panel lives at **Settings → better-debug** (or `http://<web-origin>/better-debug`). It is read-only,
 self-refreshes every 5 seconds, and shows the trigger distribution, covered sessions, the first action after
-a hint, the measurement loop, the in-window turn rate and median steps, the strategy-layer thresholds and the
-futile counter. `panel: false` disables the route without affecting the gate.
+a hint, the measurement loop, and the in-window turn rate and median steps.
+`panel: false` disables the route without affecting the gate.
 
 **The route reuses the host's admission fence**: every request first passes
 `ctx.get('connection').requestRejection(req)`, the same rule the official plugins use — the Host must be

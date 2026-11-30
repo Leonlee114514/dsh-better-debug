@@ -384,7 +384,7 @@ suppress session=… reason=done
 转向延迟；M 的 inject 行额外带 `futile=N`。
 
 面板位于 **设置 → better-debug**（或 `http://<web-origin>/better-debug`），只读、5 秒自刷新，展示触发
-分布、覆盖会话、提示后首个动作、测量回路、窗口内转向率与中位步数、方案层阈值与 futile 累计。
+分布、覆盖会话、提示后首个动作、测量回路、窗口内转向率与中位步数。
 `panel: false` 可关闭路由，不影响闸门。
 
 **路由复用宿主的准入闸**：每个请求先过 `ctx.get('connection').requestRejection(req)`，与官方插件同一条

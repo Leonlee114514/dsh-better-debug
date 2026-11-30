@@ -650,7 +650,7 @@ function check(label, pass, detail) {
     `hostDocument=${html.includes('hostDocument')} attr=${html.includes('data-ds-dark-theme')}`)
 }
 
-// ── 11f. 页面把七条信号都画出来，方案层阈值与 futile 也有位置
+// ── 11f. 页面把七条信号都画出来
 // 只测数据形状不够：bySignal 有 F，页面却只画 A/B/C 的话，
 // 面板上那条信号永远显示 0，看起来就像「这层闸门从没生效」。
 {
@@ -674,7 +674,7 @@ function check(label, pass, detail) {
     // 只从 innerHTML 起切会把分母漏掉，断言就变成「找不到 total」的假红。
     const start = html.indexOf('var bs = inj.bySignal')
     if (start < 0) return ''
-    const end = html.indexOf("$('advanced-bars')", start)
+    const end = html.indexOf("$('outcome-bars')", start)
     return end > start ? html.slice(start, end) : html.slice(start, start + 2500)
   })()
   const drawn = ['A', 'B', 'C', 'F', 'O', 'P', 'M'].filter((kind) => signalBars.includes('bs.' + kind))
@@ -687,20 +687,6 @@ function check(label, pass, detail) {
     (kind) => totalLine !== null && totalLine.includes('bs.' + kind)
   )
   check('条形图分母把这七条都算进去（否则某条会超过 100%）', totalCovers, totalLine ? totalLine.trim().slice(0, 60) : 'no total')
-
-  const advanced = (() => {
-    const start = html.indexOf("$('advanced-bars').innerHTML")
-    if (start < 0) return ''
-    return html.slice(start, start + 2500)
-  })()
-  const advKeys = ['adv.family', 'adv.oscillation', 'adv.patchChain', 'adv.meta', 'fut.total'].filter((k) =>
-    advanced.includes(k)
-  )
-  check(
-    '页面有方案层阈值与 futile 累计的位置',
-    advKeys.length === 5 && html.includes('id="advanced-bars"') && html.includes('id="advanced-note"'),
-    `keys=${advKeys.join(',')}`
-  )
 
   const tagVars = ['--tag-f-bg', '--tag-f-fg', '--tag-o-bg', '--tag-o-fg', '--tag-p-bg', '--tag-p-fg', '--tag-m-bg', '--tag-m-fg']
   const tagsBoth = tagVars.filter((name) => light.has(name) && dark.has(name))
