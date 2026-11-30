@@ -19,6 +19,10 @@ into code.
 
 What it detects is not "the model cannot write code" but a few named cognitive failures: **over-commitment / blind commitment** (persisting with a method that has stopped working), the **Einstellung effect** (a mental set formed by success), and the absence of an **intention reconsideration** moment. See [Rationale and related work](#rationale-and-related-work) for the literature behind each and the signal it maps to.
 
+
+![Panel](https://raw.githubusercontent.com/Leonlee114514/dsh-better-debug/HEAD/docs/screenshot-overview.png)
+
+<sub>Read-only, refreshed every 5s, fed entirely by the local behaviour log. The image is a real log render; session ids and paths are redacted.</sub>
 ## What it solves
 
 "When stuck, establish a feedback loop first" normally lives in a system prompt or a skill file, which makes
