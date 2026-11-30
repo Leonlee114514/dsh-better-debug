@@ -4401,12 +4401,21 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       [(s, c, st) => tool(id + '-q', toolName, { text: 'ok' })(s, c, st)]
     ]
     await runTurn(ctx, agent, { turn: 1, steps })
-    // `record()` 是 void 的 fire-and-forget（`appendFile` 异步），读账本前让出一次事件循环。
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    const text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+    // `record()` 是 void 的 fire-and-forget（`appendFile` 异步）：固定睡 30ms 在 CI 上不够——
+    // 2026-11-30 的 CI（windows-latest / node 22）出现过一次 change=0 futile=0，即整份账本还没落盘，
+    // 而同形状的 ops_glob / grep 在同一次运行里是好的。改成轮询到出现结算行为止（上限 2s），
+    // 判据本身不变，只是不再依赖「30ms 够快」。
+    let text = ''
+    for (let wait = 0; wait < 40; wait += 1) {
+      text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+      if (/ (?:change|futile) /.test(text)) break
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
     try { unlinkSync(logFile) } catch {}
     return {
       injected: [],
+      // 诊断用：inject 行数告诉我们「没结算」是没开口，还是开口了但账本没读完。
+      inject: (text.match(/ inject /g) ?? []).length,
       change: (text.match(/ change /g) ?? []).length,
       futile: (text.match(/ futile /g) ?? []).length
     }
@@ -4424,7 +4433,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     check(
       '只读同族：注入后的 ' + toolName + ' 判成转向（change 有、futile 无）',
       r.change === 1 && r.futile === 0,
-      'change=' + r.change + ' futile=' + r.futile
+      'change=' + r.change + ' futile=' + r.futile + ' inject=' + r.inject
     )
   }
 
@@ -4433,7 +4442,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check(
     '只读同族反例：job_output 不判转向（futile 有、change 无）',
     control.change === 0 && control.futile === 1,
-    'change=' + control.change + ' futile=' + control.futile
+    'change=' + control.change + ' futile=' + control.futile + ' inject=' + control.inject
   )
 }
 // ── 82. SIG-5：行注释里的路径不是目标（`//` 与 URL 的两种形态）
