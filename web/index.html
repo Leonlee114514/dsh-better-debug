@@ -113,6 +113,7 @@
     --fill-e: #7c3aed;
     --fill-f: #0f7a41;
     --fill-g: #6d31c9;
+    --fill-h: #0d7f86;
     --tag-a-bg: rgba(217, 98, 43, .12);
     --tag-a-fg: #a8461b;
     --tag-b-bg: rgba(176, 120, 0, .12);
@@ -161,6 +162,7 @@
     --fill-e: #b28dff;
     --fill-f: #57d189;
     --fill-g: #c3a6ff;
+    --fill-h: #4fd6df;
     --tag-a-bg: rgba(255, 138, 91, .16);
     --tag-a-fg: #ff9d78;
     --tag-b-bg: rgba(255, 176, 32, .16);
@@ -209,6 +211,8 @@
   .card .v.good { color: var(--good); }
   .card .v.accent { color: var(--accent); }
   .card .v.muted { color: var(--fg-faint); }
+  .card .v.warn { color: var(--warn); }
+  .card .v.bad { color: var(--bad); }
   .card .v small { font-size: 15px; font-weight: 500; color: var(--fg-dim); margin-left: 3px; }
   .card .n { color: var(--fg-faint); font-size: 11.5px; margin-top: auto; padding-top: 10px; line-height: 1.5; }
 
@@ -231,6 +235,7 @@
   .bar .fill.e { background: var(--fill-e); }
   .bar .fill.f { background: var(--fill-f); }
   .bar .fill.g { background: var(--fill-g); }
+  .bar .fill.h { background: var(--fill-h); }
   .bar .num { font-family: var(--mono); font-size: 11px; color: var(--fg-dim); text-align: right; }
 
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -284,6 +289,11 @@
       <div class="n" id="sessions-note">—</div>
     </div>
     <div class="card">
+      <div class="k">模型真的引用了那条观察</div>
+      <div class="v" id="cite">—</div>
+      <div class="n" id="cite-note">—</div>
+    </div>
+    <div class="card">
       <div class="k">提示后首个动作</div>
       <div class="v" id="first">—</div>
       <div class="n" id="first-note">—</div>
@@ -293,17 +303,22 @@
       <div class="v" id="measures">—</div>
       <div class="n" id="measures-note">—</div>
     </div>
+    <div class="card">
+      <div class="k">无效提醒（窗口内没转向）</div>
+      <div class="v" id="futile">—</div>
+      <div class="n" id="futile-note">—</div>
+    </div>
   </div>
 
   <div class="section">
     <h2>七条信号各响了多少次</h2>
-    <p class="hint">一条注入可能同时命中多个信号，所以各条之和会大于触发次数。A/B/C 是战术层（同一个动作在重复），F/O/P 是方案层（动作在变、方案没动），M 是元层（提醒过 N 次仍无转向）。</p>
+    <p class="hint">每次注入只归一个信号，所以各条之和等于触发次数（多信号同时命中时这里会显示 <code>A+B</code> 这种组合，那才是不相等的场合）。A/B/C 是战术层（同一个动作在重复），F/O/P 是方案层（动作在变、方案没动），M 是元层（提醒过 N 次仍无转向）。</p>
     <div class="bars" id="signal-bars"></div>
   </div>
 
   <div class="section">
     <h2>提示之后，模型第一个动作是什么</h2>
-    <p class="hint">描述量：数「下一个动作落在哪一类」。</p>
+    <p class="hint">描述量：数「下一个动作落在哪一类」。<b>这一节只描述行为，不能当因果证据</b> —— 真机实测：注入后首动作是测量的比例 16.7%，而同一会话里随便挑一个 step 的基础概率就有 17.5%（p = 1.000），两者统计上无法区分。要判断「模型是不是因为提示才去测量」，看上面那张「模型真的引用了那条观察」。</p>
     <div class="bars" id="outcome-bars"></div>
   </div>
 
@@ -316,19 +331,21 @@
 
   <div class="section">
     <h2>最近触发</h2>
+    <p class="hint" id="recent-note">—</p>
     <table>
       <thead>
         <tr>
           <th>时间</th><th>会话</th><th class="mono">轮/步</th>
-          <th>信号</th><th class="mono">最热文件（累计/连续盲改）</th><th class="mono">最热报错</th><th>已搜</th><th>测量</th>
+          <th>信号</th><th class="mono" title="这一列只看最热的那一个文件；C 按全 turn 累计写入判定，把鼠标放到格子上看 blind">最热文件（累计/连续盲改）</th><th class="mono">最热报错</th><th>已搜</th><th title="模型自己写的话里有没有复现这条注入的具体观察。严格判据：扣掉框架语后的 8-gram 命中率 ≥5%。— 表示这一条还没有可判定的助手消息。">引用</th><th>测量</th>
         </tr>
       </thead>
-      <tbody id="recent"><tr><td colspan="8" class="empty">暂无记录</td></tr></tbody>
+      <tbody id="recent"><tr><td colspan="9" class="empty">暂无记录</td></tr></tbody>
     </table>
   </div>
 
   <div class="foot">
-    <p><b>每个数字都能逐行数出来。</b>触发次数、覆盖会话、信号分布来自 <code>inject</code> 行；「提示后首个动作」来自紧接着的那条 <code>outcome</code> 行；窗口内转向来自 <code>change</code> 行；测量回路来自 <code>measure</code> 行（它是「有没有反馈回路」的直接证据，跟任何动作分类无关）。<span id="suppressed-note"></span><span id="hist-note"></span></p>
+    <p><b>每个数字都能逐行数出来。</b>触发次数、覆盖会话、信号分布来自 <code>inject</code> 行；「提示后首个动作」来自紧接着的那条 <code>outcome</code> 行；窗口内转向来自 <code>change</code> 行；「引用」来自 <code>cite</code> 行（模型自己的话与注入原文的去框架 8-gram 比对，是唯一能区分「因为提示」与「本来就要做」的读数）；测量回路来自 <code>measure</code> 行（它是「有没有反馈回路」的直接证据，跟任何动作分类无关）。<span id="suppressed-note"></span><span id="hist-note"></span></p>
+    <p id="boot-note" class="hint">—</p>
   </div>
 
 <script>
@@ -368,14 +385,29 @@
       '<span class="num">' + esc(String(value)) + '</span></div>'
   }
 
+  // 轮/步：老日志里 turn 可能是 `-`（解析成 NaN）或整段是 `[object Object]`。
+  // 以前 `(r.turn || 0)` 会把 NaN 画成 0，看起来像「第 0 轮」这种真数据。
+  function turnCell(turn, step) {
+    var t = Number(turn)
+    if (!isFinite(t)) return '<span class="num" title="这条记录的轮次不可用（老日志或未在 turn 内）">—</span>'
+    var st = Number(step)
+    return esc(t + '/' + (isFinite(st) ? st : 0))
+  }
+
   // 分类的展示文案：说明这一类「是什么动作」，不带价值判断。
   var CLASS_LABEL = {
     verify: 'verify 测量（判据命中）',
     search: 'search 查外部资料',
+    read: 'read 读文件 / 搜内容',
     edit: 'edit 继续改代码',
     shell: 'shell 命令但没测量',
     method: 'method 读方法论 / 技能',
     other: 'other 其它'
+  }
+
+  // 颜色跟类别绑定，不跟下标绑定：加一类不该让后面所有条换色。
+  var CLASS_COLOR = {
+    verify: 'd', search: 'c', read: 'h', edit: 'a', shell: 'b', method: 'e', other: 'f'
   }
 
   function render(d) {
@@ -392,6 +424,33 @@
     var lg = d.log || {}
 
     $('logfile').textContent = lg.file || '(落盘已关闭：logFile 为空)'
+    // 这次读的是哪一代、用的什么档位。以前这些字段（pid / since / thresholds /
+    // budget / window / advanced）都在 API 里但面板一个都不画，
+    // 于是「我看到的是不是当前进程的数据」只能靠猜。
+    var cur = lg.current || {}
+    var th = d.thresholds || {}
+    var boot = []
+    if (cur.pid > 0) boot.push('pid ' + cur.pid)
+    if (cur.since) boot.push('自 ' + new Date(cur.since).toLocaleString())
+    if (cur.markers > 0) boot.push('世代标记 ' + cur.markers + ' 条')
+    if (th.A > 0 || th.B > 0 || th.C > 0) boot.push('阈值 A=' + th.A + ' B=' + th.B + ' C=' + th.C)
+    if (d.budget > 0) boot.push('预算 ' + d.budget + ' 次/轮')
+    if (d.window > 0) boot.push('窗口 ' + d.window + ' 步')
+    var adv = d.advanced || {}
+    // advanced 这四个字段全都是 **apply 行里的配置值**，不是运行统计：
+    //   family      = F 的两段（族次数阈值 / 最少指纹数），日志里写作 `4/3`
+    //   oscillation = O 的翻转阈值
+    //   patchChain  = P 的补丁链阈值
+    //   meta        = M 的两段（futile 阈值 / 开关），日志里写作 `2/1`
+    // 过去只画了 family，另外三个在 API 里透出但界面一个字都不显示 ——
+    // 于是「O 到底几次才开口」「M 关掉了吗」只能去翻日志。它们是阈值，就和 A/B/C 一起摆。
+    if (adv.family) boot.push('F=' + adv.family)
+    if (adv.oscillation > 0) boot.push('O=' + adv.oscillation)
+    if (adv.patchChain > 0) boot.push('P=' + adv.patchChain)
+    if (adv.meta) boot.push('M=' + adv.meta)
+    $('boot-note').textContent = boot.length > 0
+      ? '本次加载：' + boot.join(' · ')
+      : '还没有读到任何 apply 行，档位与进程信息未知（可能日志被截断）'
     $('suppressed-note').textContent = lg.suppressed > 0
       ? ' 另有 ' + lg.suppressed + ' 次「交付态主动静默」（suppress reason=done）：闸门醒着、判过了、故意不注入，不计入触发。'
       : ''
@@ -409,6 +468,31 @@
       fmt(inj.tokens || 0) + ' tok'
 
     var reported = first.reported || 0
+
+    // 「模型读到了那条观察吗」——面板里唯一带因果含义的读数。
+    //
+    // 必须和下面的「首动作」分开摆，因为两者回答的不是同一个问题：
+    //   · 首动作 = 注入之后第一个动作落在哪一类。这是**行为**，它无法区分
+    //     「因为提示所以去测量」与「本来就要测量」（真机实测 p = 1.000）；
+    //   · 引用 = 模型自己写的话里有没有复现那条具体观察（那个数字 / 那个文件 /
+    //     那个报错）。这是**接受**，而且只有它能反驳「碰巧」。
+    // 所以两张卡并排：左边说「它做了什么」，上面这张说「它有没有读懂」。
+    var cite = d.citation || {}
+    var judged = cite.judged || 0
+    if (judged === 0) {
+      $('cite').textContent = '—'
+      $('cite').className = 'v muted'
+      $('cite-note').textContent = (inj.total || 0) > 0
+        ? '已注入 ' + inj.total + ' 次，但还没有可判定的助手消息（老日志没有 cite 行）'
+        : '还没有注入，无从判断'
+    } else {
+      $('cite').textContent = pct(cite.rate || 0)
+      $('cite').className = (cite.rate || 0) >= 0.2 ? 'v good' : 'v warn'
+      $('cite-note').textContent =
+        cite.quoted + '/' + judged + ' 条注入的观察被模型自己复述过（独有片段平均命中 ' +
+        pct(cite.ratio || 0) + '：' + cite.hits + '/' + cite.grams + ' 个 8-gram）'
+    }
+
     if (reported === 0) {
       $('first').textContent = '—'
       $('first').className = 'v muted'
@@ -417,12 +501,35 @@
         : '还没有注入，无法统计'
     } else {
       var bc = first.byClass || {}
-      var measureShare = ((bc.verify || 0) + (bc.search || 0)) / reported
-      $('first').textContent = pct(measureShare)
-      $('first').className = 'v good'
+      // 「取得新事实」= 测量 / 搜索 / 读文件。以前只数 verify+search，
+      // 而 search 结构性恒 0、read 又被归进 other —— 于是这个百分比实际只数测量，
+      // 文案却写着「测量或搜索」。现在三类都算，文案也跟着说全。
+      var factCount = (bc.verify || 0) + (bc.search || 0) + (bc.read || 0)
+      var factRate = factCount / reported
+      $('first').textContent = pct(factRate)
+      // 分档，不是恒绿。这张卡的语义是「这个插件有没有用」—— 恒绿等于永远宣称有用，
+      // 而 0% 的现场（提示后每次都在盲改）与 100% 的现场长得一模一样。
+      // 阈值与引用卡同一量级（0.2）：>= 0.5 绿、>= 0.2 黄、否则红。
+      $('first').className = factRate >= 0.5 ? 'v good' : factRate >= 0.2 ? 'v warn' : 'v bad'
       $('first-note').textContent =
-        ((bc.verify || 0) + (bc.search || 0)) + '/' + reported + ' 次首个动作是测量或搜索' +
+        factCount + '/' + reported + ' 次首个动作就在取得新事实（测量 ' + (bc.verify || 0) +
+        ' · 搜索 ' + (bc.search || 0) + ' · 读文件 ' + (bc.read || 0) + '）' +
         (first.silent > 0 ? ' · ' + first.silent + ' 次未观察到后续' : '')
+    }
+
+    var fut = d.futile || {}
+    var ftotal = fut.total || 0
+    $('futile').textContent = fmt(ftotal)
+    if (ftotal === 0) {
+      $('futile').className = 'v muted'
+      $('futile-note').textContent = '还没有注入被判死在窗口里（也可能是窗口还没走完）'
+    } else {
+      $('futile').className = 'v warn'
+      var fsess = Object.keys(fut.bySession || {}).length
+      $('futile-note').textContent =
+        '跨 ' + fsess + ' 个会话' +
+        (fut.lastCount > 0 ? ' · 最近一次已连续 ' + fut.lastCount + ' 条' : '') +
+        ' · 这是 M 元闸门的输入'
     }
 
     var mtotal = meas.total || 0
@@ -446,17 +553,26 @@
     var outTotal = Math.max(1, reported)
     $('outcome-bars').innerHTML = reported === 0
       ? '<div class="empty">还没有可统计的后续动作。</div>'
-      : ['verify', 'search', 'edit', 'shell', 'method', 'other'].map(function (key, i) {
-          return bar(CLASS_LABEL[key], (first.byClass && first.byClass[key]) || 0, outTotal, 'abcde'[i] || 'c')
+      : ['verify', 'search', 'read', 'edit', 'shell', 'method', 'other'].map(function (key) {
+          return bar(CLASS_LABEL[key], (first.byClass && first.byClass[key]) || 0, outTotal, CLASS_COLOR[key] || 'c')
         }).join('')
 
     var observed = Number(turned.observed) || 0
     var tTotal = Math.max(1, observed)
+    // 第三条以前算 `observed - turned.total`，但前两条只画了 verify / search ——
+    // 转到 read / edit / method 的那些既不在前两条、又已经被 turned.total 减掉，
+    // 于是三条之和永远小于 observed（实测 77.5%），看着像有 22% 的动作消失了。
+    // 现在每一类都单独画一条，最后一条兜住真正没转向的，之和恒等于 observed。
+    var tbc = turned.byClass || {}
+    var turnedSum = (tbc.verify || 0) + (tbc.search || 0) + (tbc.read || 0) + (tbc.edit || 0) +
+      (tbc.shell || 0) + (tbc.method || 0) + (tbc.other || 0)
     $('turn-bars').innerHTML = observed === 0
       ? '<div class="empty">这段日志早于 v0.2 埋点，还没有可统计的窗口数据。</div>'
-      : bar('窗口内转到 verify', (turned.byClass && turned.byClass.verify) || 0, tTotal, 'd') +
-        bar('窗口内转到 search', (turned.byClass && turned.byClass.search) || 0, tTotal, 'd') +
-        bar('窗口内没有转向', Math.max(0, observed - (turned.total || 0)), tTotal, 'b')
+      : bar('窗口内转到 verify', tbc.verify || 0, tTotal, 'd') +
+        bar('窗口内转到 search', tbc.search || 0, tTotal, 'c') +
+        bar('窗口内转到 read', tbc.read || 0, tTotal, 'h') +
+        bar('窗口内转到 edit / shell / method / 其它', (tbc.edit || 0) + (tbc.shell || 0) + (tbc.method || 0) + (tbc.other || 0), tTotal, 'a') +
+        bar('窗口内没有转向', Math.max(0, observed - turnedSum), tTotal, 'b')
     $('turn-note').textContent = observed === 0
       ? '埋点上线前的注入不计入（那时还没有 change 行），现在说「没转向」是编数。'
       : (turned.total || 0) + '/' + observed + ' 次在窗口内转去取得新事实' +
@@ -464,8 +580,14 @@
           ? ' · 中位 ' + turned.medianSteps + ' 步' : '')
 
     var rows = d.recent || []
+    // 表格只保留最近 40 条（累加器为了常驻内存做的裁剪）。不说出来，
+    // 用户会拿表格里数出来的行数当总数，跟上面「闸门触发次数」对不上就以为算错了。
+    $('recent-note').textContent = rows.length === 0
+      ? '暂无记录'
+      : '只显示最近 ' + rows.length + ' 条（共 ' + fmt(inj.total || 0) + ' 条触发；' +
+        '更早的不在表里，但上面的统计全部计入）'
     if (rows.length === 0) {
-      $('recent').innerHTML = '<tr><td colspan="8" class="empty">暂无记录</td></tr>'
+      $('recent').innerHTML = '<tr><td colspan="9" class="empty">暂无记录</td></tr>'
     } else {
       $('recent').innerHTML = rows.slice().reverse().map(function (r) {
         var at = r.at ? new Date(r.at).toLocaleString() : '—'
@@ -480,13 +602,21 @@
         return '<tr>' +
           '<td class="mono">' + esc(at) + '</td>' +
           '<td class="mono" title="' + esc(r.session) + '">' + esc(shortSession(r.session)) + '</td>' +
-          '<td class="mono">' + esc((r.turn || 0) + '/' + (r.step || 0)) + '</td>' +
+          '<td class="mono">' + turnCell(r.turn, r.step) + '</td>' +
           '<td>' + tag + '</td>' +
-          '<td class="mono" title="累计 ' + esc(r.worstEdits || 0) + ' 次 · 连续盲改 ' + esc(r.worstStreak || 0) + ' 次">' +
+          '<td class="mono" title="' +
+            '最热文件本 turn 累计 ' + esc(r.worstEdits || 0) + ' 次 · ' +
+            '自上次测量起连续 ' + esc(r.worstStreak || 0) + ' 次（A 的判据）；' +
+            '全 turn 累计写入 ' + esc(r.blind || 0) + ' 次（C 的判据，跨文件相加）">' +
             esc(r.worstEdits > 0 ? '×' + r.worstEdits : '—') +
             (r.worstStreak > 0 ? ' <span class="tag a">盲×' + esc(r.worstStreak) + '</span>' : '') + '</td>' +
           '<td class="mono">' + esc(r.worstErrors > 0 ? '×' + r.worstErrors : '—') + '</td>' +
-          '<td>' + (r.searched ? '是' : '否') + '</td>' +
+          '<td>' + (r.searched === true ? '是' : r.searched === false ? '否' : '<span class="num" title="这一条注入的 outcome 行早于 v0.3.7，没有记录是否搜过">—</span>') + '</td>' +
+          '<td>' + (r.cited === true
+            ? '<span class="tag verify" title="模型自己写的话里复现了这条注入的独有片段">是</span>'
+            : r.cited === false
+              ? '<span class="num" title="模型说话了，但没有复现这条注入的任何独有片段（只提了插件、或完全没提）">否</span>'
+              : '<span class="num" title="这一条还没有可判定的助手消息（cite 行早于 v0.3.8，或模型还没开口）">—</span>') + '</td>' +
           '<td class="mono">' + measuredCell + '</td>' +
           '</tr>'
       }).join('')
@@ -536,6 +666,14 @@
       notes.push('这个页面比插件新：API 还没有 <code>log.current</code> 段（插件需要重载才会用上新代码）。上面的红条按老口径判断，可能误报。')
     } else if ((Number(cur.markers) || 0) === 0) {
       notes.push('这份日志里没有 <code>apply</code> 行，认不出是哪一次加载之后的记录 —— 上面这些数字只是读到的片段，不能当作「现在健康」。')
+    }
+    // 测试夹具污染：会话名是 `s1` / 五字符短名的那批（2026-11-28 那次的指纹）。
+    // 只提示、不剔除 —— 上面的统计仍然含它们，所以要说清楚「数字里有水分」。
+    var testSessions = lg.testSessions || []
+    if (testSessions.length > 0) {
+      notes.push('这份日志里有 ' + testSessions.length + ' 个会话名像测试夹具（<code>' +
+        esc(testSessions.slice(0, 3).join(', ')) + (testSessions.length > 3 ? ' …' : '') +
+        '</code>）。它们已计入上面的统计，读数会因此偏移；用 <code>BETTER_DEBUG_TEST=1</code> 跑测试可以从源头避免。')
     }
     $('hist-note').innerHTML = notes.length > 0 ? ' ' + notes.join(' ') : ''
   }

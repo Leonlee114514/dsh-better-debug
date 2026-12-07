@@ -8,9 +8,414 @@
 
 ---
 
-## [未发布]
+## 0.3.9 — 2026-12-07
 
-暂无。
+### 修复（失败身份：幻影条目让 O 误报、P 永不开口）
+
+三条缺陷共用一条根因：`failureSetOf` 会把**不含失败语义**的行做成条目，而那些条目**每轮恒定不变**。
+
+| 现场 | 修复前产出的条目 | 为什么会造出来 |
+|---|---|---|
+| eslint 文件头 `C:\p\src\a.js` | `c:/p/src/a.js\|sha256("")[0:16]` | 带路径、无消息 → 走「有路径就成条」通道 |
+| jest 裸表头 `FAIL src/a.test.js` | `src/a.test.js\|sha256("FAIL")[0:16]` | 带路径带 `FAIL` → `looksLikeFailure` 为真 |
+| 全绿输出（go / cargo / dotnet） | `\|sha256(整段)` | 走兜底分支，整段压成一条 |
+
+后果链（都实测复现）：
+
+- **O 在健康 TDD 上误报**。健康节奏是「每轮修掉上一个错、引入一个全新的错」，各轮失败集合本该两两无交集；
+  幻影条目每轮都在，交集恒非空 → `flips` 数到 3 → 报振荡。构造 4 轮 eslint 不同错 + 每轮夹全绿，
+  修复前 `flips = 3`（误报），修复后 `flips = 0`。同一段序列去掉文件头行即回到 0，证明归因。
+- **P 在 jest 项目里永不开口**。整个文件的 N 条失败塌成一条恒定身份，`repairChain` 恒 0
+  （「2 失败 → 修掉 1 个 → 仍 1 失败 → 仍 1 失败」数不到 2，而 vitest 同形状能到 2）。
+- **全绿被读成一次失败**。go `ok  pkg  0.003s`、cargo `Compiling/Finished`、dotnet `Build succeeded.`
+  各自造出一条幻影，P 的收缩判据永远看不到收缩。
+
+改法：
+
+1. 「有路径、无消息」的行只贡献目标，不成条（`stripPathAndLocator` 去掉路径后为空则 `continue`）。
+2. jest 改成状态机：`FAIL <path>`（**路径之后为空**）只记目标，每个 `● 用例名` 块各自成条
+   （名字 + 块内消息 + 栈帧位置）。表头收窄到 `^FAIL\s+\S+\s*$` 是必须的 ——
+   `FAIL src/a.test.ts > suite > case 1` 这种带用例名的行是真正的失败陈述，吞掉它会让
+   「用例序号仍要分开」的断言反过来失败。
+3. vitest 同一个陷阱、同一个修法：`❯ test/pay.test.js (3 tests | 1 failed)` 也带路径带 `1 failed`，
+   于是身份是 `路径|sha256("(3 tests | 1 failed)")` —— 换一条用例指纹不变、1 条失败与 2 条失败
+   共用同一个集合。现在它只记目标，条目由 `× 用例名` 行各自产出。
+   收 `●` 与 `×`，**不收** `✕`（jest 尾部的汇总清单，`●` 块已经逐条产出过）与 `✗`（TAP/mocha 记号，
+   TAP 已有协议层分支）。
+4. pytest 清单行把**用例名**折进消息：`FAILED path::case - msg` 走 ` - ` 分支后只剩 `msg`，
+   两个用例只要断言文字相同就塌成一条（实测 size 2 → 1）。与第四轮缺陷 D（栈帧作用域）
+   同一条道理：目标相同、用例不同的两条失败，区分它们的只有用例名。
+5. 兜底分支先问「`core` 里有没有一条真的像失败」：没有 → 空集合（真全绿）；有失败迹象但认不出 →
+   `FAILSET_OPAQUE`。与 `core.length === 0` 分支用同一判据，保持「空」与「未知」的区分。
+
+同一轮里还修了第四处（**F15**）：`normalizeVolatile` 的耗时单位表没有裸 `s`，而 go 的
+`--- FAIL: TestA (0.00s)` / `FAIL\tpkg/a\t0.01s` 用的就是它 —— 同一个失败每跑一次换一次身份
+（实测 `0.01s` 与 `0.42s` 的两个集合只有一条相同），O 数不到「同一个失败回来了」、
+P 的 `shrunk`/`unchanged` 双双失效。补上裸 `s` 并加前导 `\b`（`case1s` 里的 `1s` 不能被吃）。
+
+回归位：`test/sim.mjs` 74b 组 12 条（含 4 种 runner 的全绿负样本 + 三条反向约束）与 30f2 组 7 条；
+端到端在 `test/probe/`（`failure-identity.mjs` 七个现场快照、`f-o-oscillation.mjs` 健康 TDD 序列、
+`p0-jest-chain.mjs` 补丁链累计），三个都带对照组，`npm run test:probe` 跑，已并入 `npm run verify`。
+
+### 修复（测量白名单：从子串改成命令头）
+
+`DEFAULT_MEASURE_COMMANDS` 的 16 个条目全是无锚点的子串正则，命令里任何位置出现
+`jest` / `tsc` / `pytest` 就算测量。实测 7 条常见「非测量」命令里 6 条误判：
+
+| 命令 | 改前 | 改后 |
+|---|---|---|
+| `git diff --stat` | true | false |
+| `npm install eslint --save-dev` | true | false |
+| `cat package.json \| grep jest` | true | false |
+| `ls node_modules/.bin/tsc` | true | false |
+| `git log --grep=pytest` | true | false |
+| `echo "run pytest later"` | true | false |
+
+测量是唯一能把 C 的盲改计数清零、把 A 重新上膛的动作，所以这 6 条误判等于给了
+「改 N 处没验证」一条一行 `cat` 的洗白路径。
+
+修法：16 条拆成 `MEASURE_HEAD`（每条锚在命令头），外面套一层允许 `cd X && ` 前缀的壳。
+`git diff --stat` 从默认值移除 —— 只读统计不产生新事实，需要它的人走用户追加项。
+`DEFAULT_MEASURE_COMMANDS` 由字符串数组改为**已编译的 RegExp** 并导出，`resolveConfig`
+里的 `new RegExp(…)` 自然退化掉，测试也能直接拿它做正负样本断言。
+
+回归位：`test/sim.mjs` 70b 组（14 条正样本 + 9 条负样本，**成对**才有效）。
+
+### 修复（run_code：注释与字符串里的命令名不算测量）
+
+旧实现对整段 `code` 原文跑白名单，于是 `// 下一步要跑 npm test` 与
+`const hint = "run npm test"` 都判成测量。改用 `stripCodeTrivia()` 先抹注释与字符串 ——
+它本来就是为 PTC 写入识别写的（注释里的 `writeFile` 不是写入），同一条纪律。
+
+**坑**：抹掉字符串后 `"npm test"` 只剩 `""`，只改那一行会让
+`await tools.bash({command:"npm test"})` 这条**真调用**被判成非测量。真调用必须走
+`codeCallArgs()` 的结构化取参单独判。回归位：`test/sim.mjs` 70c 组 9 条对照，
+其中「真调用」那一格就是钉这个坑的。
+
+### 修复（面板：首动作卡按比例分三档）
+
+`web/index.html` 的 `$('first').className = 'v good'` 是无条件的，0% 与 100% 在界面上
+长得一模一样。改成 `factRate >= 0.5 ? 'v good' : factRate >= 0.2 ? 'v warn' : 'v bad'`，
+并补 `.card .v.bad` 规则（`--bad` 两套调色板里本来就有，只是没有类名用它）。
+回归位：`test/panel.mjs` 11g 组 3 条。
+
+### 修复（裸命令的管辖范围取会话 cwd）
+
+`measureDirs(args)` 只读 `args.workdir` 与命令里的路径。裸 `npm test` 两者都没有 →
+空集合 → settler 走 `dirs.size === 0` 分支 `cleared = s.streakEdits.size`（**清全部**）。
+在 projA 跑一次绿的测试，projB 里改完没验证的记录一起被洗白，C 基本失效。
+
+修法：`measureDirs(args, cwd)` 与 `createMeasureSettler` 入参各加可选 `cwd`，
+调用点传 `session.header?.cwd`（宿主的公开读法，`dsh-agent-loop` /
+`dsh-api-session-controller:327` 都这么取）。`cwd` 可选 —— 老调用方不传还是旧行为，
+但插件内部一律传；少传的代价是清洗白，不是多报。
+
+| 调用（`streakEdits = {projA/a.js: 2, projB/b.js: 3}`） | cleared | 剩余 |
+|---|---|---|
+| `{command:'npm test', cwd:'C:/projA'}` | 1 | `c:/projB/src/b.js` |
+| `{command:'npm test'}`（旧行为） | 2 | 空 |
+
+回归位：`test/sim.mjs` 30a2 组 2 条。注意夹具的 `makeSession()` cwd 必须与用例里的
+编辑路径同一个方言（都 `C:/work`）—— 混着写 `/work` 与 `C:/work` 会让两边永远不相关，
+每次测量都 `cleared=0`，那是夹具自相矛盾，不是插件错了。
+
+### 修复（measureKey 把 cwd / workdir 编进 key）
+
+`measureKey('bash', {command:'npm test'})` 过去对任何目录都返回 `"bash|npm test"`，
+两个项目的测试共用一条 O series：「A 项目翻转 → B 项目翻转」被读成「同一条回路在振荡」。
+
+修法：`measureKey(tool, args, cwd)`，`scope = normDir(args?.workdir) || normDir(cwd)`，
+命令非空时 `` `${tool}|${script}|${scope}` ``（`scope` 为空退回旧形状，向后兼容）。
+
+回归位：`test/sim.mjs` 30a3 组 3 条。
+
+### 修复（引用判定逐行建 gram）
+
+`gramsOf` 按整段文本建 8-gram，每两行之间产生 7 个跨换行 gram。模型复述时换行位置几乎必变，
+那些 gram 永远不可能命中 —— 分母里塞了一半它抄不到的东西。
+
+实测一条 C 注入（178 字符）：整段 135 gram、逐行 100 gram，**25.9% 是跨行虚增**；
+换成「独有 gram」口径（减 `FRAME_GRAMS`）后 44 个里只有 9 个可达，**79.5% 不可达**。
+
+| 输入 | 改前 | 改后 |
+|---|---|---|
+| 逐行照抄观察行 | 8/44 = 0.182 → no（差 0.005） | 8/9 = 0.889 → yes |
+| 半句照抄 `自上次测量以来已经改了 4 处` | 2/44 = 0.045 → no | 2/9 = 0.222 → yes |
+| 同义改写 | 0/44 → no | 0/9 → **no（必须仍然 no）** |
+| 全文照抄 | 1.000 | 1.000 |
+
+修法：新增 `gramsOfLines()`（逐行 `split('
+')` 后各建 gram），`FRAME_GRAMS` 与
+`injectionQuoteRatio` 的**两侧**（注入侧与模型侧）全部改用它。只改一侧会让模型侧的
+跨行 gram 命中注入侧的行内 gram，判据反而放松。
+
+真机日志：`cite` 21 条里 `quoted=yes` 只有 3 条，其余 18 条全是 `grams=0/N` ——
+那不是模型没读，是分母不可达。
+
+回归位：`test/sim.mjs` 70d 组 4 条。第 4 条用「100 字符从中间断成两行，分母正好少 7 个」
+钉住逐行切这个实现事实（用互不相同的字符 —— 全 `'a'` 时所有 gram 是同一个，看不出差别）。
+
+### 修复（QUIET_PATTERN：`直接改` 的 lookahead 扩到一整组）
+
+只挡「过」时，「我已经直接改完了，你看看」「直接改了那一行，测试过了」「直接改一下这个函数」
+三条**全被判成祈使句**，整轮静音 —— 而它们都在陈述已经做的事或正在做具体改动，
+没有一条是「授权跳过验证」。扩成 `直接改(?!过|了|完|好|一下|下|这|那|它)`。
+
+实测 6 条：4 条描述性样本从 HIT 变不 HIT；`这个 bug 不用搜索也能看出来` 保持不 HIT；
+`直接改吧，别搜了` 仍然 HIT（靠 `别搜` 命中，不是靠 `直接改`）。
+
+回归位：`test/sim.mjs` 71 组新增 4 条。
+
+### 修复（F7 / SIG-1：慢变量跨 turn 存活）
+
+`turn/end` 直接 `state.delete(session)`，`turn/start` 又 `fresh(data.turn)` 全量重建。
+于是 O（同一条回路反复翻转）、P（补丁链）、F（同一目标上的错误变种）三个信号的语义
+都是跨 turn 的，实现只在 turn 内看。真机日志印证：P 只响过 1 次、F 与 O 各 0 次；
+`patchChainThreshold = 3` 要求**单 turn 内**连打三轮才开口，「一轮改一处」的真实节奏永不触发。
+
+`fresh(turn, carry)` 新增 carry 参数，字段按一条判据分：**这个字段描述的是「整个会话的历史」，
+还是「本 turn 的记账」？**
+
+`CARRY` 白名单（`lib/index.js:3058`）：`measureSeries` / `errorFamilies` / `failEpisodes` /
+`repairChain` / `lastFailWriteSeq` / `lastFailSet` / `seenFailTargets` / `clock` /
+`lastSearchClock` / `writeSeq` / `errorSeq` / `failSeq`。
+
+计数器必须跟着 carry，不能重新从 0 数：carry 过来的 `lastFailWriteSeq` / `series.lastWriteSeq`
+若比新 turn 的 `writeSeq` 大，`s.writeSeq > prevSeries.lastWriteSeq` 恒假 —— 那不是「没变化」，
+是坐标系换了原点。反过来 `fired` / `injectionsThisTurn` / `pendings` / `quiet` / `edits` /
+`streakEdits` 一律重置：它们是「本 turn 还能说几次」的预算，跨 turn 累积等于永久静音。
+
+`turn/end` 改为 `state.set(session, fresh(void 0, s))`（保留 CARRY、清空 turn 级），
+不再 `state.delete`。会话真正结束由 `session/disposed` 收拾。
+
+回归位：`test/sim.mjs` 32b / 32c 组 3 条。三轮拆成 2 + 1 跨 turn，开口只能发生在 turn 2；
+对照组证明 turn 2 的预算与 `fired` 确实重置了（A 仍会再响）。
+
+**实现时踩到的坑**：`fresh` 原本是 `=> ({ … })` 的表达式体，`Object.assign` 改写后
+`turn` 字段被漏掉（`turn` 只出现在 `{ turn, … }` 的简写里，改写时整行被替换掉了）。
+症状是 `s.turn` 恒 `undefined`，于是 `turnState` 每步都判「换了 turn」→ 每步重建 →
+A/B/C 全部静默、单测 64 条红。**教训**：把 `fresh` 从表达式体改成 `Object.assign` 时，
+`turn` 这种简写属性最容易丢，改完要先 `node -e` 打一行 `fresh(1).turn` 验一下。
+
+### 修复（面板死字段：advanced 四个阈值一起摆）
+
+`advanced.family` / `oscillation` / `patchChain` / `meta` 全都是 **apply 行里的配置值**
+（不是运行统计）：`family` = `4/3`（族次数/最少指纹数）、`meta` = `2/1`（futile 阈值/开关）。
+过去只画 `family`，另外三个在 API 里透出但界面一个字都不显示 —— 「O 到底几次才开口」
+「M 关掉了吗」只能去翻日志。现在 `web/index.html:447-450` 四个一起进 `boot` 摘要。
+
+### 修复（面板死路径：`?raw=1` 的版本号从写死改成常量）
+
+`lib/panel.js` 新增 `export const PANEL_API_VERSION = 4`，注释写明「改 `/api` 的字段形状
+就要 +1」。`?raw=1` 分支由写死 `version: 3` 改为 `version: PANEL_API_VERSION`。
+
+配套改了那条测试：过去钉死 `raw.body.includes('"version": 3')`，于是常量涨到 4 时
+测试红在「版本号不对」而不是「契约变了」—— 那条信息没有用。现在断言**常量本身**
+（`'"version": ' + PANEL_API_VERSION` 且 `PANEL_API_VERSION >= 4`），
+守住的是「raw=1 回的是版本探针，且版本号与导出常量一致」。
+
+### 修复（F10：`reported > total` / `silent` 为负 —— 改成收尾求交）
+
+`lib/panel.js` 的 `reported` / `turned` 过去是**增量累加**：见到 inject 行时若
+`outcomeInjs` 里已经有这个 inj 就 `reported += 1`，见到 outcome 行时若 inj 是新的也 `+1`。
+这套写法隐含一个前提：**注入行永远排在 outcome / change 行之前**。
+
+日志轮转跨界、片段拼接、`cat` 两段日志到一起时，这个前提会破。实测把 outcome 行放到
+inject 行之前：`injects.total=1` / `reported=2` / `silent=-1` —— 面板上「沉默 0 次」
+与「只注入过 1 次」同时成立，读数自相矛盾。
+
+修法：删掉两处增量累加，收尾时按集合求交：
+
+```js
+const countOverlap = (seen, known) => {
+  let n = 0
+  for (const inj of seen) if (known.has(inj)) n += 1
+  return n
+}
+const reportedNow = instrumented > 0 ? countOverlap(outcomeInjs, injectInjCounts) : Math.min(outcomeCount, injectCount)
+const turnedNow   = instrumented > 0 ? countOverlap(changeInjs, injectInjCounts) : Math.min(changeCount, injectCount)
+```
+
+求交天然满足 `0 ≤ reported ≤ total`，且**不需要知道行的先后** —— 顺序从「前提」降级成
+「不影响结果」。同时顺手修掉一个更隐蔽的情形：整段日志只剩 outcome 行（inject 行被轮转掉）时，
+旧写法数 `outcomeInjs.size` 会得到「注入 0 次、报告 3 次」；求交得 0。
+
+回归位：`test/panel.mjs` 11h 组 3 条（顺序反转）+ 11i 组 1 条（残缺片段）。
+**已验证能变红**：把旧的增量累加临时放回去，11h 立刻红在 `total=1 reported=2` / `silent=-1`。
+
+### 修复（打包：README 图片在 npm 包里 404）
+
+`package.json files` 漏了 `docs/` 与 `screenshots.json`，而 README 的两张截图用的是
+`raw.githubusercontent.com/.../HEAD/docs/screenshot-*.png`。从 npm 装回来的包没有这两个文件，
+图片链指向的是 GitHub，与包内是否有 docs 无关 —— 但 `screenshots.json`（面板截图清单）和
+本地预览都依赖它们，且发布契约检查（pack-check）只覆盖 `scripts` 里出现的路径，
+这一类「README 引用但不进包」的资产一条都查不出来。
+
+补进 `files`，`npm pack --dry-run` 确认 33 files / 577.7 kB，两张图与清单都在。
+
+README 的「已知问题」一节补了历次审查留档表（REVIEW / ALGO-REVIEW / CODE-REVIEW / PANEL-AUDIT
+四份共 2400+ 行），此前在 README 里一个字都没提。
+
+### 修复（对外口径与实现矛盾）
+
+README 与 `package.json` 都写着「不解析模型输出」，但 v0.3.8 新增的引用判定会读 `assistant/message`
+的 `reasoning` + `text`。口径改成准确描述：六个信号的判据不读模型输出，引用判定是**不参与判据的计量读数**。
+
+### 新增（引用判定：面板里第一个带因果含义的读数）
+
+面板过去只有一个关于「模型听了吗」的观测量：**提示后第一个动作是什么**。2026-12-04 在真机会话上
+量了一遍，这个数**证明不了因果**：
+
+- 注入之后首动作是测量的比例 **16.7%**（12/72）；而同一会话里随便挑一个 step、首动作是测量的
+  **基础概率就是 17.5%**（517/2952）。二项检验 **p = 1.000**，Wilson 95% CI [9.8%, 26.9%] 完全
+  包含基础概率。换句话说，这个读数在统计上和「碰巧」无法区分。
+- 16 个有注入的会话加权后基础概率 **11.0%**（9017 个 step），注入后 **4.8%**（2/42）—— 方向还是反的。
+- 更麻烦的是「原样继续率」也会骗人：`before=` 与 `first=` 相同只有 8.3%，但 `before=write` 有 35 条，
+  而 `first=` 永远不可能是 `write`（写入走 `fs/*-intent`，不是 `tool/call` 的名字）。排除这个词表
+  错配后真实原样继续率是 **16.2%**（6/37）。
+
+唯一能区分「因为提示」与「本来就要做」的，是模型**自己写的话**里有没有复现那条具体观察。
+所以新增一路埋点：订阅宿主的 `assistant/message` 事件，把模型这条消息的 `reasoning` + `text` 与
+注入原文比对。
+
+判据窄到只认注入独有片段（`lib/text.js` 的 `injectionQuoteRatio`）：归一化（去空白标点、小写）→
+取字符级 8-gram → **扣掉框架语**（`HEADER` / `RECOVERY` / `SKILL_HINT` / 每条模板与动作的原文，
+且用 `{n}` 占位符原样保留，这样「改了 4 次」里的数字留在独有那一侧）→ 独有 gram 命中率 ≥5% 判引用。
+
+选型实测（30 条真注入 vs 同一会话 2958 条对照助手消息）：
+
+| 判据 | 注入命中 | 对照命中 | 差 | z |
+|---|---|---|---|---|
+| 全量 8-gram（不去框架） | 30% | 12.7% | 17.3pp | 2.81 |
+| **去框架 8-gram，阈值 5%** | **13%** | **0.9%** | **12.4pp** | **6.56** |
+| 字符级 LCS ≥18 | 7% | 0.5% | 6.5pp | 4.46 |
+
+不用关键词的理由：宽口径（`plugin` / `插件` / `提醒` / `注入` / `better-debug`）命中 **97%**，但绝大多数
+是模型在自言自语「插件又提醒了」这类**元评论** —— 它说明模型注意到有个插件，不说明它读了那条观察。
+严格口径（只认注入独有短语）只有 **2%**（1/60）。两个数字差 95 个百分点，说明「提到了插件」和
+「引用了观察」是两件完全不同的事，判据必须窄。
+
+- [lib/text.js](lib/text.js)：新增 `injectionQuoteRatio(injected, said)` → `{total, hits, ratio, quoted}`。
+  `total === 0`（注入全是框架语）时 `quoted` 是 `null` 而不是 `false`。
+- [lib/index.js](lib/index.js)：`createDeliverer` 的 pending 多存 `text`（注入原文）与 `cited`；
+  `session/event` 新增 `assistant/message` 分支 —— 只比同一 turn、只记第一次反应、`total === 0` 不写行，
+  判定结果写新日志行 `cite session=… turn=… step=… inj=… after=… quoted=yes|no grams=命中/总数 ratio=…`。
+- [lib/panel.js](lib/panel.js)：`parseLine` 认 `cite`；聚合端按**唯一 inj** 去重（日志拼接/轮转重叠时
+  同一行会出现多次，按行累加会让分母涨得比注入数快）；`recent[].cited` 三态
+  （`true` / `false` / `null`）；输出 `citation{judged, quoted, rate, hits, grams, ratio}`，
+  `judged === 0` 时 `rate` 是 `null` 而不是 0。
+- [web/index.html](web/index.html)：新增「模型真的引用了那条观察」卡（与「提示后首个动作」并排），
+  最近触发表加「引用」列（三态，`—` 表示还没有可判定的助手消息）；「提示之后，模型第一个动作是什么」
+  那一节补上反证据（16.7% vs 17.5%，p = 1.000），说明它只描述行为、不能当因果证据。
+- 测试：`test/sim.mjs` 第 84 组 4 条（复述→yes、元评论→no、没说话→不写行、cite 行带 grams/ratio）；
+  `test/panel.mjs` 第 17 组 5 条（parseLine 两种 quoted、同 inj 去重、三态、无样本 rate 为 null、
+  gram 加权）；`scripts/check-panel.mjs` 补引用三态与越界断言。sim 387/387、panel 113/113。
+
+---
+
+### 修复（面板数据层审查：六处口径缺陷 + 一处测试污染）
+
+按 `PANEL-AUDIT.md` 逐条修复。每一条都先在真机日志上量出「面板显示 vs 真实」的差值，再改代码，
+改完用 `test/panel.mjs` 与 `test/sim.mjs` 钉住。结论：**面板的骨架是对的**（流式累加器、世代判定、
+鉴权、measure 回填都经得起核对），错的是几个统计口径与一处日志污染。
+
+- **read / grep / glob 的真转向被漏算**（最严重）。`READ_TOOLS` 只用来决定「change 行要不要记」，
+  `classifyTool` 却没有对应分支，于是读文件全落进 `other`。真机 64 条 change 行里 25 条（39%）是
+  read/grep/glob，全被记成「没转向」；`turned.byClass.search` 因此结构性恒 0。
+  修：`classifyTool` 补 `if (READ_TOOLS.has(name)) return 'read'`，`CLASS_KEYS` / `CLASS_LABEL` /
+  配色都加 `read` 桶。**老日志不用重写**——`reconcileClass()` 按行里带的工具名回溯归类。
+  实测转向率不变（45/72），但 `other` 从 25 条降到 0，read 桶如实显示 25 条。
+- **同一步内的注入步数恒为 0**。`steps = stepNow - pending.atStep`，而注入与第一个动作常在同一步，
+  相减即 0，中位数因此永远是 0（真机 100%）。修：改按**工具调用序号**算（`atClock`），最小为 1；
+  聚合端同时把 `steps=0` 排除在中位数之外（那是旧埋点，不是「0 步就到了」）。
+  实测 `medianSteps` 0 → 2.5。
+- **`searched` 列是一列装饰**。它写在 inject 行上，而那一行在**注入的瞬间**落盘，搜索必然还没发生，
+  实测 129/129 全 false。修：挪到 outcome 行（这时已经看到第一个动作），并做三态——
+  `是` / `否` / `—`（老 outcome 行没有这个字段，不能当成「没搜」）。
+- **「首个动作是测量或搜索」的文案与实现不符**。`search` 恒 0、`read` 又归 other，实际只数 verify。
+  修：三类都算，文案改为「首个动作就在取得新事实（测量 N · 搜索 N · 读文件 N）」。
+- **turn-bars 三根条之和小于总数**。第三条用 `observed - turned.total`，而 `turned.total` 只数窗口内转向，
+  于是 77.5% 的分母缺口看起来像「没转向」。修：按 `byClass` 求和后补一条差额，五根条之和恒等于 `observed`。
+- **`reported` 与 `byClass` 求和不等**（ALL 口径 102 vs 95）。inject 的 `inj` 被复用时，`reported` 加的是
+  该 id 的出现次数，分类桶却只 +1。修：两边都按**唯一 inj** 计。
+- **测试夹具写进了生产日志**（2026-11-28）。`resolveLogFile()` 的默认分支会落到
+  `~/.dsh/logs/better-debug.log`，测试没传 `logFile` 时就直接写进去了：376 行 / 31% 的日志是 fixture
+  （会话名 `s1` + 18 个五字符短名，`sample` 是 `C:/work/src/one.ts` 这种）。这批行把首动作测量占比
+  从 19.4% 抬到 44.1%、把 ok 率从 89.8% 压到 71.8%。
+  修：`resolveLogFile()` 识别测试进程（`BETTER_DEBUG_TEST` / `NODE_ENV=test` / `--test` /
+   `test/*.mjs` 路径）后**拒绝写默认路径**；面板对像测试夹具的会话名打提示（只标记、不剔除——
+  剔除会让总数与历史数字对不上）。生产日志已按指纹清洗，备份在 `better-debug.log.bak-before-clean-20261203`。
+- 顺带：`turn=[object Object]` 这类坏值渲染成 `—` 而不是 `0/…`；「最近触发」表补「只显示最近 40 条，共 N 条」；
+  新增「无效提醒（futile）」卡与页脚「本次加载：pid · 时间 · 阈值 · 窗口 · 预算」；
+  信号分布的提示文案改准（每次注入只归一个信号，各条之和**等于**触发次数，不是大于）。
+
+- [lib/index.js](lib/index.js)：`classifyTool` 加 read 分支；`resolveLogFile` 加测试进程守卫；
+  pending 加 `atClock`，`clockSteps()` 按调用序号算步数；outcome 行补 `searched=`。
+- [lib/panel.js](lib/panel.js)：`CLASS_KEYS` 加 read；`reconcileClass()` 回溯归类；唯一 inj 计数；
+  `searched` 三态回填；`steps=0` 不进中位数；`log.testSessions` 标记。
+- [web/index.html](web/index.html)：read 桶与配色；first 卡三类合计；turn-bars 五条恒等；
+  `turnCell()` 处理坏值；futile 卡；recent 条数说明；页脚加载信息；测试夹具提示。
+- 测试：`test/panel.mjs` 两条 `steps === 6 - injectedAt` 改 `steps === 1`（口径变了，语义不变）；
+  `test/sim.mjs` 新增 `classifyTool` 五条（read/grep/glob/ops_read_files/run_tests）与
+  「`resolveLogFile` 测试守卫」三条。sim 383/383、panel 107/107。
+
+---
+
+### 修复（面板：C 的现场在「最热文件」列里显示成「改了 1 次」）
+
+`blind=` 一直写在 inject 行里，面板从来不读它。那一列画的是 `worstEdits` / `worstStreak`，
+两个都只看**最热的那一个文件**；而 C 判的是 `blindWrites`——**全 turn 累计写入，跨文件相加**。
+于是「四个文件各改一次」在那一列是 `×1 盲×1`，C 却正确地按 4 开口：现场看起来像「改了 1 次就提醒」。
+
+真机核对（109 条 inject 行，按每行当时的 apply 阈值重算）：28 条真实会话的 C 注入**全部**满足
+`blind >= C 阈值`，其中 `blind` 分布 `{3:13, 4:14, 5:1}`；同时这 28 条的 `worstStreak < 4` 占 100%——
+C 与 A 的现场确实不相交，问题只在展示层。
+
+- [lib/panel.js](lib/panel.js)：`parseLine` 读 `blind=`，`recent` 透传 `blind`（老日志无此字段 → 0）。
+- [web/index.html](web/index.html)：最热文件那一格的 `title` 同时写出两个口径
+  （「最热文件本 turn 累计 N 次 · 自上次测量起连续 N 次（A 的判据）；全 turn 累计写入 N 次（C 的判据，跨文件相加）」），
+  表头补一句「这一列只看最热的那一个文件」。
+- 测试：`test/panel.mjs` 新增 8b 组 4 条（blind 全链路、老日志落 0、title 与表头文案在位）。
+
+---
+
+### 修复（跑探针脚本不算测量 —— 真机把「拿到新事实」记成了盲改）
+
+2026-12-02 13:17 的一次真实会话：模型写完 `_probe_body.py`，紧接着执行
+
+```
+cd "…/江苏省英才计划" && "…/dependencies/python/python.exe" _probe_body.py
+```
+
+拿到了「每篇末尾有一个空的 12pt 段落，`len=0`，被算进 body」这个新事实 —— 这是标准的测量。
+但命令串里一个 `measureCommands` 关键词都没有（不是 `pytest`、不是 `python -m pytest`），
+于是 `isMeasurement` 判 false：**measure 行没落盘、面板「测量」列停在 `—`、`outcome` 还把这步
+记成 `class=shell`**，C 的盲改计数继续往上加。
+
+这不是孤例。白名单里全是测试运行器与类型检查器，而「写一个几秒能跑完的探针脚本、然后跑它」
+恰好是 `stuck-gate` 方法论里最推荐的测量形态 —— 判据与推荐做法背道而驰。
+
+- [lib/index.js](lib/index.js)：新增 `measureScripts` 配置（默认 `DEFAULT_MEASURE_SCRIPTS`）。
+  `isMeasurement` 在白名单之外多认一条路，两道闸同时过才算：① 被执行的必须是**脚本文件**
+  （带源码扩展名、紧跟在解释器后面，跳过 `-File`/`-NoProfile` 这类选项）；② 去掉扩展名后的
+  词干带探针语义（`probe|diag|diagnose|verify|check|measure|bench|repro|inspect|ana|assert|test|spec`）。
+  `run_code` 侧用 `codeCallArgs` 结构化取参后同一套判据，注释与字符串里提到探针文件名不算。
+- 明确**不**认：`_rewrite_b.py` 这类改写脚本（不产生新事实，认了等于洗白 C）、`grep _probe_body.py`
+  （读文件不是跑脚本）、`git commit -m "_probe.py"`（参数里出现文件名不等于执行它）。
+- 测试：`test/sim.mjs` 第 28 组新增 13 条（真机原命令、`node probe.mjs`、`pwsh -File verify.ps1`、
+  `script_path` 单独给出、三类反例、`python -c`/`python -m`/`node -e`、cfg 缺 `measureScripts` 走默认、
+  `run_code` 里真调 `tools.bash` 与仅在字符串里提到探针的正反两例）。
+
+### 修复（面板：「测量」列永不停留在注入时的快照）
+
+面板那一格读的是 inject 行里的 `measured=`，它由 `tool/result` 结算时写进日志 —— 而 **inject 行在
+开口那一刻就已经落盘了**。于是哪怕模型下一秒就测了，那一行仍然是 `—`。聚合器里 `kind === 'measure'`
+分支只累加三个计数器，从不回看 `recent`。
+
+- [lib/panel.js](lib/panel.js)：measure 分支按 `session + turn` 倒查 `recent`，把结果回写成
+  `yes:<tool>:<ok|fail>`。**同 turn 内成功优先于失败** —— 后面再失败也不把已经拿到的成功降级；
+  没有对应注入的孤立 measure 行不造行。
+- 测试：`test/panel.mjs` 新增 8c 组 4 条（回填、失败也回填、成功不被后来的失败覆盖、孤立行不崩）。
 
 ---
 

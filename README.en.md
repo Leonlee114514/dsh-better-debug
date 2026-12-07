@@ -292,7 +292,7 @@ app: Settings → Built-in plugins → Discover, search for `dsh-better-debug`, 
 dsh plugin --profile web add dsh-better-debug
 
 # pin a version
-dsh plugin --profile web add dsh-better-debug@0.3.8
+dsh plugin --profile web add dsh-better-debug@0.3.9
 ```
 
 Local tarball (same content as the npm package, decided by the `files` allowlist; a relative path is

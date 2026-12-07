@@ -7,8 +7,13 @@
 
 - **不调 LLM** —— 全部判据是事件计数、路径匹配与字符串归一化，同一段事件序列必然得到同一结论。
 - **不改 agent loop** —— 只往 `messages` 末尾追加一条用户消息，不 `reject`，不拦截工具调用。
-- **不解析模型输出** —— 唯一被读取的用户输入是用户消息，且只用于匹配「别搜 / 直接改」这类静音短语；
-  不存储、不落盘、不外传，日志里只有一个布尔量。
+- **不解析模型输出做判据** —— 六个信号（盲改 / 重复报错 / 错误族 / 验证振荡 / 补丁链 / 干预失效）
+  全部只读工具事件与用户消息；用户消息只用于匹配「别搜 / 直接改」这类静音短语。
+  v0.3.8 起另有一项**纯计量**读数：把助手消息与注入原文做 8-gram 比对，算出「这条注入有没有被引用」，
+  它只进面板与日志的 `cite` 行，**不参与任何信号判据**，也不改变注入与否。
+  所有文本都在内存里比对，不落盘、不外传。
+  （0.3.9 起比对按**逐行**建 gram：旧版按整段建，跨换行的 8-gram 模型复述时几乎不可能命中，
+  分母里 79.5% 是它抄不到的东西，引用率因此长期恒 0。这条只改分母，不改判据。）
 
 一句话：把「卡住要停下来建回路」这条自觉条款，从提示词层移到代码层。
 
@@ -89,7 +94,7 @@ inject session=… turn=1 step=19 signals=O inj=e7db4417 chars=235 tokens=204 fi
 | --- | --- | --- |
 | 硬测量 | `verify` `run_tests` `run_test`（装了 `dsh-lsp-actions` 时含 `lsp_diagnostics`） | 恒为测量 |
 | 软测量 | `ops_bash` `bash` `shell` `pwsh` | 命令命中 `measureCommands`，或描述命中 `measureIntent` 且命令不是 `ls/dir/cat/type/head/tail` |
-| PTC 根调用 | `run_code` | `code` 里出现 `measureCommands` 白名单命令才算测量；不看 `measureIntent`（裸 `test` 对整段代码测等于「注释里提到测试就算测过了」）。子调用逐个按自己的工具名判 |
+| PTC 根调用 | `run_code` | `code` 里出现 `measureCommands` 白名单命令，或 `code` 里真的调工具跑了一个探针脚本（按 `codeCallArgs` 取参，注释与字符串里的不算）；不看 `measureIntent`（裸 `test` 对整段代码测等于「注释里提到测试就算测过了」）。子调用逐个按自己的工具名判 |
 | 搜索 | `web_search` `research` `advanced_search` `multi_search` `platform_search` `domain_search` `cache_search` `video_search` | 视为取得外部先验 |
 | 方法论 | `skill` | 计为有效转向 |
 | 编辑 | `edit` `write` `ops_write` `str_replace` `apply_patch` `notebook_edit` | 计入写入序号 |
@@ -101,6 +106,19 @@ inject session=… turn=1 step=19 signals=O inj=e7db4417 chars=235 tokens=204 fi
 `pytest`、`vitest`、`jest`、`mocha`、`go test`、`cargo test`、`dotnet test`、`tsc`、`eslint`、
 `ruff check`、`mypy`、`git diff --stat`，可用 `measureCommands` 覆盖。生成物与锁文件由
 `excludePaths` 排除。
+
+**跑探针脚本也算测量。** 白名单之外还有一条路：`python _probe_body.py`、`node probe.mjs`、
+`pwsh -File .\verify.ps1` 这类「解释器 + 探针脚本」的调用。判据是两道闸一起过 ——
+
+1. 被执行的必须是**脚本文件**（带源码扩展名，且紧跟在解释器后面，跳过 `-File`/`-NoProfile` 这类选项）；
+2. 文件名去扩展名后带探针语义，由 `measureScripts` 决定，默认覆盖
+   `probe / diag / diagnose / verify / check / measure / bench / repro / inspect / ana / assert / test / spec`。
+
+`_rewrite_b.py` 这种改写脚本**不算**（它不产生新事实，认了等于把 C 洗白）；`grep _probe_body.py`、
+`git commit -m "_probe.py"` 也**不算**（那是读文件 / 传参数，不是跑脚本）。这条判据是为
+2026-12-02 的一次真机漏判加的：模型写完 `_probe_body.py` 立刻执行它，拿到了「每篇末尾有一个空的
+12pt 段落」这个新事实，但命令里一个白名单关键词都没有，于是 measure 行没落盘、面板显示 `—`、
+`outcome` 还把它记成 `class=shell`。用 `measureScripts` 可覆盖。
 
 `measureIntent` 只对**软测量工具的描述**生效（模型自称在验证），不参与 `run_code` 的判定：
 那个正则含裸 `test` / `measure` / `diagnos`，拿去测整段脚本文本会把「注释里写了测试」也算成
@@ -257,7 +275,7 @@ M 的完整模板：
 dsh plugin --profile web add dsh-better-debug
 
 # 指定版本
-dsh plugin --profile web add dsh-better-debug@0.3.8
+dsh plugin --profile web add dsh-better-debug@0.3.9
 ```
 
 本地 tarball（内容与 npm 包同源，由 `files` 白名单决定；相对路径按**当前工作目录**解析）：
@@ -339,6 +357,7 @@ profile 的 patch 里。
     doneOnPresent: true           # present 成功后休眠
     measureCommands: ""           # 覆盖测量命令正则；空 = 内置清单
     measureIntent: ""             # 覆盖测量意图正则
+    measureScripts: ""            # 覆盖「探针脚本」词干正则（跑探针脚本也算测量）
     excludePaths: ""              # 覆盖盲改排除路径正则
     logFile: "~/.dsh/logs/better-debug.log"
     logMaxBytes: 2097152          # 单文件上限（64 KiB–64 MiB），到量轮转
@@ -346,7 +365,7 @@ profile 的 patch 里。
     panel: true                   # 只读面板路由
 ```
 
-数值越界会被取整后夹到边界值；三个正则键传入非法正则会回退内置默认并记 warn；`enabled: false` 时
+数值越界会被取整后夹到边界值；四个正则键传入非法正则会回退内置默认并记 warn；`enabled: false` 时
 不注册任何 listener。
 
 `logFile` 的四种取值：
@@ -378,6 +397,7 @@ inject   session=… turn=… step=… signals=A inj=78ed6bc3 chars=… tokens=�
 outcome  session=… inj=… after=A first=ops_bash class=verify steps=1 before=write
 measure  session=… tool=ops_bash ok=false exit=1 cleared=1
 change   session=… inj=… after=A tool=ops_bash class=verify steps=1
+cite     session=… turn=… step=… inj=… after=A quoted=yes|no grams=命中/总数 ratio=0.182
 futile   session=… inj=… after=A count=1 window=6
 arm      session=… turn=… writes=4
 suppress session=… reason=done
@@ -388,7 +408,39 @@ suppress session=… reason=done
 转向延迟；M 的 inject 行额外带 `futile=N`。
 
 面板位于 **设置 → better-debug**（或 `http://<web-origin>/better-debug`），只读、5 秒自刷新，展示触发
-分布、覆盖会话、提示后首个动作、测量回路、窗口内转向率与中位步数。
+分布、覆盖会话、模型是否引用了那条观察、提示后首个动作、测量回路、窗口内转向率与中位步数、
+无效提醒数（futile）。
+
+动作分七类：`verify` 测量、`search` 查外部资料、`read` 读文件 / 搜内容、`edit` 继续改代码、
+`shell` 命令但没测量、`method` 读方法论、`other` 其它。`read` 是**转向**：读文件是在取得新事实，
+不是带病继续改 —— 它以前被归进 `other`，于是「窗口内没转向」那根条长期偏长 35.5%。
+老日志不重写：面板按行里带的工具名回溯归类。
+
+「已搜」列是三态：`是` / `否` / `—`。`—` 表示那条注入的 `outcome` 行早于 v0.3.7，日志里没有
+这个字段 —— 不能当成「没搜」。「中位步数」按工具调用序号算，同一步内连发多个调用也算 1 步。
+
+**「模型真的引用了那条观察」是面板里唯一带因果含义的读数。** 它订阅宿主的 `assistant/message`
+事件，把模型这条消息的 `reasoning` + 正文与注入原文比对：归一化后取字符级 8-gram，**扣掉框架语**
+（表头、恢复条件、每条模板与动作的原文，占位符原样保留），剩下的才是这条注入独有的片段
+（那个数字、那个文件、那个报错），独有片段命中率 ≥5% 判为「引用了」。
+
+为什么需要它：另一个读数「提示后首个动作」**证明不了因果**。真机实测注入后首动作是测量的比例
+16.7%（12/72），而同一会话里随便挑一个 step 的基础概率就有 17.5%（517/2952）——二项检验 p = 1.000，
+Wilson 95% CI [9.8%, 26.9%] 完全包含基础概率。所以面板同时摆两张卡：一张说「它做了什么」，
+一张说「它有没有读懂」，两者不能互相替代。
+
+判据也不能用关键词：宽口径（`plugin` / `插件` / `提醒` / `注入`）命中 97%，但绝大多数是模型在
+自言自语「插件又提醒了」这类元评论；严格口径（只认注入独有短语）只有 2%。两个数差 95 个百分点，
+所以判据必须窄到只认那条具体观察。三种判据的判别力实测：不去框架 8-gram z = 2.81（假阳性太多）、
+去框架 8-gram 阈值 5% **z = 6.56**（采用）、字符级 LCS ≥18 z = 4.46。
+
+表格里的「引用」列同样是三态：`是` / `否` / `—`。`—` 表示那条注入还没有可判定的助手消息
+（`cite` 行早于 v0.3.8，或模型还没开口）—— 不能当成「没引用」，那会把引用率凭空压低。
+`citation.judged === 0` 时面板显示「还没开始记」而不是「0%」。
+
+表格里的「测量」列是**回填**的：注入行里记的是注入那一刻的快照（`measured=`），而测量必然发生在
+注入之后，所以面板按 `session + turn` 把后续的 `measure` 行写回那一格，同一个 turn 里成功优先于失败。
+不回填的话每一行都会停在 `—`，看上去像「提醒了却一次都没测量」—— 那正是它一开始的样子。
 `panel: false` 可关闭路由，不影响闸门。
 
 **路由复用宿主的准入闸**：每个请求先过 `ctx.get('connection').requestRejection(req)`，与官方插件同一条
@@ -416,14 +468,16 @@ suppress session=… reason=done
 ## 本地验证
 
 ```bash
-node test/sim.mjs           # 382 个用例：闸门语义、四套 runner 语料、可移植性
-node test/panel.mjs         # 100 个用例：日志解析、聚合、世代判定、埋点、准入闸
+node test/sim.mjs           # 421 个用例：闸门语义、四套 runner 语料、可移植性
+node test/panel.mjs         # 113 个用例：日志解析、聚合、世代判定、埋点、准入闸
 node test/client.mjs        # 16 个用例：客户端 facade 契约（inject 声明、座位注册）
 node scripts/judge-health.mjs test/fixtures/better-debug.sample.log   # 判据体检（样本日志应全 PASS）
 npm run test:posix          # 以 POSIX 路径语义重跑 sim + panel
 npm run test:linux          # 以 Linux 平台语义（区分大小写）重跑
-npm run test:slow           # 落盘延迟 400ms，验证「等条件」而非「等时长」（101 条）
+npm run test:slow           # 落盘延迟 400ms，验证「等条件」而非「等时长」（114 条）
+npm run test:probe          # 端到端信号回路：健康 TDD 不误报 O、jest 补丁链能累计（各带对照组）
 npm run verify              # 全部（含语法检查、死代码、发布契约）
+npm run panel-audit         # 面板读数自洽性：分类桶之和 = 分母、条之和 = observed、中位步数 ≥ 1
 npm run judge-health        # 拿真实日志算四个数：0 健康 / 1 越界或无数据 / 2 读不到日志
 ```
 
@@ -495,6 +549,17 @@ Flavell（*American Psychologist* 34, 1979）把认知监控定义为对自身�
 
 三份文档的分工：「适用范围与边界」（本节上面）写的是**设计上接受的边界**，KNOWN-ISSUES 写的是
 **实现上尚未修掉的问题**，CHANGELOG 写的是**已经修掉的问题**。
+
+### 历次审查留档
+
+四份深度审查按版本累积，每一份都带实测复现命令，问题条目编号在后续文档里被引用：
+
+| 文档 | 版本 | 内容 |
+|---|---|---|
+| [REVIEW-0.3.8.md](./REVIEW-0.3.8.md) | v0.3.8 | 全面审查（设计 / 面板 / 算法三层）：17 条缺陷、修复补丁、测试盲区分析，§10 逐条记录落地与回归位 |
+| [ALGO-REVIEW.md](./ALGO-REVIEW.md) | v0.3.6 | 判据与算法层深审：失败身份、信号阈值、跨 turn 序列 |
+| [CODE-REVIEW.md](./CODE-REVIEW.md) | v0.3.5 | 代码结构与宿主契约审查 |
+| [PANEL-AUDIT.md](./PANEL-AUDIT.md) | v0.3.6 | 面板读数自洽性审计 |
 
 ## 变更记录
 

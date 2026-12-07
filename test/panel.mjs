@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, createLogWriter } from '../lib/index.js'
-import { aggregate, createRequestGate, parseLine, parseLog, scanFields, estimateTokens, readAggregate, registerPanel } from '../lib/panel.js'
+import { aggregate, createRequestGate, parseLine, parseLog, scanFields, estimateTokens, readAggregate, registerPanel, PANEL_API_VERSION } from '../lib/panel.js'
 import { charsFor, messageText } from '../lib/text.js'
 
 // record() 是 appendFile，插件里刻意不 await（不能因为写日志拖慢每一步）。
@@ -385,7 +385,10 @@ function check(label, pass, detail) {
       // 上一动作是「写入」本身（走 fs/write-intent，没有对应的 tool/call），
       // 不能变成 '-' —— 否则面板没法说「从改转到了测」。
       outcome.before === 'write' &&
-      outcome.steps === 6 - injectedAt,
+      // steps 现在数的是「隔了几次工具调用」（clock 差），不是步号差。
+      // 注入发生在第 5 步的 pre-step，之后只有第 6 步这一次 tool/call → 1。
+      // 以前按步号差算也是 1，但同一步内连发多个调用时会恒为 0，中位数因此永远是 0。
+      outcome.steps === 1,
     outcome ? `${outcome.cls}/${outcome.first} steps=${outcome.steps} before=${outcome.before}` : 'no outcome line'
   )
   check(
@@ -395,7 +398,7 @@ function check(label, pass, detail) {
   )
   check(
     '埋点：窗口内转向写出 change 行',
-    change !== void 0 && change.after === 'A' && change.tool === 'ops_bash' && change.steps === 6 - injectedAt,
+    change !== void 0 && change.after === 'A' && change.tool === 'ops_bash' && change.steps === 1,
     change ? `${change.tool} steps=${change.steps}` : 'no change line'
   )
   const a = aggregate(records, { logFile, exists: true, bytes: text.length })
@@ -442,7 +445,106 @@ function check(label, pass, detail) {
   )
 }
 
-// ── 9. done-state 的 suppress 行要能被面板读出来（醒着但故意不出声 ≠ 没挂上）
+// ── 8b. C 的现场标识 blind 必须到得了面板（否则 C 的行看起来像「改了 1 次就开口」）
+// 三个字段口径不同：worstEdits/worstStreak 只看**最热的那一个文件**，
+// blind 是**全 turn 累计写入**（跨文件相加）。四个文件各改一次时前两个是 1、
+// blind 是 4 —— C 正是靠 4 开口，只画前两个就把 C 的现场写成「改了 1 次」。
+{
+  const text = [
+    '2026-11-11T00:00:00.000Z inject session=s-1 turn=1 step=4 signals=C inj=k1 chars=178 files=4 worstEdits=1 worstStreak=1 worstErrors=0 searched=false measured=no blind=4',
+    // 老日志没有 blind= 这个字段：不能崩、不能编数，落 0。
+    '2026-11-11T00:00:01.000Z inject session=s-1 turn=2 step=4 signals=A inj=k2 chars=305 files=1 worstEdits=4 worstStreak=4 worstErrors=0 searched=false measured=no'
+  ].join('\n')
+  const records = parseLog(text)
+  const a = aggregate(records, { logFile: '', exists: true, bytes: text.length })
+  const c = a.recent.find((r) => r.inj === 'k1')
+  const old = a.recent.find((r) => r.inj === 'k2')
+  check(
+    '面板读得到 C 的判据 blind（与 worstEdits/worstStreak 不同轴）',
+    records[0].blind === 4 && c.blind === 4 && c.worstEdits === 1 && c.worstStreak === 1,
+    `blind=${c.blind} worstEdits=${c.worstEdits} worstStreak=${c.worstStreak}`
+  )
+  check(
+    '老日志没有 blind= → 落 0，不编数也不崩',
+    records[1].blind === 0 && old.blind === 0,
+    `old.blind=${old.blind}`
+  )
+
+  // 页面必须把 blind 说出来：只画 ×1 会让 C 的行看起来没到阈值。
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
+  const rowStart = html.indexOf("'<td class=\"mono\" title=\"' +")
+  const rowBlock = rowStart >= 0 ? html.slice(rowStart, rowStart + 900) : ''
+  check(
+    '最近触发表的 title 里写出 blind，并标明它是 C 的判据',
+    rowBlock.includes('r.blind') && rowBlock.includes('C 的判据'),
+    rowStart >= 0 ? 'has-blurb=' + rowBlock.includes('C 的判据') : 'row-not-found'
+  )
+  check(
+    '表头点明这一列只看最热文件（否则 blind 与本列对不上时无法自证）',
+    html.includes('这一列只看最热的那一个文件'),
+    'header-hint=' + html.includes('这一列只看最热的那一个文件')
+  )
+}
+
+// ── 8c. 注入后才发生的测量必须回填到那一行的「测量」格
+// 注入行里的 measured= 是注入那一刻的快照，测量永远发生在注入之后。
+// 不回填的话表格永远显示 `—`，看上去像「提醒了却一次都没测量」。
+{
+  const text = [
+    '2026-11-11T00:00:00.000Z arm session=s-1 turn=3 step=16 writes=4',
+    '2026-11-11T00:00:01.000Z inject session=s-1 turn=3 step=16 signals=C inj=k1 chars=178 files=4 worstEdits=1 worstStreak=1 worstErrors=0 searched=false measured=no blind=4',
+    '2026-11-11T00:00:02.000Z outcome session=s-1 inj=k1 after=C first=bash class=shell steps=0 before=write',
+    '2026-11-11T00:00:03.000Z measure session=s-1 turn=3 tool=bash ok=true exit=0 cleared=1',
+    // 另一个 turn 的测量不能串到上面那行去
+    '2026-11-11T00:00:04.000Z inject session=s-1 turn=4 step=2 signals=A inj=k2 chars=178 files=1 worstEdits=4 worstStreak=4 worstErrors=0 searched=false measured=no blind=4',
+    '2026-11-11T00:00:05.000Z measure session=s-1 turn=4 tool=pwsh ok=false exit=1 cleared=0'
+  ].join('\n')
+  const records = parseLog(text)
+  const a = aggregate(records, { logFile: '', exists: true, bytes: text.length })
+  const k1 = a.recent.find((r) => r.inj === 'k1')
+  const k2 = a.recent.find((r) => r.inj === 'k2')
+  check(
+    '注入后发生的测量回填到同一 session+turn 的注入行',
+    k1.measured === 'yes:bash:ok',
+    `k1.measured=${k1.measured}`
+  )
+  check(
+    '失败测量也回填（面板要能区分「测了但没过」与「根本没测」）',
+    k2.measured === 'yes:pwsh:fail',
+    `k2.measured=${k2.measured}`
+  )
+
+  // 同一 turn 里先失败后成功：成功不能被后来者盖回 fail，也不能被反着盖。
+  const mixed = aggregate(
+    parseLog(
+      [
+        '2026-11-11T00:00:00.000Z inject session=s-1 turn=1 step=2 signals=C inj=k3 chars=1 files=1 worstEdits=1 worstStreak=1 worstErrors=0 searched=false measured=no blind=4',
+        '2026-11-11T00:00:01.000Z measure session=s-1 turn=1 tool=bash ok=true exit=0 cleared=0',
+        '2026-11-11T00:00:02.000Z measure session=s-1 turn=1 tool=bash ok=false exit=1 cleared=0'
+      ].join('\n')
+    ),
+    { logFile: '', exists: true, bytes: 1 }
+  )
+  const k3 = mixed.recent.find((r) => r.inj === 'k3')
+  check(
+    '同 turn 先成功后失败 → 保留 ok（不把已经拿到的事实降级）',
+    k3.measured === 'yes:bash:ok',
+    `k3.measured=${k3.measured}`
+  )
+
+  // 没有对应注入的测量（日志被轮转截断）不能崩，也不能凭空造行。
+  const orphan = aggregate(
+    parseLog('2026-11-11T00:00:00.000Z measure session=s-9 turn=7 tool=bash ok=true exit=0 cleared=2'),
+    { logFile: '', exists: true, bytes: 1 }
+  )
+  check(
+    '无对应注入的 measure 行不崩、不造行',
+    orphan.recent.length === 0 && orphan.measures.total === 1,
+    `recent=${orphan.recent.length} measures=${orphan.measures.total}`
+  )
+}
+
+
 {
   const text = [
     '2026-11-11T00:00:00.000Z apply pid=1 logFile=C:/x.log A=3 B=2 C=3 budget=3 window=6 panel=true',
@@ -705,6 +807,93 @@ function check(label, pass, detail) {
   check('方案层四条条形各有自己的填充色（亮暗两套）', fills.length === 4, `fills=${fills.join('')}`)
 }
 
+// ── 11g. 首动作卡的颜色必须按比例分档，不能恒绿
+//
+// 这张卡的语义是「这个插件有没有用」，而它的值可以低到 0%（提示后每次都在盲改）。
+// 无条件 `className = 'v good'` 让 0% 与 100% 在界面上长得一模一样 —— 比数字错更严重，
+// 是结论错。同一面板的引用卡（`:479`）有 0.2 的阈值，这里必须有同量级的分档。
+// 页面脚本在浏览器里跑，所以按 11d 的老办法做源码断言：找到那一行，要求它是三元式。
+{
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
+  // 页面里 `$('first').className` 有两处：`reported === 0` 的 muted 分支，
+  // 以及真正分档的那一行。必须取带三元式的那一行 —— 取第一处会把「空状态置灰」
+  // 误判成「恒绿没修」，那是断言写错，不是页面错。
+  const line = html.split('\n').find((l) => l.includes("$('first').className") && l.includes('?')) ?? ''
+  const banded = /\?\s*'v good'\s*:\s*[^\n]*\?\s*'v warn'\s*:\s*'v bad'/.test(line)
+  check('首动作卡按比例分三档（good / warn / bad），不是恒绿', banded, line.trim().slice(0, 90))
+
+  // 分档必须真的读比例，不能又变成另一个常量。
+  const usesRate = /factRate\s*>=/.test(line)
+  check('分档判据用的是比例本身（factRate），不是另一个常量', usesRate, line.trim().slice(0, 90))
+
+  // `v bad` 必须真有样式规则，否则暗色/亮色下它只是一个没有颜色的类名。
+  const styleStart = html.indexOf('<style>')
+  const styleEnd = html.indexOf('</style>')
+  const style = styleStart >= 0 && styleEnd > styleStart ? html.slice(styleStart + '<style>'.length, styleEnd) : ''
+  check('v bad 有对应的颜色规则（否则红色档等于没实现）', style.includes('.card .v.bad {'), 'rule=' + style.includes('.card .v.bad {'))
+}
+
+// ── 11h. reported 必须与 total 求交，不能增量累加
+//
+// 增量累加隐含一个前提：「注入行永远排在 outcome / change 行之前」。日志轮转跨界、
+// 片段拼接、或把两段日志 cat 到一起时，这个前提会破 —— 那时 reported 在还没见到
+// 注入行的时候就 +1，最终 `reported > total`、`silent` 变负（面板上「沉默 0 次」
+// 与「注入 1 次」并存，读数自相矛盾）。
+//
+// 这里把 outcome 行**放到** inject 行前面，钉住「顺序无关」这个性质。
+{
+  const lines = [
+    // outcome 先出现（模拟轮转后只剩后半段、或两段日志拼接）
+    '2026-11-07T02:02:10.000Z outcome session=s-1 turn=1 inj=i1 after=A first=ops_bash class=verify steps=1 before=edit',
+    '2026-11-07T02:02:20.000Z change session=s-1 turn=1 inj=i1 after=A tool=ops_bash class=verify steps=1',
+    // 注入行在后
+    '2026-11-07T02:02:00.000Z inject session=s-1 turn=1 step=3 signals=A inj=i1 chars=305 tokens=200 files=1 worstEdits=3 worstStreak=3 worstErrors=0 searched=false measured=no'
+  ]
+  const a = aggregate(parseLog(lines.join('\n')), {
+    logFile: 'C:/x.log',
+    exists: true,
+    bytes: lines.join('\n').length
+  })
+  check(
+    '11h: outcome 行早于 inject 行时，reported 仍 ≤ total',
+    a.injects.total === 1 && a.firstAction.reported === 1,
+    `total=${a.injects.total} reported=${a.firstAction.reported}`
+  )
+  check(
+    '11h: silent 不为负（顺序无关）',
+    a.firstAction.silent === 0,
+    `silent=${a.firstAction.silent}`
+  )
+  check(
+    '11h: turned 同样按交集算，不超过注入数',
+    a.turned.total === 1 && a.turned.total <= a.injects.total,
+    `turned.total=${a.turned.total} injects=${a.injects.total}`
+  )
+}
+
+// ── 11i. 只有 outcome 没有 inject 的残缺片段：reported 记 0，不虚增
+//
+// 这是上一条的极端情况：整段日志只剩 outcome 行（inject 行被轮转掉了）。
+// 这时没有任何「注入」可言，reported 必须是 0 —— 数 outcomeInjs.size 会得到 3，
+// 于是面板显示「注入 0 次、报告 3 次」。
+{
+  const lines = [
+    '2026-11-07T02:02:10.000Z outcome session=s-1 turn=1 inj=x1 after=A first=ops_bash class=verify steps=1 before=edit',
+    '2026-11-07T02:02:20.000Z outcome session=s-1 turn=1 inj=x2 after=B first=edit class=edit steps=2 before=ops_read_files',
+    '2026-11-07T02:02:30.000Z outcome session=s-1 turn=1 inj=x3 after=C first=web_search class=search steps=1 before=edit'
+  ]
+  const a = aggregate(parseLog(lines.join('\n')), {
+    logFile: 'C:/x.log',
+    exists: true,
+    bytes: lines.join('\n').length
+  })
+  check(
+    '11i: 只剩 outcome 行（无 inject）时 reported 为 0',
+    a.injects.total === 0 && a.firstAction.reported === 0 && a.firstAction.silent === 0,
+    `total=${a.injects.total} reported=${a.firstAction.reported} silent=${a.firstAction.silent}`
+  )
+}
+
 // ── 12. 转向率必须按 inj= 关联注入，不能数行数（否则 >100% / silent 为负）
 {
   const lines = []
@@ -862,10 +1051,16 @@ function check(label, pass, detail) {
   )
 
   const raw = await call('/better-debug/api?raw=1')
+  // 断言**常量本身**，不写死数字：过去这里钉死 `"version": 3`，于是常量涨到 4 时
+  // 测试红在「版本号不对」而不是「契约变了」—— 那条信息没有用。
+  // 真正要守住的是「raw=1 回的是版本探针，且版本号与导出常量一致」。
   check(
-    'registerPanel: raw=1 走另一条分支（面板用来判断后端版本）',
-    raw.status === 200 && raw.body.includes('\"version\": 3'),
-    'status=' + raw.status
+    'registerPanel: raw=1 回版本探针，版本号与 PANEL_API_VERSION 一致',
+    raw.status === 200 &&
+      raw.body.includes('"version": ' + PANEL_API_VERSION) &&
+      raw.body.includes('"id": "dsh-better-debug"') &&
+      PANEL_API_VERSION >= 4,
+    'status=' + raw.status + ' version=' + PANEL_API_VERSION
   )
 
   const miss = await call('/better-debug/nope')
@@ -1155,6 +1350,73 @@ function check(label, pass, detail) {
 
   rmSync(dir, { recursive: true, force: true })
 }
+// ── 17. cite 行：模型自己写的话有没有复现那条注入的具体观察
+//
+// 这一节守的是「因果不能靠猜」这条线。面板过去的观测量只有「提示后第一个动作」，
+// 而那个数在统计上和碰巧无法区分（真机实测 16.7% vs 基础概率 17.5%，p = 1.000）。
+// 引用判定是唯一能反驳「碰巧」的读数，所以它的解析、去重、三态都必须逐条钉住。
+{
+  const citeLine = (inj, quoted, hits, grams) =>
+    `2026-12-04T01:00:00.000Z cite session=s-1 turn=1 step=3 inj=${inj} after=C quoted=${quoted} grams=${hits}/${grams} ratio=0.182`
+  const injectLine = (inj) =>
+    `2026-12-04T00:59:00.000Z inject session=s-1 turn=1 step=3 signals=C inj=${inj} chars=300 tokens=200 files=1 worstEdits=1 worstStreak=1 worstErrors=0 searched=false measured=no`
+
+  const parsed = parseLine(citeLine('i1', 'yes', 8, 44))
+  check(
+    'parseLine 认 cite：quoted/grams 两段都解出来',
+    parsed.kind === 'cite' && parsed.quoted === true && parsed.hits === 8 && parsed.grams === 44 && parsed.after === 'C',
+    JSON.stringify({ kind: parsed.kind, quoted: parsed.quoted, hits: parsed.hits, grams: parsed.grams })
+  )
+  const parsedNo = parseLine(citeLine('i1', 'no', 0, 44))
+  check('parseLine 认 cite：quoted=no 与 quoted=yes 必须分开', parsedNo.quoted === false && parsedNo.hits === 0, `quoted=${parsedNo.quoted}`)
+
+  // 去重：同一个 inj 只认第一次判定。日志被拼接 / 轮转重叠时会出现重复行，
+  // 按行累加会让分母涨得比注入数快 —— 「引用率」的分母就不再是注入了。
+  const dup = aggregate(parseLog([injectLine('i1'), citeLine('i1', 'yes', 8, 44), citeLine('i1', 'no', 0, 44)].join('\n')), {})
+  check(
+    '聚合：同一个 inj 的 cite 只记第一次（分母不随重复行增长）',
+    dup.citation.judged === 1 && dup.citation.quoted === 1 && dup.citation.rate === 1,
+    `judged=${dup.citation.judged} quoted=${dup.citation.quoted} rate=${dup.citation.rate}`
+  )
+
+  // 三态：没有 cite 行的注入，表格里必须是「—」而不是「否」。
+  // 「还没开口」与「说了但没引用」混在一起，会把引用率凭空压低。
+  const mixed = aggregate(
+    parseLog([injectLine('i1'), citeLine('i1', 'yes', 8, 44), injectLine('i2')].join('\n')),
+    {}
+  )
+  const row = (inj) => mixed.recent.find((r) => r.inj === inj) || {}
+  check(
+    '聚合：没有 cite 行的注入 → recent.cited 是 null（三态，不是 false）',
+    row('i1').cited === true && row('i2').cited === null,
+    `i1=${row('i1').cited} i2=${row('i2').cited}`
+  )
+
+  // 没有可判定样本时 rate 必须是 null 而不是 0：老日志（v0.3.7 之前）没有 cite 行，
+  // 面板该说「还没开始记」，不能说「引用率 0%」—— 那是在编一个观测结果。
+  const empty = aggregate(parseLog(injectLine('i1')), {})
+  check(
+    '聚合：没有任何 cite 行 → citation.rate 为 null（不是 0）',
+    empty.citation.judged === 0 && empty.citation.rate === null,
+    `judged=${empty.citation.judged} rate=${empty.citation.rate}`
+  )
+
+  // 命中比例要按 gram 加权，不能只看「引用/没引用」：
+  // 「44 个独有 gram 里中 2 个」与「5 个里中 1 个」都算 quoted=true，
+  // 但前者明显只是擦到边。hits/grams 分开累加才能看出这个差别。
+  const weighted = aggregate(
+    parseLog([injectLine('i1'), citeLine('i1', 'yes', 2, 44), injectLine('i2'), citeLine('i2', 'yes', 5, 5)].join('\n')),
+    {}
+  )
+  check(
+    '聚合：引用强度按 gram 加权（hits/grams 分别累加）',
+    weighted.citation.judged === 2 && weighted.citation.quoted === 2 &&
+      weighted.citation.hits === 7 && weighted.citation.grams === 49 &&
+      Math.abs(weighted.citation.ratio - 7 / 49) < 1e-9,
+    `hits=${weighted.citation.hits} grams=${weighted.citation.grams} ratio=${weighted.citation.ratio}`
+  )
+}
+
 const failed = results.filter((r) => !r.pass)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) {

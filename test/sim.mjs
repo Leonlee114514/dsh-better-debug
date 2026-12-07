@@ -27,9 +27,11 @@ import {
   isAbsPath,
   resolveLogFile,
   CASE_INSENSITIVE,
+  DEFAULT_MEASURE_COMMANDS,
   READ_TOOLS,
   EDIT_TOOLS
 } from '../lib/index.js'
+import { messageText, injectionQuoteRatio } from '../lib/text.js'
 
 // 大小写折叠是平台语义的一部分，不是巧合：win32 与 darwin 的文件系统不区分大小写，
 // 所以 errorTargetOf / measureDirs 会把路径折成小写；Linux 上路径区分大小写，原样保留。
@@ -99,6 +101,9 @@ function makeCtx({ skills = true } = {}) {
 }
 
 function makeSession({ origin = 'user', delegationDepth = 0, id = 'sess-1' } = {}) {
+  // cwd 必须与用例里的编辑路径**同一个方言**：0.3.9 起 measureDirs 会把会话 cwd
+  // 当成裸 `npm test` 的管辖范围（F5），cwd 写成 `C:/work` 而编辑路径写 `C:/work/src/x.js`
+  // 时两边永远不相关，于是每次测量都 cleared=0 —— 那不是插件错了，是夹具自相矛盾。
   return { id, header: { cwd: 'C:/work', origin, delegationDepth } }
 }
 
@@ -149,6 +154,27 @@ const editNative = (path) => async (session, ctx) => {
 /** 原生 delete（apply_patch 的删除分支）：第三条 waterfall。 */
 const removeNative = (path) => async (session, ctx) => {
   await ctx.emitWaterfall('fs/delete-intent', path, { agent: { session } }, () => void 0)
+}
+
+/**
+ * 一条助手消息：reasoning + 正文。
+ *
+ * 这是「模型听了吗」的观测面 —— 注入之后模型自己写的话里有没有那条具体观察。
+ * 形状照抄宿主 assistant/message：`data.message.content` 是块数组，
+ * 思考块 `{type:'reasoning'}`、正文块 `{type:'text'}`，`data.turn`/`data.step` 直接可索引。
+ */
+const say = (text, { turn = 1, reasoning } = {}) => async (session, ctx, step) => {
+  const content = []
+  if (reasoning !== void 0) content.push({ type: 'reasoning', text: reasoning })
+  if (text !== void 0) content.push({ type: 'text', text })
+  await ctx.emitPlain('session/event', session, {
+    type: 'assistant/message',
+    data: {
+      turn,
+      step,
+      message: { id: `a-${turn}-${step}-${content.length}`, role: 'assistant', content }
+    }
+  })
 }
 
 /** 一次工具调用 + 它的结果。结果是判「测量完没完成」的唯一依据。 */
@@ -892,6 +918,14 @@ const injections = (injected) =>
     [classifyTool('web_search') === 'search', 'web_search → search'],
     [classifyTool('run_code', true) === 'verify', 'run_code + 测量 → verify'],
     [classifyTool('run_code', false) === 'other', 'run_code 非测量 → other（不冒充 shell / edit）'],
+    // read 曾经落进 other：READ_TOOLS 只用来判 change 行要不要记，归类没跟上，
+    // 于是面板 turned.byClass.search 恒 0、other 桶被读动作灌满。
+    [classifyTool('read') === 'read', 'read → read（读文件有自己的桶，不冒充 other）'],
+    [classifyTool('grep') === 'read', 'grep → read'],
+    [classifyTool('glob') === 'read', 'glob → read'],
+    [classifyTool('ops_read_files') === 'read', 'ops_read_files → read'],
+    // 顺序守卫：测量类工具即使也在 READ_TOOLS 之外，也必须是 verify 优先。
+    [classifyTool('run_tests') === 'verify', 'run_tests → verify（测量优先于一切）'],
     [isMeasurement('run_code', { code: 'npm test' }, cfgLike) === true, 'run_code 里跑白名单命令是测量'],
     [
       isMeasurement('run_code', { code: '// 测试\nconst x = 1', description: '测试' }, cfgLike) === false,
@@ -908,6 +942,67 @@ const injections = (injected) =>
     [isMeasurement('run_tests', {}, cfgLike) === true, 'run_tests 恒为测量'],
     [isMeasurement('run_test', {}, cfgLike) === true, 'run_test 恒为测量'],
     [isMeasurement('ops_read_files', {}, cfgLike) === false, '只读工具不是测量'],
+    // 跑探针脚本 = 测量。
+    //
+    // 这一组守的是 2026-12-02 13:17 的真机事故：模型写完 `_probe_body.py` 立刻
+    // 执行 `cd "…/江苏省英才计划" && "…/python/python.exe" _probe_body.py`，
+    // 拿到了「每篇末尾有空段落」这个新事实，但命令里一个白名单关键词都没有，
+    // 于是 measure 行根本没落盘、面板显示 `—`、还把它算成 class=shell。
+    // 判据仍是两道闸：必须是脚本文件（带源码扩展名）+ 词干带探针语义。
+    [
+      isMeasurement(
+        'ops_bash',
+        {
+          command:
+            'cd "C:\\Users\\Lyonl\\Desktop\\学习\\江苏省英才计划" && "C:\\Users\\Lyonl\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\python\\python.exe" _probe_body.py'
+        },
+        cfgLike
+      ) === true,
+      '跑本会话写的探针脚本是测量（真机原命令）'
+    ],
+    [isMeasurement('ops_bash', { command: 'node probe.mjs' }, cfgLike) === true, 'node probe.mjs 是测量'],
+    [
+      isMeasurement('ops_bash', { command: 'pwsh -NoProfile -File .\\verify.ps1' }, cfgLike) === true,
+      'pwsh -File verify.ps1 是测量（跳过 -File 选项）'
+    ],
+    [
+      isMeasurement('ops_bash', { script_path: '_probe_body.py' }, cfgLike) === true,
+      '只给 script_path 也认（不要求命令行形态）'
+    ],
+    [
+      isMeasurement('ops_bash', { command: 'python _rewrite_b.py' }, cfgLike) === false,
+      '跑改写脚本不是测量（不产生新事实，认了等于洗白 C）'
+    ],
+    [
+      isMeasurement('ops_bash', { command: 'grep -rn "x" _probe_body.py' }, cfgLike) === false,
+      '读探针文件不是测量（ls 当验证的翻版）'
+    ],
+    [
+      isMeasurement('ops_bash', { command: 'git commit -m "_probe.py"' }, cfgLike) === false,
+      '命令行里出现探针文件名不等于跑它'
+    ],
+    [isMeasurement('ops_bash', { command: `python -c "print(1)"` }, cfgLike) === false, 'python -c 不是测量'],
+    [isMeasurement('ops_bash', { command: 'python -m pip install x' }, cfgLike) === false, 'python -m 不是测量'],
+    [isMeasurement('ops_bash', { command: `node -e "1+1"` }, cfgLike) === false, 'node -e 不是测量'],
+    // cfg 缺 measureScripts 时不能崩：isMeasurement 是导出的公共判据，
+    // 外部调用方只传 measureCommands/measureIntent（本组 cfgLike 就是两字段）。
+    [isMeasurement('ops_bash', { command: 'node probe.mjs' }, cfgLike) === true, 'cfg 缺 measureScripts 走默认值不崩'],
+    [
+      isMeasurement(
+        'run_code',
+        { code: 'await tools.bash({ command: "python _probe_body.py" })' },
+        cfgLike
+      ) === true,
+      'run_code 里调 bash 跑探针脚本是测量'
+    ],
+    [
+      isMeasurement(
+        'run_code',
+        { code: 'const s = "python _probe_body.py"; // python _probe_body.py' },
+        cfgLike
+      ) === false,
+      'run_code 里字符串/注释提到探针不算测量（必须真的调工具）'
+    ],
     [exitCodeOf('[exit code: 2]') === 2, 'exit code 解析'],
     [exitCodeOf('exited with status 1') === 1, 'exit status 解析'],
     [exitCodeOf('no code here') === void 0, '无退出码返回 undefined'],
@@ -950,6 +1045,9 @@ const injections = (injected) =>
 {
   const home = process.env.DSH_HOME
   const savedDshHome = home
+  // 这一段测的就是「默认路径长什么样」，必须关掉测试进程守卫（见 isTestProcess）。
+  const savedTestFlag = process.env.BETTER_DEBUG_TEST
+  process.env.BETTER_DEBUG_TEST = '0'
   delete process.env.DSH_HOME
   const fallback = resolveLogFile({})
   const viaHome = resolveLogFile({ logFile: '~/x.log' })
@@ -964,6 +1062,8 @@ const injections = (injected) =>
   const emptyHome = resolveLogFile({})
   if (savedDshHome !== void 0) process.env.DSH_HOME = savedDshHome
   else delete process.env.DSH_HOME
+  if (savedTestFlag !== void 0) process.env.BETTER_DEBUG_TEST = savedTestFlag
+  else delete process.env.BETTER_DEBUG_TEST
 
   const cases = [
     [fallback.includes('.dsh') && fallback.endsWith('better-debug.log') && !fallback.includes('dsh-better-debug.log'), '不写 logFile → 默认落盘，且文件名与文档一致'],
@@ -977,6 +1077,39 @@ const injections = (injected) =>
   ]
   const bad = cases.filter(([pass]) => !pass).map(([, label]) => label)
   check('resolveLogFile 四种写法', bad.length === 0, bad.length === 0 ? `${cases.length} 项` : bad.join(', '))
+}
+
+// ── 28c2. 测试进程不写默认路径
+//
+// 2026-11-28 的污染就是从这里进来的：一次没传 logFile 的 apply 走了默认分支，
+// 3 526 行 fixture 混进生产日志，面板 31.5% 的会话变成测试数据。
+{
+  const saved = process.env.BETTER_DEBUG_TEST
+  const savedHome = process.env.DSH_HOME
+  delete process.env.DSH_HOME
+
+  process.env.BETTER_DEBUG_TEST = '1'
+  const guarded = resolveLogFile({})
+
+  process.env.BETTER_DEBUG_TEST = '0'
+  const unguarded = resolveLogFile({})
+
+  // 显式路径不受守卫影响 —— 测试自己指定 tmpdir 时必须照写。
+  process.env.BETTER_DEBUG_TEST = '1'
+  const explicit = resolveLogFile({ logFile: 'C:/tmp/explicit.log' })
+
+  if (saved !== void 0) process.env.BETTER_DEBUG_TEST = saved
+  else delete process.env.BETTER_DEBUG_TEST
+  if (savedHome !== void 0) process.env.DSH_HOME = savedHome
+  else delete process.env.DSH_HOME
+
+  const cases = [
+    [guarded === '', '测试进程 + 默认路径 → 不落盘'],
+    [unguarded.endsWith('better-debug.log'), 'BETTER_DEBUG_TEST=0 → 默认路径照常'],
+    [explicit === 'C:/tmp/explicit.log', '测试进程 + 显式路径 → 照写（不误伤测试）']
+  ]
+  const bad = cases.filter(([pass]) => !pass).map(([, label]) => label)
+  check('resolveLogFile 测试守卫', bad.length === 0, bad.length === 0 ? `${cases.length} 项` : bad.join(', '))
 }
 
 // ── 28d. 大小写折叠按平台判，不无条件 toLowerCase()
@@ -1318,7 +1451,7 @@ check(
   // 必须带 [exit code: 1]：没有退出码时 ok 判为 true（工具没报错 = 这次跑成功了），
   // 失败的测量就变成一次成功，O 永远数不到翻转。
   const red = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const steps = [
     [(s, c) => edit(file)(s, c), (s, c) => runFail('o1', red)(s, c)],
     [(s, c) => edit(file)(s, c), (s, c) => measure('o2')(s, c)],
@@ -1341,7 +1474,7 @@ check(
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const red = (n) => `AssertionError: case-${n} failed\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]`
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const steps = [
     [(s, c) => edit(file)(s, c), (s, c) => runFail('p1', red('one'))(s, c)],
     [(s, c) => edit(file)(s, c), (s, c) => runFail('p2', red('two'))(s, c)],
@@ -1358,6 +1491,71 @@ check(
   )
 }
 
+// ── 32b. F7：补丁链跨 turn 存活（同一会话，两个 turn）
+//
+// 「一轮改一处」是真实节奏：用户中途问一句、或者一轮只够跑一次验证，
+// 补丁链就被 turn 边界切断了。修复前 turn/end 直接 state.delete()，
+// 于是 repairChain 每 turn 从 0 重来 —— patchChainThreshold=3 要求单 turn 内
+// 连打三轮才开口，真机日志里 P 只响过 1 次、F 与 O 各 0 次，就是这个轴。
+//
+// 这里把三轮拆成 2 + 1：turn 1 跑两轮（chain 到 2，不到阈值，不开口），
+// turn 2 再跑一轮（chain 到 3）—— 开口只能发生在 turn 2。
+{
+  const ctx = makeCtx()
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
+  const agent = { session: makeSession() }
+  const red = (n) => `AssertionError: case-${n} failed\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]`
+  const file = 'C:/work/src/a.js'
+  const round = (n, id) => [(s, c) => edit(file)(s, c), (s, c) => runFail(id, red(n))(s, c)]
+
+  const first = await runTurn(ctx, agent, {
+    turn: 1,
+    steps: [round('one', 'p1'), round('two', 'p2'), []]
+  })
+  const second = await runTurn(ctx, agent, {
+    turn: 2,
+    steps: [round('three', 'p3'), []]
+  })
+
+  check(
+    'F7: 补丁链前两轮在 turn 1 不开口（没到阈值）',
+    first.length === 0,
+    'injections=' + injections(first)
+  )
+  check(
+    'F7: 第三轮在 turn 2 开口 —— 链跨过了 turn 边界',
+    second.length === 1 && has(second, '轮「验证失败') !== void 0,
+    'injections=' + injections(second)
+  )
+}
+
+// ── 32c. F7 反例：跨 turn 保留的是慢变量，**不是**预算
+//
+// 同一条会话里第二个 turn 必须重新拥有完整的 maxInjectsPerTurn 预算与 fired 计数，
+// 否则「跨 turn 保留状态」会退化成「第一个 turn 说过的事以后永远不再说」。
+// 这里 turn 1 用 A 说到预算上限，turn 2 换个文件继续改 —— A 必须还能再开口。
+{
+  const ctx = makeCtx()
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
+  const agent = { session: makeSession() }
+  const P = 'C:/work/src/a.js'
+  const steps = [
+    [(s, c) => edit(P)(s, c)],
+    [(s, c) => edit(P)(s, c)],
+    [(s, c) => edit(P)(s, c)],
+    [],
+    []
+  ]
+  const first = await runTurn(ctx, agent, { turn: 1, steps })
+  const second = await runTurn(ctx, agent, { turn: 2, steps })
+
+  check(
+    'F7 反例: turn 1 开口之后，turn 2 的预算与 fired 都已重置（A 仍会再响）',
+    first.length >= 1 && second.length >= 1 && has(second, '同一个文件') !== void 0,
+    'turn1=' + injections(first) + ' turn2=' + injections(second)
+  )
+}
+
 // ── 33. M 正例：提醒过两次、窗口内只有改没有验证 → 元闸门，且只发一条
 //
 // 注意动作必须把 step 透传下去（(s, c, st) => …）：futile 的判据是
@@ -1367,7 +1565,7 @@ check(
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
   const steps = [
     [(s, c) => edit(file)(s, c)],
@@ -1412,7 +1610,7 @@ check(
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const steps = [
     [(s, c) => edit(file)(s, c)],
     [(s, c) => edit(file)(s, c)],
@@ -1441,7 +1639,7 @@ check(
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const red = (n) => `AssertionError: case-${n} not implemented\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]`
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const steps = [
     [(s, c) => edit(file)(s, c), (s, c) => runFail('t1', red(1))(s, c)],
     [(s, c) => edit(file)(s, c), (s, c) => measure('t2')(s, c)],
@@ -1496,9 +1694,9 @@ check(
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const steps = [
-    [(s, c) => edit('/work/src/a.js')(s, c), (s, c) => measure('w1')(s, c)],
-    [(s, c) => edit('/work/src/b.js')(s, c), (s, c) => measure('w2')(s, c)],
-    [(s, c) => edit('/work/src/c.js')(s, c), (s, c) => measure('w3')(s, c)],
+    [(s, c) => edit('C:/work/src/a.js')(s, c), (s, c) => measure('w1')(s, c)],
+    [(s, c) => edit('C:/work/src/b.js')(s, c), (s, c) => measure('w2')(s, c)],
+    [(s, c) => edit('C:/work/src/c.js')(s, c), (s, c) => measure('w3')(s, c)],
     []
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
@@ -1510,7 +1708,7 @@ check(
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, metaGate: false })
   const agent = { session: makeSession() }
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
   const steps = [
     [(s, c) => edit(file)(s, c)],
@@ -1549,8 +1747,8 @@ check(
   const redB = 'TypeError: cannot read properties of undefined\n    at C:/work/test/b.test.mjs:8:5\n[exit code: 1]'
   const steps = []
   for (let i = 0; i < 8; i += 1) {
-    steps.push([(s, c) => edit('/work/src/a.js')(s, c), (s, c) => runFail(`x${i}`, i % 2 === 0 ? redA : redB)(s, c)])
-    steps.push([(s, c) => edit('/work/src/b.js')(s, c), (s, c) => measure(`y${i}`)(s, c)])
+    steps.push([(s, c) => edit('C:/work/src/a.js')(s, c), (s, c) => runFail(`x${i}`, i % 2 === 0 ? redA : redB)(s, c)])
+    steps.push([(s, c) => edit('C:/work/src/b.js')(s, c), (s, c) => measure(`y${i}`)(s, c)])
   }
   steps.push([])
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
@@ -1570,7 +1768,7 @@ check(
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const search = (id) => tool(id, 'web_search', { args: { query: 'TypeError boom' }, text: 'ok' })
   const steps = [
     [(s, c) => edit(file)(s, c)],
@@ -1607,7 +1805,7 @@ check(
   const lint = (n) =>
     `${Array.from({ length: n }, (_, i) => `src/f${i}.js:${i + 1}:5  error  'v${i}' is defined but never used  no-unused-vars`).join('\n')}\n\n✖ ${n} problems (${n} errors, 0 warnings)\n[exit code: 1]`
   const steps = [10, 9, 8, 7].map((n, i) => [
-    (s, c) => edit('/work/src/f0.js')(s, c),
+    (s, c) => edit('C:/work/src/f0.js')(s, c),
     (s, c) => runFail(`lint${i}`, lint(n), { command: 'npm run lint' })(s, c)
   ])
   steps.push([])
@@ -1624,9 +1822,9 @@ check(
   const agent = { session: makeSession() }
   const same = 'TypeError: Cannot read properties of undefined (reading \'x\')\n    at C:/work/src/a.js:9:3\n[exit code: 1]'
   const steps = [
-    [(s, c) => edit('/work/src/x.js')(s, c), (s, c) => runFail('same1', same)(s, c)],
-    [(s, c) => edit('/work/src/y.js')(s, c), (s, c) => runFail('same2', same)(s, c)],
-    [(s, c) => edit('/work/src/z.js')(s, c), (s, c) => runFail('same3', same)(s, c)],
+    [(s, c) => edit('C:/work/src/x.js')(s, c), (s, c) => runFail('same1', same)(s, c)],
+    [(s, c) => edit('C:/work/src/y.js')(s, c), (s, c) => runFail('same2', same)(s, c)],
+    [(s, c) => edit('C:/work/src/z.js')(s, c), (s, c) => runFail('same3', same)(s, c)],
     []
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
@@ -1664,7 +1862,7 @@ check(
     ['src/m4.ts', 2554, 'Expected 2 arguments, but got 1']
   ]
   const steps = rows.map(([file, code, message], i) => [
-    (s, c) => edit(`/work/${file}`)(s, c),
+    (s, c) => edit(`C:/work/${file}`)(s, c),
     (s, c) => runFail(`tsc${i}`, `${file}(10,9): error TS${code}: ${message}\n[exit code: 2]`, { command: 'npx tsc --noEmit' })(s, c)
   ])
   steps.push([])
@@ -1687,7 +1885,7 @@ check(
     "projD/src/d.ts(4,1): error TS1005: ';' expected."
   ]
   const steps = rows.map((text, i) => [
-    (s, c) => edit('/work/src/a.js')(s, c),
+    (s, c) => edit('C:/work/src/a.js')(s, c),
     (s, c) => fail(`fam${i}`, text)(s, c)
   ])
   steps.push([])
@@ -1743,7 +1941,7 @@ check(
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
   const red = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const steps = []
   // 三轮「红 → 绿」：flips 走到 3
   for (let i = 0; i < 3; i += 1) {
@@ -1777,13 +1975,13 @@ check(
   const agent = { session: makeSession() }
   const at = (msg) => `${msg}\n    at parse (file:///C:/work/src/a.mjs:12:29)`
   const steps = [
-    [(s, c) => edit('/work/src/a.js')(s, c), (s, c) => fail('s1', at('TypeError: alpha is not a function'))(s, c)],
-    [(s, c) => edit('/work/src/a.js')(s, c), (s, c) => fail('s2', at('RangeError: beta out of bounds'))(s, c)],
+    [(s, c) => edit('C:/work/src/a.js')(s, c), (s, c) => fail('s1', at('TypeError: alpha is not a function'))(s, c)],
+    [(s, c) => edit('C:/work/src/a.js')(s, c), (s, c) => fail('s2', at('RangeError: beta out of bounds'))(s, c)],
     [(s, c) => tool('s3', 'web_search', { args: { query: 'TypeError alpha' }, text: 'ok' })(s, c)],
-    [(s, c) => edit('/work/src/a.js')(s, c), (s, c) => fail('s4', at('SyntaxError: gamma unexpected token'))(s, c)],
-    [(s, c) => edit('/work/src/a.js')(s, c), (s, c) => fail('s5', at('EvalError: delta violated'))(s, c)],
-    [(s, c) => edit('/work/src/a.js')(s, c), (s, c) => fail('s6', at('URIError: epsilon malformed'))(s, c)],
-    [(s, c) => edit('/work/src/a.js')(s, c), (s, c) => fail('s7', at('ReferenceError: zeta not defined'))(s, c)],
+    [(s, c) => edit('C:/work/src/a.js')(s, c), (s, c) => fail('s4', at('SyntaxError: gamma unexpected token'))(s, c)],
+    [(s, c) => edit('C:/work/src/a.js')(s, c), (s, c) => fail('s5', at('EvalError: delta violated'))(s, c)],
+    [(s, c) => edit('C:/work/src/a.js')(s, c), (s, c) => fail('s6', at('URIError: epsilon malformed'))(s, c)],
+    [(s, c) => edit('C:/work/src/a.js')(s, c), (s, c) => fail('s7', at('ReferenceError: zeta not defined'))(s, c)],
     []
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
@@ -3003,10 +3201,32 @@ check(
     jestSetA.size === 1,
     'size=' + jestSetA.size + ' items=' + [...jestSetA].join(',')
   )
+  // 0.3.9 口径变更（F8）：`FAIL <path>` 是**目标上下文**，不再是失败条目。
+  //
+  // 旧断言写的是 `jestSetB.size === 2 && jestSetA.every((it) => jestSetB.has(it))`，
+  // 而它成立的唯一原因是那条 `test/pay.test.js|sha256("FAIL")` 幻影条目同时存在于
+  // A 与 B 里 —— 断言把缺陷当成了规格。真实后果是整个文件的 N 条失败塌成一条恒定
+  // 身份：O 的复发交集恒非空（健康 TDD 误报振荡），P 的收缩判定恒「没收缩」（永不开口）。
+  //
+  // 现在的规格是「每条 `●` 用例各自成条」：A 一条（断言失败）、B 一条（TypeError），
+  // 两者身份必须不同，且**不共享任何条目** —— 共享就说明还有恒定的幻影在。
   check(
-    'golden jest: 换成 TypeError 后集合严格变大（新失败是新身份）',
-    jestSetB.size === 2 && [...jestSetA].every((it) => jestSetB.has(it)),
-    'A=' + jestSetA.size + ' B=' + jestSetB.size
+    'golden jest: 换成 TypeError 后是新身份，且不共享任何条目（F8 回归位）',
+    jestSetB.size === 1 && jestSetA.size === 1 && [...jestSetA].every((it) => !jestSetB.has(it)),
+    'A=' + [...jestSetA].join(',') + ' B=' + [...jestSetB].join(',')
+  )
+  // 裸表头不得产条目：它是目标，不是失败本体。这一条直接钉住 F8 的根因。
+  check(
+    'golden jest: 裸 FAIL 表头不产条目（只记目标）',
+    failureSetOf('FAIL test/pay.test.js\n').size === 0,
+    'items=' + [...failureSetOf('FAIL test/pay.test.js\n')].join(',')
+  )
+  // 反向：表头带用例名时是真正的失败陈述，必须照旧成条（否则 vitest 的
+  // `FAIL src/a.test.ts > suite > case 1/2` 会因为「表头一律不吃」而丢掉身份）。
+  check(
+    'golden jest: 带用例名的 FAIL 行仍然成条（表头收窄的反向约束）',
+    failureSetOf('FAIL src/a.test.ts > suite > case 1\n').size === 1,
+    'items=' + [...failureSetOf('FAIL src/a.test.ts > suite > case 1\n')].join(',')
   )
   check(
     'golden jest: 集合里每一条都指向失败文件',
@@ -3157,6 +3377,58 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('settler 记下 lastMeasure 并推进 clock', s.lastMeasure?.atStep === 4 && s.lastMeasure.ok === true && s.clock === 1, JSON.stringify(s.lastMeasure) + ' clock=' + s.clock)
 }
 
+// 30a2：裸命令 + 会话 cwd → 只清 cwd 下的路径（第四轮 F5）
+//
+// 30a 守的是「命令里没有路径 = 管全部路径」，但那是**没有 cwd 时**的旧行为。
+// 真机上每次测量都发生在一个具体的工作目录里：在 projA 跑一次绿的 `npm test`，
+// 不可能证明 projB 里改完没验证的那几处被验证过了。旧实现一律走「dirs 为空」分支
+// 清全部 streakEdits —— A 项目一条命令就能把 B 项目的盲改计数洗成 0，C 基本失效。
+//
+// 判据取 `session.header.cwd`：宿主自己也是这么读的（dsh-agent-loop、
+// dsh-api-session-controller 都取 `session.header.cwd`），不是插件自造的字段。
+{
+  const s = settlerState({
+    streakEdits: new Map([['C:/projA/src/a.js', 2], ['C:/projB/src/b.js', 3]]),
+    blindWrites: 5,
+    measureArmed: true,
+    wroteWhileArmed: true
+  })
+  const cleared = settler(s, {
+    tool: 'bash',
+    args: { command: 'npm test' },
+    ok: true,
+    exit: 0,
+    atStep: 3,
+    text: 'ok',
+    cwd: 'C:/projA'
+  })
+  check(
+    'settler 裸命令 + cwd：只清 cwd 下的路径，别的项目不被洗白',
+    cleared === 1 && s.streakEdits.size === 1 && s.streakEdits.has('C:/projB/src/b.js'),
+    'cleared=' + cleared + ' left=' + [...s.streakEdits.keys()].join(',')
+  )
+  check(
+    'settler 裸命令 + cwd：仍然解除武装（cwd 内的盲改确实被验证了）',
+    s.measureArmed === false && s.blindWrites === 0,
+    'armed=' + s.measureArmed + ' blind=' + s.blindWrites
+  )
+}
+
+// 30a3：measureKey 必须把 cwd 编进 key，否则两个项目的同名命令共用一条 O series。
+//
+// `measureKey('bash', {command:'npm test', workdir:'C:/projA'})` 与 `{...'D:/projB'}`
+// 过去都返回 `"bash|npm test"`，于是「A 项目翻转 → B 项目翻转」被读成
+// 「同一条回路在振荡」，O 在两个项目之间串味。
+{
+  const withCwdA = measureKey('bash', { command: 'npm test' }, 'C:/projA')
+  const withCwdB = measureKey('bash', { command: 'npm test' }, 'C:/projB')
+  check('measureKey：同名命令在不同 cwd 是两条回路', withCwdA !== withCwdB, withCwdA + ' vs ' + withCwdB)
+  check('measureKey：不带 cwd 时保持旧形状（向后兼容）', measureKey('bash', { command: 'npm test' }) === 'bash|npm test', measureKey('bash', { command: 'npm test' }))
+  const workdirA = measureKey('bash', { command: 'npm test', workdir: 'C:/projA' })
+  const workdirB = measureKey('bash', { command: 'npm test', workdir: 'D:/projB' })
+  check('measureKey：显式 workdir 同样区分回路', workdirA !== workdirB, workdirA + ' vs ' + workdirB)
+}
+
 // 30b：测量带目录 → 只清它管得到的路径（在 C:/other 跑测试不能替 src 洗白）。
 {
   const s = settlerState({ streakEdits: new Map([['C:/work/src/a.js', 2], ['C:/other/b.js', 2]]) })
@@ -3229,6 +3501,61 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   settler(grew, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 9, text: tscA + '\n' + tscB })
   check('settler P：变了但没变小 → 补丁链 +1', grew.repairChain === 1, 'chain=' + grew.repairChain)
   check('settler P：写入序号被记下，下一轮没有新写入就不再计', grew.lastFailWriteSeq === 2, 'lastFailWriteSeq=' + grew.lastFailWriteSeq)
+}
+
+// 30f2：P 在 jest 现场能数到补丁链（F8 的后果面）。
+//
+// 修复前 `FAIL <path>` 表头自己是一条恒定条目，整个文件的失败恒为 1 条集合：
+// 「2 失败 → 修掉 1 个 → 仍 1 失败 → 仍 1 失败」的 shrunk / unchanged 两个判据都
+// 看不到变化，repairChain 恒 0，P 永不开口。现在每个 `●` 用例各自成条。
+{
+  const jestOut = (cases) =>
+    [
+      'FAIL src/a.test.js',
+      ...cases.flatMap(([name, exp, got]) => [
+        `  ● ${name}`,
+        '',
+        '    expect(received).toBe(expected)',
+        '',
+        `    Expected: ${exp}`,
+        `    Received: ${got}`,
+        ''
+      ]),
+      `Tests:       ${cases.length} failed, 2 total`
+    ].join('\n')
+  const two = failureSetOf(jestOut([['one', 2, 1], ['two', 4, 3]]))
+  const oneOfTwo = failureSetOf(jestOut([['two', 4, 3]]))
+  const oneOther = failureSetOf(jestOut([['one', 2, 1]]))
+
+  check(
+    'P(jest)：2 失败 → 2 条条目（修复前恒为 1）',
+    two.size === 2,
+    'size=' + two.size + ' items=' + [...two].join(',')
+  )
+  check(
+    'P(jest)：修掉一个 → 严格变小（shrunk 成立）',
+    oneOfTwo.size === 1 && [...oneOfTwo].every((it) => two.has(it)),
+    'size=' + oneOfTwo.size
+  )
+  check(
+    'P(jest)：换一个错仍 1 条 → 与上一轮无交集（不是 unchanged）',
+    oneOther.size === 1 && [...oneOther].every((it) => !oneOfTwo.has(it)),
+    'items=' + [...oneOther].join(',')
+  )
+
+  const mk = () => settlerState()
+  const s = mk()
+  const run = (set) => {
+    s.writeSeq += 1
+    settler(s, { tool: 'bash', args: { command: 'npx jest' }, ok: false, exit: 1, atStep: s.writeSeq * 2, text: jestOut(set) })
+    return s.repairChain
+  }
+  const c1 = run([['one', 2, 1], ['two', 4, 3]])
+  const c2 = run([['two', 4, 3]])
+  const c3 = run([['one', 2, 1]])
+  check('P(jest)：首次失败 chain=1', c1 === 1, 'chain=' + c1)
+  check('P(jest)：2→1 收缩清链', c2 === 0, 'chain=' + c2)
+  check('P(jest)：1→换一个错 补丁链 +1', c3 === 1, 'chain=' + c3)
 }
 
 // 30g：O 用条目交集判复发 —— 老失败里又添一条新的，仍算「同一个失败回来了」。
@@ -3533,9 +3860,9 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
     const steps = [
-      [(s, c) => edit('/work/src/a.js')(s, c)],
-      [(s, c) => edit('/work/src/a.js')(s, c)],
-      [(s, c) => edit('/work/src/a.js')(s, c)],
+      [(s, c) => edit('C:/work/src/a.js')(s, c)],
+      [(s, c) => edit('C:/work/src/a.js')(s, c)],
+      [(s, c) => edit('C:/work/src/a.js')(s, c)],
       [(s, c, st) => fail('d1', 'TypeError: boom')(s, c, st)], // pre-step 4 落 A
       [(s, c, st) => tool('d2', 'present', { text: 'presented' })(s, c, st)], // 交付态
       [(s, c, st) => fail('d3', 'RangeError: other')(s, c, st)],
@@ -3571,7 +3898,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const agent = { session: makeSession() }
     // 每步换一个文件：避免 streakEdits 攒够 3 次把 A 引进来。
     const steps = msgs.map((m, i) => [
-      [(s, c) => edit('/work/src/f' + i + '.js')(s, c)],
+      [(s, c) => edit('C:/work/src/f' + i + '.js')(s, c)],
       [(s, c, st) => fail('f' + i, at(m))(s, c, st)]
     ].flat())
     steps.push([])
@@ -3596,7 +3923,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
     const steps = msgs.map((m, i) => [
-      [(s, c) => edit('/work/src/g' + i + '.js')(s, c)],
+      [(s, c) => edit('C:/work/src/g' + i + '.js')(s, c)],
       [(s, c, st) => fail('h' + i, at(m))(s, c, st)]
     ].flat())
     steps.push([])
@@ -3622,7 +3949,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const ctx = makeCtx()
     apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
-    const file = '/work/src/a.js'
+    const file = 'C:/work/src/a.js'
     const steps = [
       [(s, c) => edit(file)(s, c), (s, c) => runFail('o1', red)(s, c)],
       [(s, c) => edit(file)(s, c), (s, c) => measure('o2')(s, c)],
@@ -3651,7 +3978,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const ctx = makeCtx()
     apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
-    const file = '/work/src/a.js'
+    const file = 'C:/work/src/a.js'
     const steps = [
       [(s, c) => edit(file)(s, c), (s, c) => runFail('p1', red('one'))(s, c)],
       [(s, c) => edit(file)(s, c), (s, c) => runFail('p2', red('two'))(s, c)],
@@ -3675,7 +4002,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const ctx = makeCtx()
     apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
     const agent = { session: makeSession() }
-    const file = '/work/src/a.js'
+    const file = 'C:/work/src/a.js'
     const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
     const steps = [
       [(s, c) => edit(file)(s, c)],
@@ -3718,10 +4045,10 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     ]
     return await runTurn(ctx, agent, { turn: 1, steps })
   }
-  const gen = '/work/gen/a.js'
+  const gen = 'C:/work/gen/a.js'
   const def = await run({}, gen)
   const custom = await run({ excludePaths: '(^|/)gen/' }, gen)
-  const other = await run({ excludePaths: '(^|/)gen/' }, '/work/src/a.js')
+  const other = await run({ excludePaths: '(^|/)gen/' }, 'C:/work/src/a.js')
   check('excludePaths: 默认值不排除 /work/gen/，三次改仍落 A', has(def, '同一个文件累计改了') !== void 0, 'signals=' + injections(def))
   check('excludePaths 自定义命中 → 三次改完全不计入', custom.length === 0, 'signals=' + injections(custom))
   check('excludePaths 自定义未命中 → 照常落 A', has(other, '同一个文件累计改了') !== void 0, 'signals=' + injections(other))
@@ -3736,7 +4063,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const names = ['one', 'two', 'three', 'four', 'five']
   const steps = []
   for (const name of names) {
@@ -3761,7 +4088,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const steps = [
     [(s, c) => edit(file)(s, c), (s, c) => runFail('r1', at(4))(s, c)],
     [(s, c) => edit(file)(s, c), (s, c) => runFail('r2', at(9))(s, c)],
@@ -3781,7 +4108,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const steps = [
     [(s, c) => edit(file)(s, c)],
     [(s, c) => edit(file)(s, c)],
@@ -3828,7 +4155,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const ctx = makeCtx()
     apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
     const agent = { session: makeSession() }
-    const file = '/work/src/a.js'
+    const file = 'C:/work/src/a.js'
     const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
     const act = (id) => [(s, c, st) => fail(id, stack, actionName)(s, c, st)]
     const steps = [
@@ -3874,7 +4201,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
-  const file = '/work/src/a.js'
+  const file = 'C:/work/src/a.js'
   const steps = [
     [(s, c) => edit(file)(s, c), (s, c) => runFail('z1', red)(s, c)],
     [(s, c) => edit(file)(s, c), (s, c) => measure('z2')(s, c)],
@@ -3939,6 +4266,131 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('性能：pytest 进度行不回溯', ms3 < 2000, ms3.toFixed(1) + 'ms')
 }
 
+// ── 70b. 测量白名单的命令头锚点：负样本表（第四轮 F4 / F6）
+//
+// 旧白名单是 16 条**无锚点的子串正则**，于是命令里任何位置出现 `jest` / `tsc` /
+// `pytest` 就算测量。实测 7 条常见「非测量」命令里 6 条被误判 —— 而测量是唯一能把
+// C 的盲改计数清零、把 A 重新上膛的动作，等于给了「改 N 处没验证」一条一行 `cat`
+// 的洗白路径。
+//
+// 这一组必须**成对**：正样本证明锚点没把真测量挡掉，负样本证明洗白路径被堵住。
+// 只测正样本的话，把白名单换成 `/.*/ ` 也能全绿 —— 那正是这一组要防的事。
+{
+  const re = DEFAULT_MEASURE_COMMANDS
+  const positive = [
+    ['npm test', 'npm test'],
+    ['npm run build', 'npm run build'],
+    ['cd C:/proj && npm test', '带 cd 前缀（真机最常见的形态）'],
+    ['npx tsc --noEmit', 'npx 调 runner'],
+    ['pytest -q', '裸 pytest'],
+    ['go test ./...', 'go test'],
+    ['cargo clippy', 'cargo clippy'],
+    ['eslint .', 'eslint'],
+    ['vitest run', 'vitest'],
+    ['node --test', 'node --test'],
+    ['python -m pytest', 'python -m pytest'],
+    ['dotnet build', 'dotnet build'],
+    ['npm test && ls', '串联里第一条是测量'],
+    ['npm test | grep FAIL', '管道下游是读结果，整条命令仍跑了测试']
+  ]
+  const positiveMisses = positive.filter(([cmd]) => re.test(cmd) === false).map(([, label]) => label)
+  check('测量白名单：正样本全部命中', positiveMisses.length === 0, positiveMisses.join(' | '))
+
+  const negative = [
+    ['git diff --stat', '只读统计（0.3.9 移出默认值）'],
+    ['npm install eslint --save-dev', '安装依赖时出现 eslint'],
+    ['cat package.json | grep jest', '读文件 + grep'],
+    ['ls node_modules/.bin/tsc', '列目录'],
+    ['git log --grep=pytest', 'git log 的搜索词'],
+    ['echo "run pytest later"', 'echo 一段文字'],
+    ['ls -la', '列目录'],
+    ['grep -rn jest src/', 'grep 是命令头'],
+    ['tail -f test.log', '跟在 test 后面的路径']
+  ]
+  const negativeHits = negative.filter(([cmd]) => re.test(cmd) === true).map(([, label]) => label)
+  check('测量白名单：负样本一条都不命中（否则一行 cat 就能洗白 C）', negativeHits.length === 0, negativeHits.join(' | '))
+}
+
+// ── 70c. run_code 只认「真的调了工具」，注释与字符串里的命令名不算（F6）
+//
+// 旧实现对**整段 code 原文**跑 measureCommands，于是
+// `// 下一步要跑 npm test，先把函数补完` 与 `const hint = "run npm test to verify"`
+// 都判成测量 —— 一行注释就能清零盲改计数。修法是先 stripCodeTrivia 再匹配，
+// 真调用走 codeCallArgs 的结构化取参（`await tools.bash({command:"npm test"})`）。
+//
+// 第三格是**关键对照**：抹掉字符串后 `"npm test"` 只剩 `""`，如果只靠原文匹配，
+// 这条真调用会被判成非测量 —— 修 F6 时最容易踩的坑，必须有测试钉住。
+{
+  const cfg = { measureCommands: DEFAULT_MEASURE_COMMANDS }
+  const rows = [
+    ['// 下一步要跑 npm test，先把函数补完\nconst x = 1', false, '行注释里的命令名'],
+    ['// 用 pytest 跑一下\nconst x = 1', false, '行注释里的 pytest'],
+    ['/* npm test */ const x = 1', false, '块注释里的命令名'],
+    ['const hint = "run npm test to verify"', false, '字符串里的命令名'],
+    ['const hint = `pytest -q`', false, '模板字符串里的命令名'],
+    ['await tools.bash({command:"npm test"})', true, '真调用 tools.bash（骨架里只剩 ""，必须走结构化取参）'],
+    ['await tools.ops_bash({command:"npm run build"})', true, '真调用 ops_bash'],
+    ['await tools.bash({ command: "pytest -q" })', true, '带空格的参数对象'],
+    ['const x = 1 + 1', false, '纯代码']
+  ]
+  const wrong = rows.filter(([code, want]) => isMeasurement('run_code', { code }, cfg) !== want).map(([, , label]) => label)
+  check('run_code：注释/字符串里的命令名不算测量，真调用算', wrong.length === 0, wrong.join(' | '))
+}
+
+// ── 70d. 引用判定的分母：逐行建 gram，不跨行边界（第四轮 F13）
+//
+// 旧实现按**整段文本**建 8-gram，于是每两行之间产生 7 个跨换行的 gram。模型复述时
+// 换行位置几乎必变（它把观察揉进一句话里），那些 gram 永远不可能命中 —— 分母里
+// 塞了一半它抄不到的东西，于是「只抄了半句」也判 quoted=no。
+//
+// 实测一条 C 注入（178 字符）：整段 135 gram、逐行 100 gram，25.9% 是跨行虚增；
+// 换成「独有 gram」口径后 44 个里只有 9 个可达（79.5% 不可达）。
+// 真机日志：cite 21 条里 quoted=yes 只有 3 条，其余 18 条全是 `grams=0/N`。
+//
+// 这一组必须**两侧都测**：分母变小容易把「没引用」误判成「引用了」，
+// 所以同义改写必须仍然是 false，而半句照抄必须变成 true。
+{
+  const injected = messageText([{ kind: 'C', n: 4 }])
+  const half = '自上次测量以来已经改了 4 处'
+  const halfResult = injectionQuoteRatio(injected, half)
+  check(
+    '引用判定：半句照抄算引用（分母里不该有抄不到的跨行 gram）',
+    halfResult.quoted === true,
+    `${halfResult.hits}/${halfResult.total} = ${(halfResult.ratio ?? 0).toFixed(3)}`
+  )
+
+  const paraphrased = '我已经改了四处代码但还没跑测试，现在先去验证一下。'
+  const paraphraseResult = injectionQuoteRatio(injected, paraphrased)
+  check(
+    '引用判定：同义改写仍然不算引用（分母变小不能放宽判据）',
+    paraphraseResult.quoted === false && paraphraseResult.hits === 0,
+    `${paraphraseResult.hits}/${paraphraseResult.total}`
+  )
+
+  const verbatim = injectionQuoteRatio(injected, injected)
+  check(
+    '引用判定：全文照抄 ratio = 1',
+    verbatim.quoted === true && verbatim.ratio === 1,
+    `${verbatim.hits}/${verbatim.total}`
+  )
+
+  // 分母自洽：把一段 100 字符的文本从中间断成两行，分母必须**正好少 7 个**
+  // （QUOTE_GRAM - 1）。整段建 gram 时断行不改变 gram 数，这条就恒为 0 ——
+  // 用它钉住「逐行切」这个实现事实，而不是钉某个模板的具体数字。
+  // 用**互不相同**的字符：全 'a' 的话所有 gram 都是同一个，集合只有 1 个元素，
+  // 断行与否看不出差别（第一版就这么写错的）。
+  const alphabet = Array.from({ length: 100 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('')
+  const oneLine = alphabet
+  const twoLines = alphabet.slice(0, 50) + '\n' + alphabet.slice(50)
+  const flatTotal = injectionQuoteRatio(oneLine, '').total
+  const splitTotal = injectionQuoteRatio(twoLines, '').total
+  check(
+    '引用判定：分母是逐行切的（断行正好少 7 个 gram）',
+    flatTotal === 93 && splitTotal === 86,
+    `整段=${flatTotal} 断行=${splitTotal}`
+  )
+}
+
 // ── 71. QUIET_PATTERN 的两侧：祈使句静音、描述性句子必须继续说话（第三轮 P1-3）
 //
 // 旧正则里含裸的「先试试」「快速试」「别折腾」，于是「我先试试复现一下这个 bug」
@@ -3978,7 +4430,14 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     '别折腾这个依赖了，它跟问题无关',
     '这个文件我直接改过了，先看结果',
     '不用搜索我也知道根因，但我会先跑一遍测试确认',
-    'I already searched, so let me look at what came back'
+    'I already searched, so let me look at what came back',
+    // ── 0.3.9 扩的 lookahead：只挡「过」时这四条全被判成祈使句，整轮静音 ──
+    // 它们的共同点是「在陈述已经做的事」或「在做具体改动」，没有一条是
+    // 「授权跳过验证」——而 quiet 的语义只有后者。
+    '我已经直接改完了，你看看',
+    '直接改了那一行，测试过了',
+    '直接改一下这个函数',
+    '直接改这个参数看看'
   ]
   const quietMisses = []
   for (let i = 0; i < imperative.length; i += 1) {
@@ -4103,6 +4562,241 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     'vitest 述语里的用例序号仍要分开'
   )
 }
+
+// ── 74b. F8/F9/F-O：幻影条目与失败身份塌陷
+//
+// 三条缺陷共用一条根因：`failureSetOf` 会把**不含失败语义**的行做成条目。
+//   · eslint 文件头 `C:\p\src\a.js`（有路径、无消息）→ `路径|sha256("")[0:16]`
+//   · jest 裸表头 `FAIL src/a.test.js` → `路径|sha256("FAIL")[0:16]`
+//   · 全绿输出走兜底分支 → `|sha256(整段)`
+// 前两条是**每轮恒定**的身份，于是 O 的复发交集恒非空：健康 TDD 每轮换一个全新错误，
+// 交集却永远非空，flips 数到 3 → 误报振荡（实测 flips 3 vs 0）。第三条让「一次全绿
+// 的运行」凭空多出一条失败，P 的收缩判据永远看不到收缩。
+//
+// 这一组直接钉住根因；端到端的振荡序列在 .probe/f-o-oscillation.mjs。
+{
+  const PHANTOM = 'e3b0c44298fc1c14' // sha256("")[0:16]
+  const FAIL_HASH = '425305e25df9df10' // sha256("FAIL")[0:16]
+
+  // 1) 有路径、无消息 → 不是失败条目。
+  const headerOnly = failureSetOf('C:\\p\\src\\a.js\n')
+  check(
+    'F8：eslint 文件头（有路径无消息）不产条目',
+    headerOnly.size === 0,
+    'size=' + headerOnly.size + ' items=' + [...headerOnly].join(',')
+  )
+  check(
+    'F8：不得出现空消息指纹（sha256("")[0:16]）',
+    [...headerOnly].every((it) => !it.endsWith('|' + PHANTOM)),
+    [...headerOnly].join(',')
+  )
+
+  // 2) 同一次运行的完整输出：两条 error 恰好两条条目，且都不带幻影。
+  const eslintFull = [
+    'C:\\p\\src\\a.js',
+    "  1:5   error    'first' is defined but never used          no-unused-vars",
+    "  2:7   error    Unexpected var, use let or const instead    no-var",
+    '',
+    '✖ 2 problems (2 errors, 0 warnings)'
+  ].join('\n')
+  const full = failureSetOf(eslintFull)
+  check(
+    'F8：eslint 两条 error → 恰好两条条目（文件头不额外计数）',
+    full.size === 2,
+    'size=' + full.size + ' items=' + [...full].join(',')
+  )
+  check(
+    'F8：两条条目都带真实消息指纹（不含空消息条目）',
+    [...full].every((it) => !it.endsWith('|' + PHANTOM)),
+    [...full].join(',')
+  )
+
+  // 3) jest 裸表头是目标上下文，不是条目。
+  const jestHeader = failureSetOf('FAIL test/pay.test.js\n')
+  check(
+    'F8：jest 裸 FAIL 表头不产条目',
+    jestHeader.size === 0,
+    'size=' + jestHeader.size + ' items=' + [...jestHeader].join(',')
+  )
+  check(
+    'F8：不得出现 sha256("FAIL") 指纹（文件级塌陷的签名）',
+    [...jestHeader].every((it) => !it.endsWith('|' + FAIL_HASH)),
+    [...jestHeader].join(',')
+  )
+  // 反向：表头带用例名时是真正的失败陈述，必须照旧成条。
+  const jestNamed = failureSetOf('FAIL src/a.test.ts > suite > case 1\n')
+  check(
+    'F8 反向：带用例名的 FAIL 行仍然成条（表头收窄不误伤）',
+    jestNamed.size === 1,
+    'size=' + jestNamed.size + ' items=' + [...jestNamed].join(',')
+  )
+
+  // 4) 两个不同用例 + 不同断言 → 必须是两个身份（旧实现恒为 1）。
+  const jestTwo = [
+    'FAIL src/a.test.js',
+    '  ● suite one',
+    '',
+    '    Expected: 2',
+    '    Received: 1',
+    '',
+    '  ● suite two',
+    '',
+    '    Expected: 4',
+    '    Received: 3',
+    '',
+    'Tests:       2 failed, 2 total'
+  ].join('\n')
+  const two = failureSetOf(jestTwo)
+  check(
+    'F8：jest 两个用例 → 两条不同身份（旧实现塌成 1 条）',
+    two.size === 2,
+    'size=' + two.size + ' items=' + [...two].join(',')
+  )
+
+  // 5) 全绿输出不得造条目（F9）。这四种 runner 的「成功输出」各有各的中性行。
+  const greens = [
+    ['go test 单包', 'ok  \tpkg\t0.003s'],
+    ['go test 多包', 'ok  \tpkg/a\t0.003s\nok  \tpkg/b\t0.011s'],
+    ['cargo build', '   Compiling x v0.1.0\n    Finished dev profile in 1.2s'],
+    ['dotnet build', 'Build succeeded.\n    0 Warning(s)\n    0 Error(s)']
+  ]
+  for (const [label, text] of greens) {
+    const set = failureSetOf(text)
+    check(
+      `F9：${label} 全绿输出不造条目`,
+      set.size === 0,
+      'size=' + set.size + ' items=' + [...set].join(',')
+    )
+  }
+  // 反向：真正的失败仍然认得（兜底判据不能把失败一起吞掉）。
+  check(
+    'F9 反向：go test 失败仍然产条目',
+    failureSetOf('--- FAIL: TestA (0.00s)\n    a_test.go:12: want 1 got 2\nFAIL\nFAIL\tpkg\t0.004s\n').size > 0,
+    'size=' + failureSetOf('--- FAIL: TestA (0.00s)\n    a_test.go:12: want 1 got 2\nFAIL\nFAIL\tpkg\t0.004s\n').size
+  )
+  check(
+    'F9 反向：有退出码但认不出 → 仍是 opaque（不伪造条目）',
+    isOpaqueFailSet(failureSetOf('[exit code: 1]')) === true,
+    'size=' + failureSetOf('[exit code: 1]').size
+  )
+
+  // 6) F-O 的根因：健康 TDD 的每一轮红必须与历史**零交集**。
+  const healthErrors = [
+    "  1:5   error    'first' is defined but never used          no-unused-vars",
+    "  2:7   error    Unexpected var, use let or const instead    no-var",
+    "  3:9   error    Missing semicolon                           semi",
+    "  4:11  error    Strings must use singlequote                quotes"
+  ]
+  const sets = healthErrors.map((e) =>
+    failureSetOf(['C:\\p\\src\\a.js', e, '', '✖ 1 problem (1 error, 0 warnings)'].join('\n'))
+  )
+  let sharedPairs = 0
+  for (let i = 0; i < sets.length; i += 1) {
+    for (let j = i + 1; j < sets.length; j += 1) {
+      if ([...sets[i]].some((it) => sets[j].has(it))) sharedPairs += 1
+    }
+  }
+  check(
+    'F-O：健康 TDD 各轮失败集合两两无交集（有交集则 O 必然误报）',
+    sharedPairs === 0,
+    '交集对数=' + sharedPairs
+  )
+  check(
+    'F-O：健康 TDD 各轮集合身份互不相同',
+    new Set(sets.map((s) => failureSetKey(s))).size === sets.length,
+    '身份数=' + new Set(sets.map((s) => failureSetKey(s))).size + '/' + sets.length
+  )
+}
+
+  // ── 耗时归一：go 用裸 `s` 作单位 ──
+  //
+  // `--- FAIL: TestA (0.00s)` / `FAIL\tpkg/a\t0.01s` 的单位是裸 `s`，而
+  // normalizeVolatile 的单位表里只有 ns/us/µs/ms/secs/seconds/mins。漏掉它，同一处
+  // 同一个失败每跑一次就换一次指纹（实测 0.01s 与 0.42s 的两个集合只有一条相同），
+  // O 永远数不到「同一个失败回来了」，P 的 shrunk/unchanged 双双失效。
+  const goSlow = failureSetOf('--- FAIL: TestA (0.00s)\n    a_test.go:10: boom\nFAIL\tpkg/a\t0.01s')
+  const goFast = failureSetOf('--- FAIL: TestA (0.00s)\n    a_test.go:10: boom\nFAIL\tpkg/a\t0.42s')
+  check(
+    'F15：go 的包耗时（裸 s）不参与身份',
+    failureSetKey(goSlow) === failureSetKey(goFast),
+    failureSetKey(goSlow) + ' vs ' + failureSetKey(goFast)
+  )
+  // 反向约束：失败内容里的数字必须保留，前导 \b 是为了不把 `case1s` 里的 `1s` 当耗时。
+  check(
+    'F15：失败内容里的数字仍然换身份（expected 3 to be 4 / 5）',
+    failureSetKey(failureSetOf('a_test.go:1: expected 3 to be 4')) !== failureSetKey(failureSetOf('a_test.go:1: expected 3 to be 5')),
+    'same key'
+  )
+  check(
+    'F15：`case1s` 里的 1s 不得被当成耗时吃掉',
+    failureSetKey(failureSetOf('a.js:1: case1s failed')) !== failureSetKey(failureSetOf('a.js:1: case2s failed')),
+    'same key'
+  )
+
+  // ── vitest：文件表头只记目标，`×` 用例行各自成条 ──
+  //
+  // 与 jest 裸表头完全同一个陷阱：`❯ test/pay.test.js (3 tests | 1 failed)` 带路径、
+  // 带 `1 failed`，于是 looksLikeFailure 为真、直接成了条目 —— 身份是
+  // `路径|sha256("(3 tests | 1 failed)")`，与哪条用例失败无关。实测换一条用例
+  // 指纹不变、1 条失败与 2 条失败共用同一个集合。
+  const vitestOne = [
+    ' RUN  v2.1.8 C:/work/proj',
+    '',
+    ' \u276f test/pay.test.js (3 tests | 1 failed) 12ms',
+    '   \u00d7 one',
+    '     \u2192 expected 2 to be 4',
+    '',
+    ' Test Files  1 failed (1)',
+    '      Tests  1 failed (3)'
+  ].join('\n')
+  const vitestOther = vitestOne.replace('\u00d7 one', '\u00d7 two').replace('expected 2 to be 4', 'expected 5 to be 6')
+  const vitestTwo = [
+    ' RUN  v2.1.8 C:/work/proj',
+    '',
+    ' \u276f test/pay.test.js (3 tests | 2 failed) 12ms',
+    '   \u00d7 one',
+    '     \u2192 expected 2 to be 4',
+    '   \u00d7 two',
+    '     \u2192 expected 5 to be 6',
+    '',
+    ' Test Files  1 failed (1)',
+    '      Tests  2 failed (3)'
+  ].join('\n')
+  const vOne = failureSetOf(vitestOne)
+  const vOther = failureSetOf(vitestOther)
+  check('F8：vitest 单条失败 size=1', vOne.size === 1, 'size=' + vOne.size + ' ' + [...vOne].join(','))
+  check(
+    'F8：vitest 换一条用例必须换身份（表头不是身份）',
+    failureSetKey(vOne) !== failureSetKey(vOther),
+    failureSetKey(vOne) + ' vs ' + failureSetKey(vOther)
+  )
+  check('F8：vitest 两条用例失败 size=2（不塌成表头那一条）', failureSetOf(vitestTwo).size === 2, 'size=' + failureSetOf(vitestTwo).size)
+  check(
+    'F8：vitest 全绿表头不产条目（`(3 tests)` 无 failed）',
+    failureSetOf(' \u276f test/pay.test.js (3 tests) 12ms\n Test Files  1 passed (1)\n      Tests  3 passed (3)').size === 0,
+    'items=' + [...failureSetOf(' \u276f test/pay.test.js (3 tests) 12ms\n Test Files  1 passed (1)\n      Tests  3 passed (3)')].join(',')
+  )
+
+  // ── pytest 清单行：用例名必须进身份 ──
+  //
+  // `FAILED path::case - msg` 走的是 ` - ` 分支，剩下的只有 msg。若 msg 逐字相同
+  // （同一个断言在两处失败），两个用例就得到同一个指纹 —— 与第四轮缺陷 D（栈帧作用域）
+  // 完全同一个形状：目标相同、用例不同的两条失败，区分它们的只有用例名。
+  const ssOne = failureSetOf('FAILED tests/test_a.py::test_one - AssertionError: assert 1 == 2')
+  const ssTwo = failureSetOf('FAILED tests/test_a.py::test_two - AssertionError: assert 1 == 2')
+  check(
+    'F8：清单行同一文件两个用例（断言文字相同）是两条身份',
+    ssOne.size === 1 && ssTwo.size === 1 && failureSetKey(ssOne) !== failureSetKey(ssTwo),
+    `a=${failureSetKey(ssOne)} b=${failureSetKey(ssTwo)}`
+  )
+  const ssBoth = failureSetOf(
+    'FAILED tests/test_a.py::test_one - AssertionError: assert 1 == 2\nFAILED tests/test_a.py::test_two - AssertionError: assert 1 == 2'
+  )
+  check('F8：两条清单行合起来 size=2（不是塌成 1）', ssBoth.size === 2, `size=${ssBoth.size}`)
+  const ssClass = failureSetOf(
+    'FAILED tests/test_a.py::TestX::test_one - assert 1 == 2\nFAILED tests/test_a.py::TestX::test_two - assert 1 == 2'
+  )
+  check('F8：类作用域链 TestX::case 也分开', ssClass.size === 2, `size=${ssClass.size}`)
 
 // ── 75. β：解析不出失败身份 ≠ 失败面收缩
 //
@@ -4392,7 +5086,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const ctx = makeCtx()
     apply(ctx, { logFile, changedWindow: 0 })
     const agent = { session: makeSession({ id }) }
-    const file = '/work/src/a.js'
+    const file = 'C:/work/src/a.js'
     const steps = [
       [(s, c, st) => edit(file)(s, c, st)],
       [(s, c, st) => edit(file)(s, c, st)],
@@ -4614,6 +5308,95 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     `开口 = ${injections(green)}`
   )
 }
+// ── 84. 引用判定：模型自己写的话里有没有那条具体观察
+//
+// 这是「模型听了吗」的唯一硬证据。面板过去的观测量只有「提示后第一个动作」，
+// 而那个数在统计上和碰巧无法区分：真机实测注入后首动作是测量的比例 16.7%，
+// 同一会话里随便挑一个 step 的基础概率就有 17.5%（p = 1.000）。
+//
+// 判据必须窄到只认注入独有片段，否则「插件又提醒了」这类元评论会全部算成引用
+// （宽口径关键词命中 97%，其中绝大多数是元评论）。
+//
+// 三条断言，各自钉住一种失败方式：
+//   · 复述了那个数字 → 必须记 yes（否则判据太严，真引用了也数不出来）
+//   · 只提了「插件」没提那条观察 → 必须记 no（否则元评论冒充引用）
+//   · 模型没说话 → 必须**没有** cite 行（否则「没反应」被记成「没引用」，分母被撑大）
+{
+  const runCite = async (makeSaid, id) => {
+    const logFile = join(tmpdir(), 'bd-sim-84-' + id + '.log')
+    try { unlinkSync(logFile) } catch {}
+    const ctx = makeCtx()
+    apply(ctx, { logFile, noVerifyWrites: 2, maxInjectsPerTurn: 1 })
+    const agent = { session: makeSession({ id }) }
+    const session = agent.session
+    // 手写这个 turn 而不是用 runTurn：助手消息必须**在 turn 之内**发。
+    // turn/end 会 `state.delete(session)`，之后到达的 assistant/message 找不到
+    // 任何 pending，cite 行就永远不会出现 —— 这正是第一版用例红在空字符串上的原因。
+    await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+    let injected = ''
+    for (let step = 1; step <= 4; step += 1) {
+      const decision = await ctx.emitWaterfall(
+        'agent/pre-step',
+        { agent, turn: 1, step, signal: { aborted: false } },
+        () => ({ kind: 'enter', messages: [] })
+      )
+      const extra = decision.messages.filter((m) => m.source?.kind === 'dsh-better-debug')
+      if (extra.length > 0) injected = extra[0].content[0].text
+      if (step <= 3) {
+        // 三次盲改把 C 推过阈值；第 3 步的 pre-step 之后就已经开口。
+        await ctx.emitWaterfall('fs/write-intent', `C:/work/src/c${step}.js`, { agent }, () => ({ ok: true }))
+      } else if (makeSaid !== null && injected.length > 0) {
+        // 同一 turn、注入之后：模型说一句话。判据要拿它和 injected 比对。
+        await say(makeSaid(injected), { turn: 1 })(session, ctx, 3)
+      }
+    }
+    let text = ''
+    for (let wait = 0; wait < 40; wait += 1) {
+      text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+      if (/ cite /.test(text) || makeSaid === null) break
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 1 } })
+    try { unlinkSync(logFile) } catch {}
+    const line = (text.match(/^.* cite .*$/m) ?? [''])[0]
+    const opened = / inject /.test(text) ? 'yes' : 'no'
+    return { opened, line, text, injected }
+  }
+
+  // 复述：把注入里那条观察**原样**带出来（模型通常会换个句式，但关键词与数字会留下）。
+  const quoted = await runCite((inj) => {
+    const observation = inj.split('\n').find((l) => l.startsWith('- ')) ?? inj
+    return `插件提醒我：${observation.replace(/^- /, '')} 那我先跑一遍 npm run verify。`
+  }, 'q')
+  check(
+    '引用判定：复述了那条观察 → cite 行记 quoted=yes',
+    quoted.opened === 'yes' && / quoted=yes /.test(quoted.line),
+    `开口 = ${quoted.opened} · cite = ${quoted.line.slice(0, 140)}`
+  )
+  check(
+    '引用判定：cite 行带上命中数与分母（grams=命中/独有总数）',
+    / grams=\d+\/\d+ /.test(quoted.line) && / ratio=\d\.\d{3}/.test(quoted.line),
+    quoted.line.slice(0, 160)
+  )
+
+  // 元评论：提到了插件、提到了「提醒」，但没有那条具体观察。
+  const meta = await runCite(() => 'The plugin injected a reminder again. Let me keep working on the refactor.', 'm')
+  check(
+    '引用判定：只提了插件 / 提醒（元评论）→ 记 quoted=no',
+    meta.opened === 'yes' && / quoted=no /.test(meta.line),
+    `开口 = ${meta.opened} · cite = ${meta.line.slice(0, 140)}`
+  )
+
+  // 没说话：不发 assistant/message。必须完全没有 cite 行 ——
+  // 「还没开口」和「说了但没引用」是两回事，混在一起会把引用率凭空压低。
+  const silent = await runCite(null, 's')
+  check(
+    '引用判定：模型没说话 → 不写 cite 行（判不出 ≠ 没引用）',
+    silent.opened === 'yes' && !/ cite /.test(silent.text),
+    `开口 = ${silent.opened} · cite 行数 = ${(silent.text.match(/ cite /g) ?? []).length}`
+  )
+}
+
 // ── 29. 导出形状
 check('导出 name', name === 'dsh-better-debug', name)
 const failed = results.filter((r) => !r.pass)
