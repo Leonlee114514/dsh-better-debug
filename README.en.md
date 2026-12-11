@@ -394,7 +394,8 @@ Add a `config:` block for the same id in your profile's `cordis.patch.yml`:
     watchWorkspace: true          # L1: observe writes via workspace byte fingerprint (shape-independent)
     watchMaxFiles: 20000          # L1: files scanned per step before degrading (100–200000)
     watchMaxDepth: 12             # L1: directory recursion depth (1–40)
-    watchBudgetMs: 300            # L1: per-scan time budget. Mid-scan overrun discards the result and logs watch-abort (retried next step); a full scan that is still slow degrades with reason=slow (20–5000)
+    watchBudgetMs: 800            # L1: per-scan time budget. Mid-scan overrun discards the result and logs watch-abort (retried next step); a full scan that is slow only logs watch-slow and its result is used anyway (20–5000)
+    watchSlowStrikes: 3           # Consecutive overruns before treating it as structural and degrading (1–20). Any on-time scan resets the streak
     logFile: "~/.dsh/logs/better-debug.log"
     logMaxBytes: 2097152          # per-file cap (64 KiB–64 MiB); rotates at the cap
     logKeep: 2                    # how many rotated files to keep (1–9)

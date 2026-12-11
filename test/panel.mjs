@@ -1532,6 +1532,56 @@ function check(label, pass, detail) {
   )
 }
 
+
+// ── 19c. watch-slow：超预算但结果完整（未定性，不降级）
+//
+// 这一类的存在理由是一条实测事故：41 个文件的一次扫描花了 303 ms（预算 300，
+// 超 3 ms），整个会话的观测面被永久关掉 —— 而稳态成本只有 4–13 ms。
+// 把「一次慢」当「结构性超标」，等于把「插件瞎了」记成「没事发生」。
+//
+// 三类必须分开：
+//   · watch-slow     —— 看见了，只是慢；结果照常采用；
+//   · watch-abort    —— 这一步没看见（被砍断），下一步重试；
+//   · watch-degraded —— 此后一直看不见（结构性 / 连击达标）。
+{
+  const s = parseLine(
+    '2026-12-11T03:05:51.520Z watch-slow session=s-3 step=1 elapsed=303ms budget=300ms files=41 strikes=1/3'
+  )
+  check(
+    'parseLine 认 watch-slow：elapsed / budget / files / strikes 都要解出来',
+    s.kind === 'watch-slow' && s.elapsed === 303 && s.budget === 300 && s.files === 41 && s.strikes === '1/3',
+    JSON.stringify({ kind: s.kind, elapsed: s.elapsed, budget: s.budget, files: s.files, strikes: s.strikes })
+  )
+
+  const aggSlow = aggregate(parseLog([
+    '2026-12-11T03:05:51.000Z apply pid=1 logFile=x A=4 B=2 C=4 budget=3 window=6 panel=true F=4/3 O=3 P=3 M=2/1 logMax=2097152 logKeep=2',
+    '2026-12-11T03:05:51.520Z watch-slow session=s-3 step=1 elapsed=303ms budget=300ms files=41 strikes=1/3',
+    '2026-12-11T03:05:52.520Z watch-slow session=s-3 step=2 elapsed=512ms budget=300ms files=41 strikes=2/3'
+  ].join('\n')))
+  check(
+    '聚合：watch-slow 单独计数，不落进 degraded / aborts',
+    aggSlow?.log?.watch?.slows === 2 &&
+      aggSlow?.log?.watch?.degraded === 0 &&
+      aggSlow?.log?.watch?.aborts === 0,
+    JSON.stringify({
+      slows: aggSlow?.log?.watch?.slows,
+      degraded: aggSlow?.log?.watch?.degraded,
+      aborts: aggSlow?.log?.watch?.aborts
+    })
+  )
+  check(
+    '聚合：watch-slow 记下最慢一次（面板要说「最慢 N ms」）',
+    aggSlow?.log?.watch?.slowMax === 512,
+    JSON.stringify(aggSlow?.log?.watch?.slowMax)
+  )
+  // 反向：slow 不是失明 —— 不能凭它报降级。
+  check(
+    '反向：只有 watch-slow 时 degradedReason 仍为空（慢 ≠ 瞎）',
+    aggSlow?.log?.watch?.degradedReason === '',
+    JSON.stringify(aggSlow?.log?.watch?.degradedReason)
+  )
+}
+
 const failed = results.filter((r) => !r.pass)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) {

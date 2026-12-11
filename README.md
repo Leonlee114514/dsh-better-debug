@@ -372,7 +372,8 @@ profile 的 patch 里。
     watchWorkspace: true          # L1：按工作区字节指纹观测写入（形状无关），关掉退回纯工具调用形状
     watchMaxFiles: 20000          # L1：单次扫描的文件数上限，超出即降级并落 watch-degraded（100–200000）
     watchMaxDepth: 12             # L1：目录递归深度上限（1–40）
-    watchBudgetMs: 300            # L1：单次扫描的时间预算。扫到一半超了即丢弃结果并落 watch-abort（下一步重试）；扫完才超则降级并落 watch-degraded reason=slow（20–5000）
+    watchBudgetMs: 800            # L1：单次扫描的时间预算。扫到一半超了即丢弃结果并落 watch-abort（下一步重试）；扫完才超只落 watch-slow 并照常采用结果（20–5000）
+    watchSlowStrikes: 3           # 连续几次超预算才认定结构性超标并降级（1–20）。中间有一次按时完成即清零
     logFile: "~/.dsh/logs/better-debug.log"
     logMaxBytes: 2097152          # 单文件上限（64 KiB–64 MiB），到量轮转
     logKeep: 2                    # 保留几份历史（1–9）
@@ -483,8 +484,8 @@ Wilson 95% CI [9.8%, 26.9%] 完全包含基础概率。所以面板同时摆两�
 
 ```bash
 node test/sim.mjs           # 436 个用例：闸门语义、四套 runner 语料、可移植性
-node test/watch.mjs         # 29 个用例：L1 字节指纹（形状无关写入、去重、不清零抵消、降级/abort、跨轮间隙、路径归一）
-node test/panel.mjs         # 131 个用例：日志解析、聚合、世代判定、埋点、准入闸、watch 四类行
+node test/watch.mjs         # 34 个用例：L1 字节指纹（形状无关写入、去重、不清零抵消、降级/abort/slow、跨轮间隙、路径归一）
+node test/panel.mjs         # 135 个用例：日志解析、聚合、世代判定、埋点、准入闸、watch 五类行
 node test/client.mjs        # 16 个用例：客户端 facade 契约（inject 声明、座位注册）
 node scripts/judge-health.mjs test/fixtures/better-debug.sample.log   # 判据体检（样本日志应全 PASS）
 npm run test:posix          # 以 POSIX 路径语义重跑 sim + watch + panel

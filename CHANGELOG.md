@@ -8,6 +8,60 @@
 
 ---
 
+## 0.4.1 — 2026-12-11
+
+### 修复（一次超预算就把观测面永久关掉）
+
+**事故**：真机日志里两条降级，其中一条是
+
+```
+watch-degraded session=… step=62 reason=slow elapsed=303ms budget=300ms files=41
+```
+
+41 个文件、303 ms、超预算 **3 ms**，把整个会话的观测面永久关掉 —— 而同一个工作区
+的稳态成本只有 **4–13 ms**（实测 5 次：26.5 / 13.5 / 6.0 / 5.9 / 4.1 ms）。那 303 ms
+是冷启动 + 热哈希（`hotWindowMs=3000` 让刚改过的文件额外算 SHA-1）的一次性开销，
+不是结构性超标。另一条 1608 文件 495 ms 同理。
+
+**根因**：`lib/index.js` 的 `scanForWrites` 把「这一次慢」与「这个工作区结构性太贵」
+混成了一个判断 —— `elapsed > watchBudgetMs` 就 `markWatchDegraded`。一次慢是**时间性**
+的（冷启动、刚改完一批文件、磁盘抖动），而 `watch-degraded` 的语义是**此后一直看不见**。
+用时间性的证据去下结构性的结论，代价是把「插件瞎了」记成「没事发生」—— 与 0.4.0
+要修的那个事故同一个形状。
+
+更糟的是那份扫描结果是**完整**的（`aborted === false`，没有缺文件），拿它去 diff 完全
+安全，却被直接丢掉了。
+
+**改法**：拆成两类，语义与处置都分开。
+
+| 情形 | 日志行 | 处置 |
+|---|---|---|
+| 扫到一半被砍（缺文件） | `watch-abort` | 丢弃结果、保留旧基线、下一步重试 |
+| 扫完但超预算（结果完整） | `watch-slow` | **照常采用结果**，只记一行；连击 +1 |
+| 连续 `watchSlowStrikes` 次超预算 | `watch-degraded reason=slow strikes=N` | 才认定结构性，降级并停扫 |
+
+中间只要有一次按时完成就清零连击 —— 那是「上一次确实只是抖了一下」的证据。
+
+**默认预算 300 → 800 ms**。实测 1608 文件的冷扫 495 ms、41 文件 303 ms，300 下必死；
+800 覆盖真实仓库的冷扫，而最坏情况的代价由连击阈值封顶（连续 3 次超支后一步都不再付）。
+
+新增配置键 `watchSlowStrikes`（默认 3，1–20）。
+
+### 面板
+
+`log.watch` 新增 `slows`（超预算但结果完整的步数）与 `slowMax`（其中最慢的一次）。
+面板文案：「其中 N 步扫描超预算但结果完整（最慢 M ms），已照常计入观测。」
+与 `aborts` 必须分开说 —— 否则「看见了但慢」会被读成「没看见」。
+
+### 测试
+
+`test/watch.mjs` 29 → **34 条**：新增「单次超预算不降级」「超预算结果照常用于 diff」
+「连击被按时完成打断后重新数」「连击达标才降级」四组；原「扫完但超预算即降级」
+用例改为断言 `watch-slow` 且不降级。`test/panel.mjs` 131 → **135 条**：新增
+`watch-slow` 的解析与聚合，含「慢 ≠ 瞎」（只有 slow 时 `degradedReason` 必须为空）。
+
+---
+
 ## 0.4.0 — 2026-12-11
 
 ### 修复（写入判据失明：白名单之外的一切写入都不算数）
@@ -78,8 +132,9 @@ fs/write-intent · fs/edit-intent · fs/delete-intent · run_code 里的 tools.w
    （「结论 → 其实还差一版」），记在早退之后等于把交付后的改动全部丢掉。
 7. **成本 + 硬预算**：实测 22 文件 1.6 ms / 41 文件 1.8 ms（热），冷起 7–18 ms；
    但 5000 个文件要 **727 ms**，而 pre-step 是每步都跑的路径 —— 那会把每一步都拖慢。
-   所以加了 `watchBudgetMs`（默认 300 ms），且在**扫描内部**生效：扫到一半超了立刻停、
-   丢弃这份结果（缺文件的基线比不扫更糟）、下一步重试；扫完了才超则按会话降级。
+   所以加了 `watchBudgetMs`（默认 **800** ms，0.4.0 首发是 300，见下方 0.4.1），
+   且在**扫描内部**生效：扫到一半超了立刻停、丢弃这份结果（缺文件的基线比不扫更糟）、
+   下一步重试；扫完了才超只落 `watch-slow` 并**照常采用结果**（见 0.4.1）。
    不做局部分片 —— 分片意味着「这一块看不见」，那正是静默失明。按 step 去重，
    不用时间去抖（跳过一步会让 diff 横跨两步，与 intent 的 `step|path` 键对不齐）。
 
@@ -90,7 +145,8 @@ fs/write-intent · fs/edit-intent · fs/delete-intent · run_code 里的 tools.w
 | `watchWorkspace` | `true` | 关掉即退回纯形状判据（0.3.9 的行为） |
 | `watchMaxFiles` | `20000` | 超出即降级并落日志（100–200000） |
 | `watchMaxDepth` | `12` | 同上（1–40） |
-| `watchBudgetMs` | `300` | 单次扫描的时间预算（20–5000）。扫到一半超了 → 丢弃结果、下一步重试、落 `watch-abort`；扫完才超 → 降级并落 `reason=slow` |
+| `watchBudgetMs` | `800` | 单次扫描的时间预算（20–5000）。扫到一半超了 → 丢弃结果、下一步重试、落 `watch-abort`；扫完才超 → 落 `watch-slow`，结果照常采用 |
+| `watchSlowStrikes` | `3` | 连续几次超预算才降级（1–20）；中间一次按时完成即清零 |
 | `watchIo` | — | 测试 / 嵌入宿主注入 `{readdir, stat, open}` |
 
 ### 面板
@@ -102,9 +158,10 @@ fs/write-intent · fs/edit-intent · fs/delete-intent · run_code 里的 tools.w
 | `watch session=… step=… writes=N paths=M total=T blind=B source=fs-fingerprint` | L1 在该步看到 N 处净增写入 |
 | `watch-degraded session=… step=… reason=too-large\|scan-failed\|slow …` | 观测面**结构性**降级（按会话永久生效） |
 | `watch-abort session=… step=… reason=budget elapsed=… files=…` | 这一步扫描被预算砍断，**丢弃**结果、下一步重试（不降级） |
+| `watch-slow session=… step=… elapsed=… budget=… files=… strikes=N/M` | 扫完但超预算：结果**照常采用**，只记一行；连续 M 次才降级 |
 | `watch-gap session=… step=… fromTurn=… seen=N skipped=S kept=K` | 跨轮间隙的这次 diff 补记了 K 处非工具写入、跳过 S 处已记账的 |
 
-`log.watch = {writes, steps, degraded, degradedReason, aborts, gapRuns, gapKept, gapSkipped}`
+`log.watch = {writes, steps, degraded, degradedReason, aborts, slows, slowMax, gapRuns, gapKept, gapSkipped}`
 进入 API。`writes` 与 `steps`
 分开是为了区分三种状态：「真的没改动」「改了但全被 intent 去重吃掉（健康）」
 「扫描已经瞎了」。第三种在面板上会显式告警 —— 不说出来的话，这份面板就是在替一次
@@ -112,13 +169,15 @@ fs/write-intent · fs/edit-intent · fs/delete-intent · run_code 里的 tools.w
 
 ### 测试
 
-新增 `test/watch.mjs`（29 条），三平台（win32 / posix / linux）全绿，接进
+新增 `test/watch.mjs`（34 条），三平台（win32 / posix / linux）全绿，接进
 `check` / `test:unit` / `test:posix` / `test:linux`。覆盖：
 
 - 形状无关写入（没有 intent、没有 write 工具，纯字节变化也推高计数并上膛开口）
 - intent 与指纹看到同一处写入**只算一次**
 - **测量清零不被迟到归因抵消**，且清零后重新攒够次数仍能上膛开口
 - 结构性降级落 `watch-degraded`；时间性中断落 `watch-abort` 且**不**降级
+- 超预算但结果完整落 `watch-slow` 且**不**降级、结果照常用于 diff
+- 连击打断后重新数起；达到阈值才降级，且按会话记住
 - **跨轮间隙**：基线跨 turn 保留，只跳过上个 turn 已记账的路径
 - `watchWorkspace: false` 时真的回到纯形状判据（一行 watch 都不落）
 - 排除生成物、删除算改动、路径归一（反斜杠 / 尾斜杠 / 重复斜杠 / UNC）

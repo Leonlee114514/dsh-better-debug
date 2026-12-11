@@ -400,11 +400,16 @@ const touch = (root, rel, body) => {
   rmSync(root, { recursive: true, force: true })
 }
 
-// ── 7a. 时长预算：扫完了但慢 → 降级并落 slow 原因（按会话记住）─────────
+// ── 7a. 时长预算：扫完了但慢 → 记 watch-slow，结果**照常采用**，不降级 ────
 //
-// 与 7b 的区别是**同一笔预算的两种花法**，处置完全不同：
-//   · 扫完了、只是慢（本组）—— 结构性的，换一步还慢，所以按会话降级、不再重付；
-//   · 扫到一半就被砍（7b）—— 时间性的，这次慢不代表下次慢，所以丢弃结果、下一步重试。
+// 0.4.0 在这里直接按会话永久降级，实测是错的：真机日志里 41 个文件的一次扫描
+// 花了 303 ms（预算 300，超 3 ms）就把整个会话的观测面关掉，而稳态成本只有
+// 4–13 ms —— 那 3 ms 是冷启动 + 热哈希的一次性开销，不是结构性超标。
+//
+// 本组守三件事：
+//   1. 超支但结果完整 → 落 watch-slow（带 elapsed / budget / strikes），不落 degraded；
+//   2. 那份结果**照常用于 diff**（下一步的写入必须能被看见）；
+//   3. 连击未达阈值前，一直不降级。
 // 这里用注入 IO 人为拖慢 stat，才能在测试里稳定复现「完整但超时」。
 {
   const root = dir()
@@ -420,33 +425,124 @@ const touch = (root, rel, body) => {
   }
   const ctx = makeCtx()
   const log = makeLog()
-  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, watchBudgetMs: 20 })
+  apply(ctx, {
+    logFile: log.file,
+    watchWorkspace: true,
+    watchIo: io,
+    watchBudgetMs: 20,
+    watchSlowStrikes: 5
+  })
   const session = { id: 's-slow', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
   const agent = { session }
+  const pre = (step) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
   await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
-  await ctx.emitWaterfall(
-    'agent/pre-step',
-    { agent, turn: 1, step: 1, signal: { aborted: false } },
-    () => ({ kind: 'enter', messages: [] })
-  )
+  await pre(1)
   await flush()
   const line = log.read()
   check(
-    'L1 时长预算：扫完但超预算时落 watch-degraded reason=slow（带 elapsed 与 budget）',
-    / watch-degraded session=s-slow .*reason=slow .*budget=20ms/.test(line),
-    (line.match(/ watch-degraded .*/) ?? ['no line'])[0].slice(0, 140)
+    'L1 时长预算：扫完但超预算时落 watch-slow（带 elapsed / budget / strikes）',
+    / watch-slow session=s-slow .*budget=20ms .*strikes=1\/5/.test(line),
+    (line.match(/ watch-slow .*/) ?? ['no line'])[0].slice(0, 140)
+  )
+  check(
+    'L1 时长预算：单次超预算**不**降级（一次慢是时间性的，不是结构性）',
+    !/ watch-degraded session=s-slow /.test(line),
+    (line.match(/ watch-degraded .*/) ?? ['no degraded line'])[0].slice(0, 120)
   )
 
-  // 结构性降级按会话记忆：换一轮不能再付一次同样的成本去换同一个结论。
+  // 结果照常采用：步 1 建基线，步 2 里写一个文件，步 3 的 diff 必须看见它。
+  writeFileSync(join(root, 'a.js'), 'v2', 'utf8')
+  await pre(2)
+  await flush()
+  await pre(3)
+  await flush()
+  check(
+    'L1 时长预算：超预算但结果完整时，那份结果照常用于 diff（写入仍被看见）',
+    / watch session=s-slow .*writes=1/.test(log.read()),
+    (log.read().match(/ watch session=s-slow .*/) ?? ['no watch line'])[0].slice(0, 140)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7b. 时长预算：连续超支达到阈值才降级；中间按时完成则连击清零 ────────
+//
+// 「结构性超标」的证据是**连续**多次超支，不是一次。这里验证两件事：
+//   · 连击达标 → 落 watch-degraded reason=slow（带 strikes），此后不再扫；
+//   · 连击被一次按时完成打断 → 重新从 1 数起（不降级）。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const real = await import('node:fs/promises')
+  // 拖慢开关：能在「慢」与「快」之间切，用来造出「连击被按时完成打断」。
+  let slow = true
+  const io = {
+    readdir: real.readdir,
+    stat: async (...args) => {
+      if (slow) await new Promise((r) => setTimeout(r, 60))
+      return real.stat(...args)
+    },
+    open: real.open
+  }
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, {
+    logFile: log.file,
+    watchWorkspace: true,
+    watchIo: io,
+    watchBudgetMs: 20,
+    watchSlowStrikes: 2
+  })
+  const session = { id: 's-strike', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = (step) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+
+  // 步 1 慢（strikes=1）→ 步 2 快（清零）→ 步 3 慢（重新从 1 数）→ 不降级。
+  await pre(1)
+  await flush()
+  slow = false
+  await pre(2)
+  await flush()
+  slow = true
+  await pre(3)
+  await flush()
+  check(
+    'L1 时长预算：连击被一次按时完成打断后重新数，不降级',
+    !/ watch-degraded session=s-strike /.test(log.read()),
+    (log.read().match(/ watch-degraded .*/) ?? ['no degraded line'])[0].slice(0, 120)
+  )
+  check(
+    'L1 时长预算：打断后重新从 strikes=1 数起',
+    / watch-slow session=s-strike .*strikes=1\/2/.test(log.read()),
+    (log.read().match(/ watch-slow .*/) ?? ['no slow line'])[0].slice(0, 140)
+  )
+
+  // 步 4 再慢 → 连击 2 = 阈值 → 降级。
+  await pre(4)
+  await flush()
+  check(
+    'L1 时长预算：连续超支达到阈值时降级，reason=slow 带 strikes',
+    / watch-degraded session=s-strike .*reason=slow .*strikes=2/.test(log.read()),
+    (log.read().match(/ watch-degraded .*/) ?? ['no degraded line'])[0].slice(0, 140)
+  )
+
+  // 降级按会话记忆：换一轮不再重扫（不重复付成本）。
   await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 1 } })
   await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 2 } })
-  await ctx.emitWaterfall(
-    'agent/pre-step',
-    { agent, turn: 2, step: 1, signal: { aborted: false } },
-    () => ({ kind: 'enter', messages: [] })
-  )
+  await pre(1)
   await flush()
-  const degradeLines = (log.read().match(/ watch-degraded session=s-slow /g) ?? []).length
+  const degradeLines = (log.read().match(/ watch-degraded session=s-strike /g) ?? []).length
   check(
     'L1 时长预算：降级按会话记住，下一轮不再重扫（不重复付成本）',
     degradeLines === 1,
