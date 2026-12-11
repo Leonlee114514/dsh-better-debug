@@ -6,12 +6,175 @@
 > - 对应版本：0.4.1（`package.json` 与 tag `v0.4.1` 一致）；0.3.9 的条目在下方标注「0.4.0 已关闭」
 > - 用例基线：sim 436/436（默认 / posix / linux 三套变体各一遍）、watch 34/34（三套变体各一遍）、panel 135/135（slow 135/135）、client 16/16
 > - 相关文档：`README.md` 的「适用范围与边界」记录的是**设计上接受的边界**，本文件记录的是**实现上尚未修掉的问题**，`CHANGELOG.md` 记录的是**已经修掉的问题**。历次审查的原始文档已不再单独保留（结论并进这两份），需要论证过程时查 git 历史。
+> - **0.4.0 影响面评估**在最前面（第 16 行起）：那一节是「换判据」这次改动单独的一份评估，含 1 条真回归（L1-1，A 信号失效，修法已实测）与 3 条其他 P1。读本文件先读那一节。
 
 ## 怎么用这份文件
 
-1. **不阻断发布**：P0 已全部关闭，下面的条目都不阻断发版。但每修一条就删掉对应小节 —— 留着过期条目比没有更糟。
+1. **不阻断发布**：P0 已全部关闭，下面的条目都不阻断发版。但每修一条就删掉对应小节 —— 留着过期条目比没有更糟。**唯一例外是 0.4.0 影响面评估里的 4 条 P1**：它们不阻断发版（0.4.1 已发布），但 L1-1 让 A 信号在 0.4.x 上完全失效，属于「装上了却不工作」，下一版必须先修它。
 2. **不要凭本文件改阈值**：SIG 组的结论是「记账层错」，不是「阈值不对」。调阈值只会把同一个缺陷换个症状。
 3. **修复必须带回归测试**：这轮 12 条缺陷里有 9 条属于「只在特定形态下才坏」，读源码读不出来，只能靠用例钉住。
+
+## 0.4.0 影响面评估（L1 工作区字节指纹）
+
+> 评估对象：`v0.3.9..v0.4.1`（`1a00ea7` 换判据 / `e720b90` 单次超预算不降级）。
+> 方法：全部结论都来自**真 fs 探针**（`mkdtemp` 建真实目录树 + 真实 IO），不是读代码推的；每条都附可复现的探针形态。
+> 一句话结论：**判据方向是对的，但 0.4.0 换判据时把「一次写入」的身份定义从「一次工具调用」换成了「一次路径首次出现」，由此产生 1 条真回归、4 条新误报、4 条新失明、3 条配置兼容破损。**
+
+### 总览
+
+| ID | 问题 | 级别 | 位置 |
+|---|---|---|---|
+| L1-1 | 同一步内多次改同一文件被压成一次，A 信号在 0.4.1 完全失效（**真回归**） | **P1** | `lib/index.js:3845` |
+| L1-2 | 扫描被预算砍断时永不降级，结构性失明复活 | **P1** | `lib/index.js:4002` |
+| L1-3 | 一条命令批量改文件全算盲改（格式化器 / VCS / 批量删除） | **P1** | `lib/index.js:3970` |
+| L1-4 | 同一步「先写后测」的写入洗不白，下一步必误报 C | **P1** | `lib/index.js:4124` |
+| L1-5 | 日志文件落在 cwd 内即自污染（`.txt`/`.jsonl`/`.md`） | P2 | `lib/index.js:309-313` |
+| L1-6 | 模型零动作、用户 IDE 保存也计入盲改并触发 A/C | P2 | `lib/index.js:3970` |
+| L1-7 | `watchIo` 部分注入 → 完全静默失明，连 `watch-degraded` 都没有 | P2 | `lib/index.js:3079` |
+| L1-8 | `cwd` 不存在/不是字符串 → 零日志 | P3 | `lib/index.js:3976` |
+| L1-9 | 点目录（`.github` 等源码目录）整棵跳过 | P3（已记录） | `lib/watch.js:150` |
+| L1-10 | 自定义 `excludePaths` 整体替换默认，`node_modules` 不再被排除 | P2 | `lib/index.js:479` |
+| L1-11 | `bin/` `obj/` 等构建产物目录未排除 | P2 | `lib/watch.js:SKIP_DIRS` |
+| L1-12 | 路径大小写不归一，同一文件被计两次 | P2 | `lib/watch.js:66` |
+| L1-13 | 每步固定税：20000 文件 664–719 ms/步 | P2 | `lib/index.js:4002` |
+
+### 一、行为回归（0.3.9 有、0.4.x 坏）
+
+#### L1-1 同一步内多次写同一文件塌成一次 —— A 信号失效（P1，必须先修）
+
+`noteWrite` 的去重键是 `step|path`（`lib/index.js:3845`），一个 step 内第二次写同一路径直接 `return false`。0.3.9 数的是「intent 事件次数」，同一文件改 4 次 = 4 次；0.4.x 数的是「路径首次出现」，同一文件改 4 次 = **1 次**。
+
+探针（同一步内对同一文件写 4 次、内容各不同、4 个 `fs/edit-intent`）：
+
+| 版本 | 结果 |
+|---|---|
+| 0.3.9 | `arm=YES signals=A` |
+| 0.4.1 | `arm=no A=no` |
+
+`repeatEditThreshold` 默认 4（`lib/index.js:441`），而 `streakEdits` 每路径每步最多 +1 → **A 信号要求「同一文件在 4 个不同 step 上各被改一次」**，这正是 0.3.9 之后被刻意改掉的语义（D2 修法要求同一步多次编辑各算一次）。源码注释 `lib/index.js:3834-3835` 声称「step 未知时退化成 `?|path`：同一 step 内多次写同一文件仍然各算一次」—— **与实现相反**：`?|path` 同样把同一步的多次写塌成一次，只是塌得更彻底（跨 step 也塌）。
+
+这是唯一一条「0.3.9 能响、0.4.x 不响」的功能性回归，且方向是**漏报**（该报的不报），比误报更该先修。
+
+**修法（已实测验证）**：去重键保留 `step|path` 用于「跨通道去重」，但**只有 L1 侧才允许被它挡下**；intent 侧的语义本来就是「一次调用一次」，必须每次事件都计数。改动只有三行（`lib/index.js:3845-3847`）：
+
+```js
+const alreadySeen = s.writeSeen.has(key)
+if (alreadySeen && source === 'watch') return false   // 只有 L1 让位给 intent
+s.writeSeen.add(key)                                  // intent 照样登记，供 L1 后续让位
+```
+
+验证结果（真 fs 探针 + 全量用例）：
+
+| 检查 | 打补丁前 | 打补丁后 |
+|---|---|---|
+| 同一步同一文件改 4 次 | `arm=no A=no` | `arm=writes=4 A=YES`（与 0.3.9 一致） |
+| 走 intent 的 4 处写入 + 同一步 `npm test` | `cleared=4` | `cleared=4`（未破坏） |
+| heredoc 6 处 + 裸 `npm test` | `cleared=6`，步5 写 4 → `blind=4` | 同（未破坏） |
+| `npm run verify` | 全绿 | 全绿（1988 条 PASS，exit 0） |
+
+注意：`alreadySeen && source === 'watch'` 而不是 `if (source === 'watch') {…} else {…}` —— 第一版写成后者时 intent 不再写 `writeSeen`，L1 后续就无法让位，会变成同一处写入计两次（`writes=2`）。这个偏差在探针里一眼可见，说明这条改动必须带「intent + L1 看同一处写入 → `writes=1`」的回归用例，否则下次重构会原路退回。
+
+### 二、新增误报（0.4.0 引入了 0.3.9 没有的假阳性）
+
+#### L1-3 一条命令批量改文件 → 全部算盲改（P1）
+
+L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工具敲的」。探针结果：
+
+| 场景 | 结果 |
+|---|---|
+| `npx prettier --write .` 改 30 个文件 | `blind=30 arm=YES signals=C` |
+| `git checkout -- .` 还原 12 个文件 | `blind=12 arm=YES` |
+| `rm -rf` 删 30 个文件 | `blind=30 arm=YES` |
+| `mv src src.bak` 重命名目录 | `watch=80 blind=80 arm=YES` |
+
+`mv` 那条最刺人：一次目录改名 = 80 个删除 + 80 个新建，一步就把 `noVerifyWrites:4` 顶穿 20 倍。而 `prettier` / `eslint --fix` / `gofmt` / `cargo fmt` 全部不在 `MEASURE_HEAD`（`lib/index.js:147-161`）里 —— 它们是「改文件」不是「测量」，L1 判得没错，错的是**把工具行为归因给模型**。
+
+#### L1-4 同一步「先写后测」洗不白（P1）
+
+`lastSettleStep` 闸（`lib/index.js:4124`）以 step 为界：`atStep <= s.lastSettleStep` 一律跳过。而 heredoc / `sed -i` 的写入要**下一步**才被 diff 看见、再回填到 `step - 1`。于是：
+
+- 步2：heredoc 写 8 个文件（无 intent）＋ **同一步**另一个 `ops_bash` 跑 `npm test` 通过 → `cleared=0`
+- 步3：`writes=8 blind=8 signals=C`
+
+对照：同样 8 个写入但**走 intent** → `cleared=4` 正常清零。所以这条只打「用脚本批量写 + 同一步验证」这一种形态 —— 恰恰是 0.4.0 想覆盖的那种形态。
+
+#### L1-5 日志文件自污染（P2）
+
+`logFile` 落在 `session.header.cwd` 内且后缀不是 `.log`/`.lock`/`.map`/`.min.js`（`lib/index.js:309-313`）→ 插件写自己的日志被自己看见：
+
+| logFile 后缀 | 模型零动作的结果 |
+|---|---|
+| `.log` | `arm=0`（被默认排除） |
+| `.txt` / `.jsonl` / `.md` | `arm=1 inject=1` |
+
+#### L1-6 用户 IDE 保存算模型盲改（P2）
+
+模型零动作、外部编辑器保存 5 个文件 → `writes=5 blind=5 signals=C`；保存 7 次 → 步5 就 `arm writes=4` + `inject signals=A`。L1 无法区分「模型写的」与「用户/其他工具写的」。
+
+### 三、新增失明（0.4.0 的观测面比 0.3.9 更容易整片关掉）
+
+#### L1-2 预算砍断永不降级（P1）
+
+`lib/index.js:4002` 的 `if (snapshot.aborted) { record(watch-abort); return }` 排在 `:4014` 的 `elapsed > cfg.watchBudgetMs` 判定**之前** → 连击表 `watchSlowStrikes` 永不 +1、`markWatchDegraded` 永不调用。0.4.1 修的「单次超预算不降级」只修了 `slow` 分支，`abort` 分支还在原地。
+
+探针（20000 文件 / 默认 `watchBudgetMs:800` / 6 步）：**3985 ms 总耗时（664 ms/步）**，`watch-abort=3`、`watch-slow=0`、`watch-degraded=0`、`watch` 行 **0 条**。即：每步都超支、每步都丢弃结果、连击永远不达标 → 这个会话从头到尾没观测到任何一次写入，而日志里只有 `watch-abort` 三条，看起来「插件知道自己超支了」。
+
+与 `KNOWN-ISSUES.md` 原第 29 行「扫描被预算砍断时这一步完全看不见」的关系：原条目只说「这一步看不见」，实际是**永久看不见** —— 因为它永远不降级，也永远不采用。
+
+#### L1-7 `watchIo` 部分注入 → 完全静默（P2）
+
+`ensureWatchIo`（`lib/index.js:3079`）对注入值**原样返回**，不补缺字段。`scanWorkspace` 的解构默认值里 `readdir`/`stat`/`open` 都没有默认（`lib/watch.js:92`），缺哪个就在哪抛，而两处都 `catch { continue }`（`lib/watch.js:133-137`、`:172-176`）：
+
+| 注入 | 结果 |
+|---|---|
+| 不传 io | `entries=0 truncated=false aborted=false` |
+| 只传 `readdir` | `entries=0` |
+| 插件层 `watchIo:{readdir}` | **零日志行**（连 `watch-degraded` 都没有） |
+
+比 L1-2 更隐蔽：L1-2 至少落 `watch-abort` 行，这条连行都没有。
+
+#### L1-8 / L1-9 两个已知的静默口
+
+`session.header.cwd` 不是字符串或不存在 → `lib/index.js:3976` 直接 return，无日志。点目录整棵跳过（`lib/watch.js:150`）→ 写 `.github/workflows/ci.yml` + `.eslintrc.json` + `src/a.js` 三个文件只记 `writes=2 paths=2`。
+
+### 四、配置兼容（用户改一个键就破一块）
+
+| 场景 | 结果 |
+|---|---|
+| `excludePaths:'node_modules'` | 默认 `SKIP_DIRS` 全丢 → 写 `dist/` 4 次即 `arm=YES` |
+| 构建产物 `bin/` `obj/` | 未排除 → `dotnet build` 写 16 个文件 = `writes=16 blind=16` + C 立即开口 |
+| 大小写 | intent `c:/...` ＋ 扫描 `C:/...` → `writes=1` 但 `blind=2`，阈值 4 折算成 2 |
+
+`artifacts/` `TestResults/` `.vs/` `.gradle/` `Pods/` `.terraform/` `.nuxt/` `.svelte-kit/` `.pytest_cache/` `.mypy_cache/` `src/generated/` 同样未被排除。
+
+### 五、成本
+
+| 文件数 | 每步耗时（`watchBudgetMs:800`） |
+|---|---|
+| 0 | 1 ms |
+| 1 | 1 ms |
+| 5000 | 543 ms |
+| 20000 | 664–719 ms |
+
+0.3.9 同场景约 0（只看 intent）。这不是「变慢了一点」：`watchBudgetMs` 默认 800 ms 意味着一个 2 万文件的仓库**每步固定付掉大半个预算**，且这笔钱与「模型有没有动文件」无关。真机日志已有一条 `watch-degraded reason=slow elapsed=495ms budget=300ms files=1608`。
+
+### 六、测试盲区（为什么 `npm run verify` 全绿还是漏了 13 条）
+
+1. `test/sim.mjs` 里 `watchWorkspace` 出现 **0 次**，且其 `cwd` 是虚拟的 `C:/work` → 436 条 sim 用例对 L1 **零覆盖**。
+2. `test/watch.mjs` 30 条检查、10 处 `watchIo` 注入，但 `prettier|git checkout|eslint --fix|msbuild|make` 命中 **0 次** → 批量改文件、构建产物、VCS 还原全无覆盖。
+3. `test/watch.mjs:494-560`（7b 连续超支）用 `slow` 开关让扫描**扫完但慢**，走的是 `:4014` 分支，因此能测到 strikes；**没有一条用例覆盖 `aborted=true` 时的连击** → L1-2 长期为绿。
+4. `test/watch.mjs:565-598`（7b abort）的三条断言是「abort 落行 / abort 不算降级 / abort 之后一步都不记」—— **把 L1-2 的 bug 写成了期望行为**。修 L1-2 时这条用例必须一起改，否则会把修复判成回归。
+
+### 七、建议的修复顺序
+
+1. **L1-1**（真回归，A 失效）—— 先修，并补「同一步 4 次写同一文件 → A 开口」的回归用例。
+2. **L1-2**（永久失明）—— 把 `aborted` 也计入 `watchSlowStrikes`；同时改掉 `test/watch.mjs:565-598` 的第三条断言。
+3. **L1-4**（同一步先写后测）—— `lastSettleStep` 闸要允许「回填到更早 step 的写入」被同一步的测量清零，判据改成「写入发生的 step ≤ 测量 step」。
+4. **L1-3 / L1-10 / L1-11**（批量写入与构建产物）—— 前者需要「工具调用期间产生的写入」标记（`ops_bash` 在跑时把窗口内的 L1 写入标成 `source:tool`），后两者是 `SKIP_DIRS` 与 `excludePaths` 合并语义。
+5. **L1-5 / L1-7 / L1-12**（自污染 / 静默失明 / 大小写）—— 都是小改动，可一批做。
+6. **L1-6 / L1-13**（外部改动 / 成本）—— 需要产品决策：前者要不要区分「谁写的」，后者要不要给 `watchMaxFiles` 一个更保守的默认。
+
+---
 
 ## 0.4.0 新增的已知边界（L1 工作区字节指纹）
 
@@ -26,7 +189,7 @@
 | 结构性降级（too-large / slow 连击达标）按会话永久生效 | 配置在会话期间不变，重复付 727 ms 换同一个结论是纯亏。**单次超预算不降级**（0.4.1）：结果完整就照常采用，连续 `watchSlowStrikes` 次才定性 | 同一会话内之后一直不扫（日志里 `watch-degraded … strikes=N` 已明说） |
 | 同步测量之后又改文件，可能少算一次 | 迟到归因必须以清零步为界，否则「测量→重新上膛」整条失效 | C 只会晚一步响，方向安全 |
 | 跨 turn 的那次 diff 只跳过「上个 turn 经 intent 记过账」的路径 | 整段丢弃会丢 heredoc / `sed -i` 写入（那是唯一能看见它们的窗口），整段计入会双计。按路径排除是唯一两者都不伤的做法 | 若某个路径上轮既走 intent 又被脚本改过，脚本那次会漏记（`watch-gap` 行的 `skipped` 里能看到） |
-| 扫描被预算砍断时这一步完全看不见 | 缺文件的基线比不扫更糟（会把没扫到的全判成删除，一次推高几千次盲改）。只能丢结果重试 | 慢盘上连续多步 `watch-abort` 期间，写入不计入（日志逐条可查，`log.watch.aborts` 计数） |
+| 扫描被预算砍断时这一步完全看不见 | 缺文件的基线比不扫更糟（会把没扫到的全判成删除，一次推高几千次盲改）。只能丢结果重试 | 慢盘上连续多步 `watch-abort` 期间，写入不计入（日志逐条可查，`log.watch.aborts` 计数）。**注意：这不是「一步」，是永久** —— `aborted` 分支排在 `elapsed` 判定之前，连击表永不 +1、`watch-degraded` 永不落，见「0.4.0 影响面评估」的 L1-2 |
 
 ## 分级
 
@@ -46,7 +209,7 @@
 | PANEL-1 | 日志尾部按解码后长度回算字节偏移，非法 UTF-8 会吞掉整条 inject | P2 | `lib/panel.js:661-669` |
 | PANEL-2 | CSP 含 `script-src 'unsafe-inline'` | P2 | `lib/panel.js:796-804` |
 | PANEL-3 | 500 回显 `error.message`，泄漏绝对路径 | P2 | `lib/panel.js:841` |
-| PANEL-4 | `?raw=1` 写死 `version: 3` | P3 | `lib/panel.js:830` |
+| PANEL-4 | ~~`?raw=1` 写死 `version: 3`~~（0.4.0 已关闭：改用 `PANEL_API_VERSION`，当前 4） | 已关闭 | `lib/panel.js:1219` |
 | PANEL-5 | `logCache` 是模块级单例，只缓存一个日志文件 | P3 | `lib/panel.js:625` |
 | PANEL-6 | `finish()` 每次都全量排序算中位数 | P3 | `lib/panel.js:292-297` |
 | TOOL-1 | `judge-health` 的分母与面板 `instrumented` 不等 | P3 | `scripts/judge-health.mjs:87` |
@@ -55,6 +218,18 @@
 | ENG-1 | `engines.dsh` 只有下界没有上界 | P2 | `package.json:55` |
 | ENG-2 | 多会话并发与 `session/disposed` 零覆盖 | P2 | `test/sim.mjs` |
 | ENG-3 | 用例数漂移（0.3.6 已改对，但无脚本校验） | P3 | `README.md:415` 等 |
+| L1-1 | 同一步内多次改同一文件塌成一次，A 信号在 0.4.1 完全失效（**真回归**，修法已实测） | P1 | `lib/index.js:3845` |
+| L1-2 | 扫描被预算砍断时永不降级，结构性失明复活 | P1 | `lib/index.js:4002` |
+| L1-3 | 一条命令批量改文件（prettier / git checkout / rm / mv）全算盲改 | P1 | `lib/index.js:3970` |
+| L1-4 | 同一步「先写后测」的写入洗不白，下一步必误报 C | P1 | `lib/index.js:4124` |
+| L1-5 | 日志文件落在 cwd 内即自污染（`.txt`/`.jsonl`/`.md`） | P2 | `lib/index.js:309-313` |
+| L1-6 | 模型零动作、用户 IDE 保存也计入盲改并触发 A/C | P2 | `lib/index.js:3970` |
+| L1-7 | `watchIo` 部分注入 → 完全静默失明，连 `watch-degraded` 都没有 | P2 | `lib/index.js:3079` |
+| L1-8 | `cwd` 不存在/不是字符串 → 零日志 | P3 | `lib/index.js:3976` |
+| L1-10 | 自定义 `excludePaths` 整体替换默认，`node_modules` 不再被排除 | P2 | `lib/index.js:479` |
+| L1-11 | `bin/` `obj/` 等构建产物目录未排除 | P2 | `lib/watch.js` `SKIP_DIRS` |
+| L1-12 | 路径大小写不归一，同一文件被计两次 | P2 | `lib/watch.js:66` |
+| L1-13 | 每步固定税：20000 文件 664–719 ms/步 | P2 | `lib/index.js:4002` |
 | SIG-1 | ~~`state` 按 turn 重建，O/P/F 永远看不到跨 turn~~（0.3.9 已关闭，见下方「已关闭」） | 已关闭 | `lib/index.js:3058` |
 | SIG-2 | `errorTargetOf` 抽不出 target，F 的错误族建不起来 | P2 | `lib/index.js:1124` |
 | SIG-3 | ~~一条 FAIL 行被记成两条失败条目，P 的收缩判据失真~~（0.3.9 已关闭，见下方「已关闭」；实际症状比原描述严重） | 已关闭 | `lib/index.js:1612` |
@@ -137,12 +312,9 @@ logCache.tail = buffer.subarray(cut + 1)
 
 **修法**：响应只写 `{ ok: false, error: 'internal' }`，细节走 `record()` 进日志。
 
-### PANEL-4 `?raw=1` 写死 `version: 3` — P3
+### PANEL-4 `?raw=1` 写死 `version: 3` — 已关闭（0.4.0）
 
-`lib/panel.js:830`：`JSON.stringify({ id: 'dsh-better-debug', version: 3 }, null, 2)`。
-这个接口的用途是「确认插件真的挂上了」，写死版本号会让升级后的人无法从响应判断装的是哪一版。
-
-**修法**：`createRequire` 读 `package.json` 的 `version`，或构建时注入常量。
+`lib/panel.js:1219` 现在返回 `PANEL_API_VERSION`（`:60` 定义，当前 **4**）。面板 API 版本随 watch 字段一起升到 4，`?raw=1` 能如实反映装的是哪一代面板契约。前端 `web/index.html` 仍不读这个字段（`grep -c raw web/index.html` = 0），所以它只是探针接口，不是握手协议 —— 这一点没变。
 
 ### PANEL-5 `logCache` 是模块级单例 — P3
 

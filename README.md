@@ -109,6 +109,13 @@ inject session=… turn=1 step=19 signals=O inj=e7db4417 chars=235 tokens=204 fi
 连改 5 次 CSS，`blindWrites` 恒 0、0 次 arm、0 次 inject，日志干净得像一切正常。细节见
 [CHANGELOG 0.4.0](./CHANGELOG.md)。
 
+「字节变了」这条判据本身有两个代价，0.4.1 还没修：**它分不清「模型敲的」与「模型跑的工具敲的」**
+（`prettier --write` / `git checkout` / `mv src src.bak` 都会一次性推高盲改计数），也分不清
+「模型写的」与「用户在 IDE 里保存的」。另外 `noteWrite` 的 `step|path` 去重键会让**同一步内对同一
+文件的多编辑只算一次**，`repeatEditThreshold` 默认 4 因此实际要求 4 个不同 step —— A 信号在 0.4.x
+上会漏报。这三条的实测数据、影响面与已验证的修法在
+[KNOWN-ISSUES 的「0.4.0 影响面评估」](./KNOWN-ISSUES.md)。
+
 **失败的测试仍是有效测量**：它提供了新事实。`[exit code: 1]` 同样清零盲改计数，只在日志与面板里
 记 `ok=false`。
 
@@ -372,7 +379,7 @@ profile 的 patch 里。
     watchWorkspace: true          # L1：按工作区字节指纹观测写入（形状无关），关掉退回纯工具调用形状
     watchMaxFiles: 20000          # L1：单次扫描的文件数上限，超出即降级并落 watch-degraded（100–200000）
     watchMaxDepth: 12             # L1：目录递归深度上限（1–40）
-    watchBudgetMs: 800            # L1：单次扫描的时间预算。扫到一半超了即丢弃结果并落 watch-abort（下一步重试）；扫完才超只落 watch-slow 并照常采用结果（20–5000）
+    watchBudgetMs: 800            # L1：单次扫描的时间预算。扫到一半超了即丢弃结果并落 watch-abort（下一步重试）；扫完才超只落 watch-slow 并照常采用结果（20–5000）。注意 abort 分支目前不计入 watchSlowStrikes，慢盘上会永久失明，见 KNOWN-ISSUES 的 L1-2
     watchSlowStrikes: 3           # 连续几次超预算才认定结构性超标并降级（1–20）。中间有一次按时完成即清零
     logFile: "~/.dsh/logs/better-debug.log"
     logMaxBytes: 2097152          # 单文件上限（64 KiB–64 MiB），到量轮转
