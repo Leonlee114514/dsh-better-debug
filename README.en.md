@@ -104,6 +104,18 @@ unrelated directory does not clear the blind-edit count of the target file.
 | Methodology | `skill` | counted as a valid turn |
 | Edit | `edit` `write` `ops_write` `str_replace` `apply_patch` `notebook_edit` | advances the write sequence |
 
+**The write side is not decided by tool names.** The table above only covers "what counts as measured".
+Writes go through a different path: a **workspace byte fingerprint** (`lib/watch.js`). Every
+`agent/pre-step` stats the workspace tree and diffs it against the previous step; any path whose
+`size` / `mtimeNs` / content hash changed counts as one write — regardless of whether an `edit` tool
+wrote it, `python - <<'PY'` batch-rewrote it, `bash`'s `sed -i` patched it, or another plugin did it.
+
+This is the core of the 0.4.0 fix. 0.3.9 and earlier only recognised
+`fs/write-intent|edit-intent|delete-intent` plus `tools.write(...)` inside `run_code`, so every scripted
+write was **entirely silent**: one measured session edited CSS five times with `blindWrites` stuck at 0,
+zero arms, zero injections, and a log that looked perfectly healthy. See
+[CHANGELOG 0.4.0](./CHANGELOG.md).
+
 **A failing test is still a valid measurement**: it produces a new fact. `[exit code: 1]` clears the blind-edit
 count just like a pass; it is only recorded as `ok=false` in the log and the panel.
 
@@ -379,6 +391,10 @@ Add a `config:` block for the same id in your profile's `cordis.patch.yml`:
     measureCommands: ""           # override the measurement-command regex; empty = built-in list
     measureIntent: ""             # override the measurement-intent regex
     excludePaths: ""              # override the blind-edit exclusion regex
+    watchWorkspace: true          # L1: observe writes via workspace byte fingerprint (shape-independent)
+    watchMaxFiles: 20000          # L1: files scanned per step before degrading (100–200000)
+    watchMaxDepth: 12             # L1: directory recursion depth (1–40)
+    watchBudgetMs: 300            # L1: per-scan time budget. Mid-scan overrun discards the result and logs watch-abort (retried next step); a full scan that is still slow degrades with reason=slow (20–5000)
     logFile: "~/.dsh/logs/better-debug.log"
     logMaxBytes: 2097152          # per-file cap (64 KiB–64 MiB); rotates at the cap
     logKeep: 2                    # how many rotated files to keep (1–9)
@@ -464,13 +480,14 @@ logged; the gate is unaffected.
 ## Local verification
 
 ```bash
-node test/sim.mjs           # 382 cases: gate semantics, four runner corpora, portability
-node test/panel.mjs         # 100 cases: log parsing, aggregation, generations, instrumentation, admission fence
+node test/sim.mjs           # 436 cases: gate semantics, four runner corpora, portability
+node test/watch.mjs         # 29 cases: L1 byte fingerprint (shape-independent writes, dedupe, settle safety, degrade/abort, turn gap, path normalisation)
+node test/panel.mjs         # 131 cases: log parsing, aggregation, generations, instrumentation, admission fence
 node test/client.mjs        # 16 cases: client facade contract (inject declaration, slot registration)
 node scripts/judge-health.mjs test/fixtures/better-debug.sample.log   # criterion health check (sample log should pass)
-npm run test:posix          # re-runs sim + panel with POSIX path semantics
+npm run test:posix          # re-runs sim + watch + panel with POSIX path semantics
 npm run test:linux          # re-runs with Linux platform semantics (case-sensitive)
-npm run test:slow           # 400 ms write latency, proving "wait for a condition" not "wait a duration" (101 cases)
+npm run test:slow           # 400 ms write latency, proving "wait for a condition" not "wait a duration" (132 cases)
 npm run verify              # everything (plus syntax check, dead code, publish contract)
 npm run judge-health        # four numbers from a real log: 0 healthy / 1 out of range or no data / 2 unreadable log
 ```

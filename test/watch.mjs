@@ -1,0 +1,676 @@
+// L1 观测面（工作区字节指纹）的行为验证。
+//
+// 这一组用例存在的理由：0.3.9 及以前的写入判据是**工具调用形状**
+// （`fs/write-intent|edit-intent|delete-intent`、`run_code` 里的 `tools.write(...)`）。
+// 任何不经过这些形状的写入 —— `python - <<'PY'` 批量改 CSS、`bash` 里 `sed -i`、
+// `pwsh` 里 `Set-Content`、任意 heredoc 写文件 —— 都是**完全静默**的盲区：
+//   blindWrites 恒 0 → C 的开口条件 `blindWrites >= noVerifyWrites` 永不成立
+//   streakEdits 恒空 → A 也数不到
+// 实测 2026-12-11 那次会话连改 5 次 CSS，全程 0 arm、0 inject，日志干净得像一切正常。
+//
+// 用例分四组：
+//   1. 形状无关 —— 没有 intent、没有 write 工具调用，纯字节变化也必须推高计数；
+//   2. 不双计 —— intent 与指纹看到同一处写入时只能算一次；
+//   3. 不抵消清零（**最关键**）—— 测量把计数清零之后，L1 的迟到归因不能把那次
+//      测量之前的写入又补回来。这条守住「测量完成后的计数重置与重新上膛」。
+//   4. 可观测 —— 目录太大/扫不动时必须落 watch-degraded，不能自己瞎了还说正常。
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { scanWorkspace, diffWorkspace, normWatchPath } from '../lib/watch.js'
+import { apply } from '../lib/index.js'
+
+const results = []
+function check(label, pass, detail) {
+  results.push({ label, pass })
+  console.log(`${pass ? 'PASS' : 'FAIL'}  ${label}${detail ? '  — ' + detail : ''}`)
+}
+
+// ── 假 ctx：只实现 apply 用到的那几个面（与 test/sim.mjs 同形）──────────
+function makeCtx() {
+  const listeners = new Map()
+  const ctx = {
+    logger: { info: () => {}, warn: () => {} },
+    on(evt, cb) {
+      if (!listeners.has(evt)) listeners.set(evt, [])
+      listeners.get(evt).push(cb)
+    },
+    async emitPlain(evt, ...args) {
+      for (const cb of listeners.get(evt) ?? []) await cb(...args)
+    },
+    async emitWaterfall(evt, ...args) {
+      const cbs = listeners.get(evt) ?? []
+      const next = args.pop()
+      const step = async (i) => {
+        if (i >= cbs.length) return next()
+        return cbs[i](...args, () => step(i + 1))
+      }
+      return step(0)
+    },
+    inject: () => ({ dispose() {}, then() {} })
+  }
+  return ctx
+}
+
+/** 收集落盘的日志行（apply 的 record 走 logFile，这里用临时文件读回来）。 */
+function makeLog() {
+  const dir = mkdtempSync(join(tmpdir(), 'bd-watch-log-'))
+  const file = join(dir, 'bd.log')
+  return {
+    file,
+    read() {
+      try {
+        return require$read(file)
+      } catch {
+        return ''
+      }
+    },
+    cleanup() {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+}
+function require$read(file) {
+  // 同步读：用例里只在事件派发之后读一次，不值得为它上 async。
+  const { readFileSync } = process.getBuiltinModule('node:fs')
+  return readFileSync(file, 'utf8')
+}
+
+/**
+ * 等落盘。`record()` 是 `void record(...)` 的 fire-and-forget 写队列，
+ * 事件派发返回时日志**可能还没写出去** —— 用例立刻 readFileSync 会读到空。
+ * 这不是产品缺陷（真机上没人同一 tick 读日志），但会让用例假红。
+ */
+const flush = () => new Promise((r) => setTimeout(r, 80))
+
+const dir = () => mkdtempSync(join(tmpdir(), 'bd-watch-'))
+const touch = (root, rel, body) => {
+  const abs = join(root, rel)
+  mkdirSync(join(abs, '..'), { recursive: true })
+  writeFileSync(abs, body, 'utf8')
+  return abs
+}
+
+// ── 1. scanWorkspace / diffWorkspace 的纯函数行为 ─────────────────────
+{
+  const root = dir()
+  touch(root, 'a.css', 'x{color:red}')
+  touch(root, 'src/b.js', 'export const a = 1')
+  touch(root, 'node_modules/c/index.js', 'ignored')
+  touch(root, '.git/HEAD', 'ignored')
+
+  const io = await import('node:fs/promises')
+  const snap = await scanWorkspace(root, { readdir: io.readdir, stat: io.stat })
+  const keys = [...snap.entries.keys()].map((p) => p.slice(root.replace(/\\/g, '/').length + 1))
+  check('L1 扫描：只收普通文件，跳过 node_modules / .git', !keys.some((k) => k.includes('node_modules') || k.includes('.git')), keys.join(','))
+  check('L1 扫描：收齐工作区里的源码', keys.includes('a.css') && keys.includes('src/b.js'), keys.join(','))
+  check('L1 扫描：未被截断', snap.truncated === false)
+
+  // 改一个字节 → 只有那一处出现在 diff 里
+  touch(root, 'a.css', 'x{color:blue}')
+  const snap2 = await scanWorkspace(root, { readdir: io.readdir, stat: io.stat })
+  const changed = diffWorkspace(snap.entries, snap2.entries)
+  check(
+    'L1 差异：只有真正变了的路径被报出来',
+    changed.length === 1 && changed[0].endsWith('/a.css'),
+    changed.map((p) => p.slice(root.length)).join(',')
+  )
+
+  // 删除也算改动
+  rmSync(join(root, 'src/b.js'))
+  const snap3 = await scanWorkspace(root, { readdir: io.readdir, stat: io.stat })
+  const changed3 = diffWorkspace(snap2.entries, snap3.entries)
+  check(
+    'L1 差异：删除也算一次改动',
+    changed3.some((p) => p.endsWith('/b.js')),
+    changed3.map((p) => p.slice(root.length)).join(',')
+  )
+
+  // 排除规则：excludePaths 命中的路径不进指纹（生成物 / 日志 / 锁文件）
+  const { DEFAULT_EXCLUDE_PATHS_FOR_TEST } = { DEFAULT_EXCLUDE_PATHS_FOR_TEST: /(^|\/)(out|dist|node_modules)\// }
+  touch(root, 'out/report.txt', 'generated')
+  const snap4 = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    exclude: DEFAULT_EXCLUDE_PATHS_FOR_TEST
+  })
+  check(
+    'L1 排除：excludePaths 命中的生成物不进指纹',
+    ![...snap4.entries.keys()].some((p) => p.includes('/out/')),
+    [...snap4.entries.keys()].map((p) => p.slice(root.length)).join(',')
+  )
+
+  // 降级：文件数上限
+  for (let i = 0; i < 30; i += 1) touch(root, `many/f${i}.js`, String(i))
+  const snap5 = await scanWorkspace(root, { readdir: io.readdir, stat: io.stat, maxFiles: 5 })
+  check('L1 降级：超过 maxFiles 时置 truncated', snap5.truncated === true, `count=${snap5.entries.size}`)
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 2. 形状无关：没有 intent、没有 write 工具，纯字节变化也要推高 blindWrites
+{
+  const root = dir()
+  touch(root, 'style.css', 'a{}')
+  const io = await import('node:fs/promises')
+
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, {
+    logFile: log.file,
+    watchWorkspace: true,
+    watchIo: io,
+    noVerifyWrites: 4,
+    repeatEditThreshold: 4
+  })
+  const session = { id: 's-shape', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+
+  const stepOf = async (n, mutate) => {
+    const decision = await ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+    if (mutate !== void 0) mutate()
+    return decision
+  }
+
+  // 步 1：只建基线
+  await stepOf(1)
+  // 步 2..6：每步用「非 intent 的方式」改一次文件（模拟 python heredoc / sed -i）
+  const bodies = ['b{}', 'c{}', 'd{}', 'e{}', 'f{}']
+  let last
+  for (let i = 0; i < bodies.length; i += 1) {
+    last = await stepOf(i + 2, () => {
+      writeFileSync(join(root, 'style.css'), bodies[i], 'utf8')
+    })
+  }
+
+  await flush()
+
+  const text = log.read()
+  // 第 4 次写入发生在步 5 内 → 步 6 的 pre-step 里 diff 出来 → blind=4 → arm
+  check(
+    'L1 形状无关：纯字节写入累计到阈值就上膛（arm 行存在）',
+    / arm session=s-shape /.test(text),
+    (text.match(/ arm .*/) ?? ['no arm'])[0].slice(0, 100)
+  )
+  check(
+    'L1 形状无关：watch 行记录了写入数与来源',
+    / watch session=s-shape .*source=fs-fingerprint/.test(text),
+    (text.match(/ watch .*/) ?? ['no watch'])[0].slice(0, 120)
+  )
+  check(
+    'L1 形状无关：到第 5 次写入时 C 开口（信号落进 messages）',
+    last.messages.some((m) => m.source?.kind === 'dsh-better-debug' && /没有跑过任何验证|验证|测试|命令/.test(m.content[0].text)),
+    `messages=${last.messages.length} text=${JSON.stringify(last.messages.map((m) => m.content?.[0]?.text?.slice(0, 80)))}`
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 3. 不双计：intent 与指纹看到同一处写入，只算一次 ────────────────────
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-dedup', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+
+  const pre = async (n) => {
+    const decision = await ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+    return decision
+  }
+  const intentWrite = async (rel) => {
+    const abs = join(root, rel)
+    await ctx.emitWaterfall(
+      'fs/edit-intent',
+      abs,
+      { agent: { session } },
+      () => {
+        writeFileSync(abs, 'v2', 'utf8')
+      }
+    )
+  }
+
+  await pre(1) // 基线
+  await pre(2)
+  await intentWrite('a.js') // 宿主自己的 edit：intent 记一次，字节也变了
+  await pre(3) // 指纹在步 3 看到差异，回填到步 2 → 键相同 → 不重复
+
+  await flush()
+
+  const armLine = / arm session=s-dedup .*writes=(\d+)/.exec(log.read())
+  // 只有 1 次写入：阈值 99 不会 arm，所以这里改看 watch 行有没有重复计数
+  await flush()
+  const watchLines = (log.read().match(/ watch session=s-dedup .*writes=(\d+)/g) ?? [])
+  check(
+    'L1 不双计：同一处写入 intent + 指纹只算一次（没有 watch 二次计数）',
+    watchLines.length === 0,
+    watchLines.length === 0 ? 'watch 行 0 条（全部被 intent 去重吃掉了）' : watchLines.join(' | ')
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 4. 不抵消清零：测量之后 blindWrites 必须真的是 0，且能重新上膛 ──────
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 3 })
+  const session = { id: 's-settle', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+
+  const pre = async (n) => {
+    const decision = await ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+    return decision
+  }
+  const bash = async (n, command, text, isError = false) => {
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/call',
+      data: { turn: 1, step: n, callId: `c${n}`, name: 'ops_bash', arguments: { command, description: '跑一下' } }
+    })
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: n,
+        message: {
+          id: `m${n}`,
+          role: 'tool',
+          toolCallId: `c${n}`,
+          isError,
+          source: { kind: 'tool', callId: `c${n}` },
+          content: [{ type: 'text', text }]
+        }
+      }
+    })
+  }
+
+  await pre(1) // 基线
+  // 步 2：写两次（用字节改，不走 intent），blindWrites=2
+  await pre(2)
+  writeFileSync(join(root, 'a.js'), 'v2', 'utf8')
+  writeFileSync(join(root, 'b.js'), 'w1', 'utf8')
+  // 步 3：diff 看到 2 处 → blind=2；同一步里再跑一次测量
+  await pre(3)
+  await bash(3, 'npm test', '[exit code: 0]')
+  // 步 4：这一步的 diff 只应看到「步 3 内」的变化，而步 3 的写入发生在测量之前
+  //       → 必须被清零水位吃掉，不能把 blind 推回非零
+  const afterSettle = await pre(4)
+
+  await flush()
+
+  const settleLine = / measure session=s-settle .*cleared=\d+/.exec(log.read())
+  check(
+    'L1 不抵消清零：测量之后不再有 watch 行把旧写入补回来',
+    afterSettle.messages.length === 0,
+    `注入条数=${afterSettle.messages.length}`
+  )
+
+  // 重新上膛：再来 3 次纯字节写入，必须重新 arm 并开口
+  await pre(5)
+  writeFileSync(join(root, 'a.js'), 'v3', 'utf8')
+  writeFileSync(join(root, 'b.js'), 'w2', 'utf8')
+  writeFileSync(join(root, 'c.js'), 'x1', 'utf8')
+  // 这三处写在步 5 内 → 步 6 的 pre-step diff 出来 → blind=3 = 阈值 → 同一步里开口。
+  const rearm = await pre(6)
+  check(
+    'L1 不抵消清零：清零后重新攒够次数仍会上膛并开口',
+    rearm.messages.some((m) => m.content[0].text.includes('没有跑过任何验证')),
+    `messages=${rearm.messages.length}`
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 5. 可观测：扫不动时必须落 watch-degraded，而不是静默 ────────────────
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const ctx = makeCtx()
+  const log = makeLog()
+  // maxFiles 的合法下限是 100（num(…, 20000, 100, 200000)），传 1 会被钳到 100。
+  // 用例要造出「真的超限」，所以按下限 +1 造 101 个文件。
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchMaxFiles: 100 })
+  const session = { id: 's-degrade', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  for (let i = 0; i < 101; i += 1) touch(root, `pad/f${i}.js`, String(i))
+  await ctx.emitWaterfall(
+    'agent/pre-step',
+    { agent, turn: 1, step: 1, signal: { aborted: false } },
+    () => ({ kind: 'enter', messages: [] })
+  )
+  await flush()
+  check(
+    'L1 可观测：目录超限时落 watch-degraded（插件知道自己瞎了）',
+    / watch-degraded session=s-degrade .*reason=too-large/.test(log.read()),
+    (log.read().match(/ watch-degraded .*/) ?? ['no line'])[0].slice(0, 120)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 6. 开关：watchWorkspace: false 必须真的回到纯形状判据 ────────────────
+{
+  const root = dir()
+  touch(root, 'a.css', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: false, watchIo: io, noVerifyWrites: 3 })
+  const session = { id: 's-off', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  for (let n = 1; n <= 5; n += 1) {
+    await ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+    if (n >= 2) writeFileSync(join(root, 'a.css'), `v${n}`, 'utf8')
+  }
+  await flush()
+  check(
+    'L1 开关：watchWorkspace=false 时一行 watch 都不落（真的回到纯形状判据）',
+    !/ watch session=s-off /.test(log.read()),
+    (log.read().match(/ watch .*/) ?? ['no watch line'])[0].slice(0, 80)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7a. 时长预算：扫完了但慢 → 降级并落 slow 原因（按会话记住）─────────
+//
+// 与 7b 的区别是**同一笔预算的两种花法**，处置完全不同：
+//   · 扫完了、只是慢（本组）—— 结构性的，换一步还慢，所以按会话降级、不再重付；
+//   · 扫到一半就被砍（7b）—— 时间性的，这次慢不代表下次慢，所以丢弃结果、下一步重试。
+// 这里用注入 IO 人为拖慢 stat，才能在测试里稳定复现「完整但超时」。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const real = await import('node:fs/promises')
+  const io = {
+    readdir: real.readdir,
+    stat: async (...args) => {
+      await new Promise((r) => setTimeout(r, 60))
+      return real.stat(...args)
+    },
+    open: real.open
+  }
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, watchBudgetMs: 20 })
+  const session = { id: 's-slow', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await ctx.emitWaterfall(
+    'agent/pre-step',
+    { agent, turn: 1, step: 1, signal: { aborted: false } },
+    () => ({ kind: 'enter', messages: [] })
+  )
+  await flush()
+  const line = log.read()
+  check(
+    'L1 时长预算：扫完但超预算时落 watch-degraded reason=slow（带 elapsed 与 budget）',
+    / watch-degraded session=s-slow .*reason=slow .*budget=20ms/.test(line),
+    (line.match(/ watch-degraded .*/) ?? ['no line'])[0].slice(0, 140)
+  )
+
+  // 结构性降级按会话记忆：换一轮不能再付一次同样的成本去换同一个结论。
+  await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 1 } })
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 2 } })
+  await ctx.emitWaterfall(
+    'agent/pre-step',
+    { agent, turn: 2, step: 1, signal: { aborted: false } },
+    () => ({ kind: 'enter', messages: [] })
+  )
+  await flush()
+  const degradeLines = (log.read().match(/ watch-degraded session=s-slow /g) ?? []).length
+  check(
+    'L1 时长预算：降级按会话记住，下一轮不再重扫（不重复付成本）',
+    degradeLines === 1,
+    `watch-degraded 行数=${degradeLines}（应为 1）`
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7b. 时长预算：扫到一半就被砍 → 丢弃结果、保留旧基线、下一步重试 ────
+//
+// 这是 P0-2 的另一半。abort 时若把**部分结果**当基线，下一步 diff 会把没扫到的
+// 文件全判成「被删除」—— 一次推高几千次盲改，比不扫更糟。所以必须：不更新基线、
+// 不按会话降级（下一步还要试）、只落一行让人知道这一步没看见。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  // 预算 20 ms（合法下限）；1000 个文件在这个预算里必然被砍在半路。
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, watchBudgetMs: 20 })
+  const session = { id: 's-abort', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  for (let i = 0; i < 1000; i += 1) touch(root, `pad/f${i}.js`, 'x'.repeat(200))
+  await ctx.emitWaterfall(
+    'agent/pre-step',
+    { agent, turn: 1, step: 1, signal: { aborted: false } },
+    () => ({ kind: 'enter', messages: [] })
+  )
+  await flush()
+  const line = log.read()
+  check(
+    'L1 时长预算：扫描被预算砍断时落 watch-abort（带 elapsed / budget / files）',
+    / watch-abort session=s-abort .*reason=budget .*budget=20ms/.test(line),
+    (line.match(/ watch-abort .*/) ?? ['no line'])[0].slice(0, 160)
+  )
+  check(
+    'L1 时长预算：abort 不算降级（时间性的失败，下一步要重试）',
+    !/ watch-degraded session=s-abort /.test(line),
+    (line.match(/ watch-degraded .*/) ?? ['no degraded line'])[0].slice(0, 120)
+  )
+  check(
+    'L1 时长预算：abort 之后一步都不记写入（缺文件的结果绝不能拿去 diff）',
+    !/ watch session=s-abort /.test(line) && !/ arm session=s-abort /.test(line),
+    (line.match(/ watch session=s-abort .*/) ?? ['no watch line'])[0].slice(0, 120)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7c. turn 间隙：基线跨 turn 保留，但只跳过上个 turn 已由 intent 记过账的路径 ──
+//
+// P0-1 的核心。基线跨 turn 保留才有「上轮最后一步 → 本轮第一步」这个窗口；
+// 而那个窗口里混着两类写入，处置必须分开：
+//   · 上轮经 fs/*-intent 记过账的 —— 再算一次就是双计，C 的阈值 4 被折算成 2；
+//   · heredoc / sed -i / Set-Content 那些 intent 看不见的 —— 上轮最后一个 step
+//     之后没有任何 pre-step 能 diff 到它们，**这里是唯一的机会**。
+// 所以不是整段丢弃、也不是整段计入，而是按路径排除已知的那部分。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-gap', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (turn, n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1, 1) // 基线
+  await pre(1, 2) // 步 2 起才开始 diff
+  // 上轮最后一步之后发生两处写入：
+  //   · a.js 走 intent（上轮已记账，gap 里必须跳过）
+  //   · b.js 纯字节（intent 看不见，gap 里必须抓住 —— 这是唯一机会）
+  const absA = join(root, 'a.js')
+  await ctx.emitWaterfall('fs/edit-intent', absA, { agent }, () => {
+    writeFileSync(absA, 'v2', 'utf8')
+  })
+  writeFileSync(join(root, 'b.js'), 'raw', 'utf8')
+  await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 1 } })
+
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 2 } })
+  await pre(2, 1)
+  await flush()
+
+  const text = log.read()
+  check(
+    'L1 turn 间隙：落 watch-gap 行（seen / skipped / kept 三项可对账）',
+    / watch-gap session=s-gap step=1 fromTurn=1 seen=2 skipped=1 kept=1/.test(text),
+    (text.match(/ watch-gap .*/) ?? ['no gap line'])[0].slice(0, 160)
+  )
+  check(
+    'L1 turn 间隙：纯字节写入在 gap 里被抓住（b.js 计入盲改）',
+    / watch session=s-gap step=1 writes=1 /.test(text),
+    (text.match(/ watch session=s-gap .*/) ?? ['no watch line'])[0].slice(0, 140)
+  )
+  check(
+    'L1 turn 间隙：intent 记过账的路径不被 gap 二次计数（a.js 不出现）',
+    !/ watch session=s-gap .*a\.js/.test(text),
+    (text.match(/ watch session=s-gap .*a\.js.*/) ?? ['a.js 未出现在 watch 行'])[0].slice(0, 140)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7d. 尾斜杠：cwd 带尾分隔符时 intent 与指纹的键必须对齐 ────────────────
+//
+// P1-1。`session.header.cwd` 允许给 `C:/work/`，而扫描拼键是 `${dir}/${name}` ——
+// 不先削平就得到 `C:/work//a.js`，与 intent 侧的 `C:/work/a.js` 永不相等，
+// 同一处写入算两次。Windows 上必然发生，POSIX 上永远测不出来。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  // cwd 带尾斜杠（posix 形状，与 header.cwd 的真实取值一致）。
+  const session = { id: 's-slash', header: { cwd: root.replace(/\\/g, '/') + '/', origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1)
+  await pre(2)
+  const abs = join(root, 'a.js')
+  await ctx.emitWaterfall('fs/edit-intent', abs, { agent }, () => {
+    writeFileSync(abs, 'v2', 'utf8')
+  })
+  await pre(3) // 指纹看到差异 → 回填到步 2 → 键与 intent 对齐 → 不重复
+  await flush()
+
+  const text = log.read()
+  check(
+    'L1 尾斜杠：cwd 带尾分隔符时同一处写入只算一次（没有 watch 二次计数）',
+    !/ watch session=s-slash /.test(text),
+    (text.match(/ watch session=s-slash .*/) ?? ['watch 行 0 条（键已对齐）'])[0].slice(0, 140)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7e. 排除目录两侧同口径：target/ venv/ __pycache__/ vendor/ 都不该算盲改 ──
+//
+// P1-2。0.4.0 的目录名单写了两份，`target/` 只在扫描侧：L1 看不见那里的写入，
+// intent 侧照常计入 —— 同一次写入两条通道一个算一个不算，
+// C 的阈值变成「取决于你用哪个工具写」。现在两侧共用 SKIP_DIRS。
+{
+  const root = dir()
+  mkdirSync(join(root, 'target'), { recursive: true })
+  touch(root, 'target/x.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 3, repeatEditThreshold: 3 })
+  const session = { id: 's-excl', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1)
+  const abs = join(root, 'target/x.js')
+  // 5 次 intent 写入 + 5 次纯字节写入，全部落在被排除目录里。
+  for (let n = 2; n <= 6; n += 1) {
+    await pre(n)
+    await ctx.emitWaterfall('fs/edit-intent', abs, { agent }, () => {
+      writeFileSync(abs, `i${n}`, 'utf8')
+    })
+    writeFileSync(abs, `w${n}`, 'utf8')
+  }
+  await pre(7)
+  await flush()
+
+  const text = log.read()
+  check(
+    'L1 排除同口径：target/ 里的写入两侧都不计入（不 arm、不开口）',
+    !/ arm session=s-excl /.test(text) && !/ watch session=s-excl /.test(text),
+    (text.match(/( arm| watch) session=s-excl .*/) ?? ['no arm / watch line'])[0].slice(0, 140)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 8. 路径口径：指纹与 intent 用同一套 posix 分隔符 ───────────────────
+check(
+  'L1 路径：反斜杠一律折成正斜杠',
+  normWatchPath('C:\\work\\src\\a.js') === 'C:/work/src/a.js',
+  normWatchPath('C:\\work\\src\\a.js')
+)
+check(
+  'L1 路径：尾斜杠削平（C:/work/ 与 C:/work 同键）',
+  normWatchPath('C:/work/') === 'C:/work' && normWatchPath('C:/work') === 'C:/work',
+  `${normWatchPath('C:/work/')} / ${normWatchPath('C:/work')}`
+)
+check(
+  'L1 路径：拼接产生的重复斜杠压掉（C:/work//a.js → C:/work/a.js）',
+  normWatchPath('C:/work//a.js') === 'C:/work/a.js',
+  normWatchPath('C:/work//a.js')
+)
+check(
+  'L1 路径：UNC 前缀与根不折坏',
+  normWatchPath('//server/share/a.js') === '//server/share/a.js' && normWatchPath('/') === '/',
+  `${normWatchPath('//server/share/a.js')} / ${normWatchPath('/')}`
+)
+
+const failed = results.filter((r) => !r.pass)
+console.log(`\n${results.length - failed.length}/${results.length} passed`)
+if (failed.length > 0) {
+  console.log('FAILED:', failed.map((r) => r.label).join(' | '))
+  process.exit(1)
+}

@@ -1417,6 +1417,121 @@ function check(label, pass, detail) {
   )
 }
 
+// ── 19. L1 观测面的三类行：watch / watch-degraded 的解析与聚合
+//
+// 这一节守的是 0.4.0 的核心可观测性：日志里「没有 watch 行」既可能是没改动，
+// 也可能是扫描一直瞎了 —— 两者的处置完全不同（后者要降级告警）。所以三个数
+// 必须能分别读出来：看见了多少次写入、有没有降级、降级原因。
+{
+  const w = parseLine(
+    '2026-12-11T03:05:51.510Z watch session=s-1 step=6 writes=3 paths=4 total=7 blind=3 source=fs-fingerprint'
+  )
+  check(
+    'parseLine 认 watch：writes/total/blind/source 都要解出来',
+    w.kind === 'watch' && w.writes === 3 && w.total === 7 && w.blind === 3 && w.source === 'fs-fingerprint',
+    JSON.stringify({ kind: w.kind, writes: w.writes, total: w.total, blind: w.blind, source: w.source })
+  )
+
+  const d = parseLine(
+    '2026-12-11T03:05:51.520Z watch-degraded session=s-1 step=1 reason=too-large maxFiles=100 maxDepth=12'
+  )
+  check(
+    'parseLine 认 watch-degraded：reason 与上限都要解出来',
+    d.kind === 'watch-degraded' && d.reason === 'too-large' && d.maxFiles === 100 && d.maxDepth === 12,
+    JSON.stringify({ kind: d.kind, reason: d.reason, maxFiles: d.maxFiles })
+  )
+
+  const scanFailed = parseLine(
+    '2026-12-11T03:05:51.520Z watch-degraded session=s-1 step=2 reason=scan-failed error=ENOENT'
+  )
+  check(
+    'parseLine 认 watch-degraded：scan-failed 带 error= 也能解',
+    scanFailed.reason === 'scan-failed' && scanFailed.error === 'ENOENT',
+    JSON.stringify({ reason: scanFailed.reason, error: scanFailed.error })
+  )
+
+  const degradedLine = '2026-12-11T03:05:51.520Z watch-degraded session=s-1 step=1 reason=too-large maxFiles=100 maxDepth=12'
+  const log = [
+    '2026-12-11T03:05:51.000Z apply pid=1 logFile=x A=4 B=2 C=4 budget=3 window=6 panel=true F=4/3 O=3 P=3 M=2/1 logMax=2097152 logKeep=2',
+    '2026-12-11T03:05:51.510Z watch session=s-1 step=3 writes=2 paths=2 total=2 blind=2 source=fs-fingerprint',
+    '2026-12-11T03:05:51.515Z watch session=s-1 step=4 writes=1 paths=1 total=3 blind=3 source=fs-fingerprint',
+    degradedLine,
+    degradedLine,
+    '2026-12-11T03:05:51.600Z inject session=s-1 turn=1 step=5 signals=C inj=abc chars=180 tokens=150 files=3 worstEdits=2 worstStreak=1 worstErrors=0 searched=false measured=no'
+  ].join('\n')
+  const agg = aggregate(parseLog(log))
+  check(
+    '聚合：watch 累计写在 log.watch（writes/steps 分开累加）',
+    agg?.ok === true && agg.log?.watch?.writes === 3 && agg.log?.watch?.steps === 2,
+    JSON.stringify(agg?.log?.watch)
+  )
+  check(
+    '聚合：watch-degraded 只记第一条原因（重复行不刷屏）',
+    agg?.log?.watch?.degraded === 2 && agg?.log?.watch?.degradedReason === 'too-large',
+    JSON.stringify({ degraded: agg?.log?.watch?.degraded, reason: agg?.log?.watch?.degradedReason })
+  )
+
+  // 反向：没有 watch 行时必须是 0 / 空，而不是 undefined 或 NaN —— 面板要能直接渲染。
+  const bare = aggregate(parseLog(
+    '2026-12-11T03:05:51.000Z apply pid=1 logFile=x A=4 B=2 C=4 budget=3 window=6 panel=true F=4/3 O=3 P=3 M=2/1 logMax=2097152 logKeep=2'
+  ))
+  check(
+    '反向：没有 watch 行时 log.watch 是 0/空字符串（不是 undefined/NaN）',
+    bare?.log?.watch?.writes === 0 && bare?.log?.watch?.degraded === 0 && bare?.log?.watch?.degradedReason === '',
+    JSON.stringify(bare?.log?.watch)
+  )
+}
+
+// ── 19b. L1 的另两类行：watch-abort（时间性失明）与 watch-gap（turn 间隙）
+//
+// 这三类必须分开，因为处置完全不同：
+//   · watch-degraded —— 结构性（目录太大 / 太深 / 抛错），按会话永久生效；
+//   · watch-abort    —— 时间性（这一步被预算砍断），结果丢弃、下一步重试，多数自愈；
+//   · watch-gap      —— 不是失明，是跨 turn 的那次 diff 收了多少（seen = skipped + kept）。
+// 前两类若合成一类，面板会把一次偶发慢盘说成「此后不再观测」—— 那是谎报。
+{
+  const a = parseLine(
+    '2026-12-11T03:05:51.530Z watch-abort session=s-2 step=3 reason=budget elapsed=312ms budget=300ms files=62'
+  )
+  check(
+    'parseLine 认 watch-abort：reason/elapsed/budget/files 都要解出来',
+    a.kind === 'watch-abort' && a.reason === 'budget' && a.elapsed === 312 && a.budget === 300 && a.files === 62,
+    JSON.stringify({ kind: a.kind, reason: a.reason, elapsed: a.elapsed, budget: a.budget, files: a.files })
+  )
+
+  const g = parseLine('2026-12-11T03:05:51.540Z watch-gap session=s-2 step=1 fromTurn=1 seen=2 skipped=1 kept=1')
+  check(
+    'parseLine 认 watch-gap：seen/skipped/kept 三项都要解出来',
+    g.kind === 'watch-gap' && g.fromTurn === 1 && g.seen === 2 && g.skipped === 1 && g.kept === 1,
+    JSON.stringify({ kind: g.kind, fromTurn: g.fromTurn, seen: g.seen, skipped: g.skipped, kept: g.kept })
+  )
+
+  // 聚合：abort 单独计数，绝不能落进 degraded —— 否则「偶发」被读成「永久」。
+  const agg = aggregate(parseLog([
+    '2026-12-11T03:05:51.000Z apply pid=1 logFile=x A=4 B=2 C=4 budget=3 window=6 panel=true F=4/3 O=3 P=3 M=2/1 logMax=2097152 logKeep=2',
+    '2026-12-11T03:05:51.530Z watch-abort session=s-2 step=3 reason=budget elapsed=312ms budget=300ms files=62',
+    '2026-12-11T03:05:51.531Z watch-abort session=s-2 step=4 reason=budget elapsed=318ms budget=300ms files=62',
+    '2026-12-11T03:05:51.540Z watch-gap session=s-2 step=1 fromTurn=1 seen=5 skipped=3 kept=2',
+    '2026-12-11T03:05:52.540Z watch-gap session=s-2 step=1 fromTurn=2 seen=1 skipped=0 kept=1'
+  ].join('\n')))
+  check(
+    '聚合：watch-abort 单独计数（不落进 degraded）',
+    agg?.log?.watch?.aborts === 2 && agg?.log?.watch?.degraded === 0,
+    JSON.stringify({ aborts: agg?.log?.watch?.aborts, degraded: agg?.log?.watch?.degraded })
+  )
+  check(
+    '聚合：watch-gap 的 kept / skipped / runs 分别累加',
+    agg?.log?.watch?.gapRuns === 2 && agg?.log?.watch?.gapKept === 3 && agg?.log?.watch?.gapSkipped === 3,
+    JSON.stringify({ runs: agg?.log?.watch?.gapRuns, kept: agg?.log?.watch?.gapKept, skipped: agg?.log?.watch?.gapSkipped })
+  )
+  // 反向：只有 abort 没有 degraded 时，degradedReason 必须是空串 —— 面板不能凭 abort 报降级。
+  check(
+    '反向：只有 abort 时 degradedReason 仍为空（不谎报结构性降级）',
+    agg?.log?.watch?.degradedReason === '',
+    JSON.stringify(agg?.log?.watch?.degradedReason)
+  )
+}
+
 const failed = results.filter((r) => !r.pass)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) {

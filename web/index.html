@@ -451,9 +451,30 @@
     $('boot-note').textContent = boot.length > 0
       ? '本次加载：' + boot.join(' · ')
       : '还没有读到任何 apply 行，档位与进程信息未知（可能日志被截断）'
-    $('suppressed-note').textContent = lg.suppressed > 0
+    var watch = lg.watch || null
+    var watchNote = ''
+    if (watch && watch.degraded > 0) {
+      // 降级要显眼：此刻「没有触发」可能是真的没改动，也可能是插件已经看不到改动了。
+      // 不说出来，这份面板就会替一次失明背书（0.4.0 事故的直接形态）。
+      watchNote = ' ⚠ 观测面已降级（' + (watch.degradedReason || '原因未知') + '，' + fmt(watch.degraded) +
+        ' 次）：此后的写入没有被观测到，「没有触发」不代表没改过文件。'
+    } else if (watch && watch.steps > 0) {
+      watchNote = ' 观测面：' + fmt(watch.steps) + ' 步里看到 ' + fmt(watch.writes) + ' 次工作区写入（按字节指纹，与工具无关）。'
+    }
+    // 时间性失明（预算砍断、结果丢弃、下一步重试）与结构性降级必须分开说：
+    // 前者会自愈，后者不会。合成一句「偶发慢盘 → 此后不再观测」是谎报。
+    if (watch && watch.aborts > 0) {
+      watchNote += ' 另有 ' + fmt(watch.aborts) + ' 步因扫描超预算被跳过（下一步会重试，不影响后续观测）。'
+    }
+    // turn 间隙的收成：kept 是被这个窗口抓住的「intent 看不见」的写入
+    // （heredoc / sed -i / Set-Content）。长期为 0 说明基线没跨 turn 保留 —— 那正是丢窗口的形态。
+    if (watch && watch.gapRuns > 0) {
+      watchNote += ' 跨轮间隙 ' + fmt(watch.gapRuns) + ' 次：补记 ' + fmt(watch.gapKept) +
+        ' 处非工具写入，跳过 ' + fmt(watch.gapSkipped) + ' 处已记账的。'
+    }
+    $('suppressed-note').textContent = (lg.suppressed > 0
       ? ' 另有 ' + lg.suppressed + ' 次「交付态主动静默」（suppress reason=done）：闸门醒着、判过了、故意不注入，不计入触发。'
-      : ''
+      : '') + watchNote
 
     $('injects').textContent = fmt(inj.total || 0)
     var tags = Object.keys(inj.byTag || {})

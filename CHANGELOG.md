@@ -8,6 +8,150 @@
 
 ---
 
+## 0.4.0 — 2026-12-11
+
+### 修复（写入判据失明：白名单之外的一切写入都不算数）
+
+这一版改的是**观测面本身**，不是补一个 case。
+
+**事故**：一次真实会话里连改 5 次 CSS（`python - <<'PY'` 批量写文件），全程 `blindWrites = 0`、
+0 次 arm、0 次 inject。日志干净得像一切正常 —— 因为确实什么都"没发生"。
+
+**根因**：写入判据是**工具调用形状**：
+
+```
+fs/write-intent · fs/edit-intent · fs/delete-intent · run_code 里的 tools.write(...)
+```
+
+任何不经过这四种形状的写入都是完全静默的：
+
+- `python - <<'PY'` / `node -e` / heredoc 批量写文件
+- `bash` 里 `sed -i`、`tee`、`printf >`
+- `pwsh` 里 `Set-Content`、`Out-File`、`Add-Content`
+- 其它插件代写、脚本生成、`git checkout` 覆盖
+
+于是 `blindWrites` 恒 0 → C 的开口条件 `blindWrites >= noVerifyWrites` 永不成立；
+`streakEdits` 恒空 → A 也数不到。**A 与 C 两条通道一起失明，且没有任何外部症状。**
+
+白名单编码的是「作者对工作该怎么干的想象」，而那份想象里「编辑 = 调用 edit 工具」。
+任何找到更快路径的 agent 都会无声地滑出观测面。这不是漏了一个分支，是判据选错了对象。
+
+### 新增（L1 工作区字节指纹 / `lib/watch.js`）
+
+判据换成「**产物变了吗**」——这个问题 agent 换任何工具都躲不掉。
+
+| 层 | 观测 | 精确性 |
+|---|---|---|
+| 写入 | `readdir` + `stat` 扫工作区，逐 step diff | **精确、形状无关** |
+| 测量 | 命令输出 + 用户声明的验证命令 | 保守（漏判即视为没测） |
+
+两侧的错误方向不对称，这是刻意的：写入侧漏判等于整条通道死掉（这次的事故），
+测量侧漏判只是提醒来得早一点（便宜、可自愈、用户能关）。
+
+实现要点，每条都对应一个实测过的坑：
+
+1. **`mtimeNs` 纳秒级**，不是 `mtimeMs`。毫秒精度会漏掉最典型的快速写入（同文件、同长度、
+   同毫秒连改两次）。
+2. **热文件补内容指纹**。Windows 的 mtime 是**懒更新**的：实测连写 5 个一字节内容，
+   `d` 与 `e` 的 `mtimeNs` 逐位相同（`1796958104514075200n`）。那个形态下 `size + mtime`
+   完全看不见 —— 整批 `sed -i` 循环改同长度 token 就是这么丢的。mtime 落在
+   3 秒热窗口内的文件额外算一次 SHA-1；大文件只取首尾各 256 KB。
+3. **路径归一在唯一记账口**。intent 给的是宿主原始路径（`C:\work\src\a.js`），
+   L1 来自扫描、已是 posix 分隔符。不归一，`step|path` 去重键永远对不上，
+   宿主自己的 edit 工具一次写被算两次，C 的阈值 4 被折算成 2 —— 提前开口。
+   这是 Windows 上必然发生、POSIX 上永远测不出来的偏差。
+4. **不抵消测量清零**（最要命的一条）。L1 的差异是**延迟一步**才看到的：步 N 的写入在
+   步 N+1 的 pre-step 里 diff 出来。于是「同一步里先写、再跑测试」会这样：
+   ```
+   步 N：write → blindWrites=4；接着 npm test → 清零，measureArmed=false
+   步 N+1：diff 看到那个文件变了 → 回填到步 N → blindWrites 又变 1
+   ```
+   清零被一次**早于测量**的写入抵消，重新上膛的起跑线不是 0。修法是 settler 记下
+   清零发生的 `lastSettleStep`，回填到 ≤ 它的写入一律不计数。代价是同一步内
+   「测量之后又改」会少算一次 —— 方向安全，C 只会晚一步响。
+5. **降级必须落日志**。目录超出 `watchMaxFiles` / `watchMaxDepth`、或扫描抛错，
+   一律写 `watch-degraded session=… reason=too-large|scan-failed` 并 warn。
+   这次事故最坏的地方不是漏判，而是**插件自己也不知道自己瞎了**，日志里干干净净写着
+   `suppress reason=done`。
+6. **记在早退之前**。`scanForWrites` 是 `agent/pre-step` 里 `turnState` 之后的第一句，
+   在所有早退（done / quiet / 幂等）之前 —— heredoc 写入完全可能发生在 `present` 之后
+   （「结论 → 其实还差一版」），记在早退之后等于把交付后的改动全部丢掉。
+7. **成本 + 硬预算**：实测 22 文件 1.6 ms / 41 文件 1.8 ms（热），冷起 7–18 ms；
+   但 5000 个文件要 **727 ms**，而 pre-step 是每步都跑的路径 —— 那会把每一步都拖慢。
+   所以加了 `watchBudgetMs`（默认 300 ms），且在**扫描内部**生效：扫到一半超了立刻停、
+   丢弃这份结果（缺文件的基线比不扫更糟）、下一步重试；扫完了才超则按会话降级。
+   不做局部分片 —— 分片意味着「这一块看不见」，那正是静默失明。按 step 去重，
+   不用时间去抖（跳过一步会让 diff 横跨两步，与 intent 的 `step|path` 键对不齐）。
+
+新增配置键：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `watchWorkspace` | `true` | 关掉即退回纯形状判据（0.3.9 的行为） |
+| `watchMaxFiles` | `20000` | 超出即降级并落日志（100–200000） |
+| `watchMaxDepth` | `12` | 同上（1–40） |
+| `watchBudgetMs` | `300` | 单次扫描的时间预算（20–5000）。扫到一半超了 → 丢弃结果、下一步重试、落 `watch-abort`；扫完才超 → 降级并落 `reason=slow` |
+| `watchIo` | — | 测试 / 嵌入宿主注入 `{readdir, stat, open}` |
+
+### 面板
+
+日志新增两类行，面板同步识别：
+
+| 行 | 含义 |
+|---|---|
+| `watch session=… step=… writes=N paths=M total=T blind=B source=fs-fingerprint` | L1 在该步看到 N 处净增写入 |
+| `watch-degraded session=… step=… reason=too-large\|scan-failed\|slow …` | 观测面**结构性**降级（按会话永久生效） |
+| `watch-abort session=… step=… reason=budget elapsed=… files=…` | 这一步扫描被预算砍断，**丢弃**结果、下一步重试（不降级） |
+| `watch-gap session=… step=… fromTurn=… seen=N skipped=S kept=K` | 跨轮间隙的这次 diff 补记了 K 处非工具写入、跳过 S 处已记账的 |
+
+`log.watch = {writes, steps, degraded, degradedReason, aborts, gapRuns, gapKept, gapSkipped}`
+进入 API。`writes` 与 `steps`
+分开是为了区分三种状态：「真的没改动」「改了但全被 intent 去重吃掉（健康）」
+「扫描已经瞎了」。第三种在面板上会显式告警 —— 不说出来的话，这份面板就是在替一次
+失明背书，而那正是 0.4.0 事故的直接形态。
+
+### 测试
+
+新增 `test/watch.mjs`（29 条），三平台（win32 / posix / linux）全绿，接进
+`check` / `test:unit` / `test:posix` / `test:linux`。覆盖：
+
+- 形状无关写入（没有 intent、没有 write 工具，纯字节变化也推高计数并上膛开口）
+- intent 与指纹看到同一处写入**只算一次**
+- **测量清零不被迟到归因抵消**，且清零后重新攒够次数仍能上膛开口
+- 结构性降级落 `watch-degraded`；时间性中断落 `watch-abort` 且**不**降级
+- **跨轮间隙**：基线跨 turn 保留，只跳过上个 turn 已记账的路径
+- `watchWorkspace: false` 时真的回到纯形状判据（一行 watch 都不落）
+- 排除生成物、删除算改动、路径归一（反斜杠 / 尾斜杠 / 重复斜杠 / UNC）
+
+`test/panel.mjs` 新增 11 条：`watch` / `watch-degraded` / `watch-abort` / `watch-gap`
+的解析与聚合、重复降级只记第一条原因、abort 不落进 degraded、以及「没有 watch 行时
+必须渲染成 0 而不是 undefined/NaN」。
+
+### 修复（0.4.0 自身深审追加：L1 上线当天就挖出的四处）
+
+0.4.0 的第一版把判据换成字节指纹之后，**同一层里还剩四个洞**。它们的共同点：都在
+「我看见了」与「我算对了」之间。
+
+| 编号 | 缺陷 | 症状（实测） | 修法 |
+|---|---|---|---|
+| **P0-1** | `watchBase` 不跨 turn（`CARRY` 里没有它） | turn/start 重建后 `prev` 恒 undefined，第一步只建基线就 return —— **单步 turn 全程 L1 失效**；多步 turn 固定丢掉「最后一次改完直接收尾」那一笔，恰恰是最该记的那一笔 | 基线进 `CARRY`，跨 turn 的那次 diff 单独标记：`watchBaseTurn` 认「这是间隙」，`watchGapPaths` 跳过上个 turn 已由 intent 记过账的路径。不整段丢弃（会丢 heredoc 写入）也不整段计入（会双计） |
+| **P0-2** | 预算在扫描**完成之后**才判 | 「超预算」这个结论本身没有上限：20000 文件 ≈ 4 s 的 pre-step 阻塞，每步一遍 | 预算进 `scanWorkspace` 内部（`deadlineMs` + 每 64 个 dirent 查一次表）。扫到一半超了 → `aborted`，**丢弃**这份结果（拿缺文件的结果当基线会把没扫到的全判成删除，一次推高几千次盲改），保留旧基线、下一步重试、落 `watch-abort` |
+| **P1-1** | `cwd` 带尾斜杠时键对不上 | `C:/work/` + `a.js` → `C:/work//a.js`，与 intent 侧的 `C:/work/a.js` 永不相等 → 同一处写入算两次，C 的阈值 4 被折算成 2，提前开口。**Windows 上必然发生，POSIX 上永远测不出来** | `normWatchPath` 削尾斜杠并压重复斜杠（保留开头 `//` 给 UNC）；`scanWorkspace` 的 `rootPath` 与拼接都过它 |
+| **P1-2** | 排除目录名单写了两份 | `SKIP_DIRS`（扫描侧）14 项，`DEFAULT_EXCLUDE_PATHS`（intent 侧）11 项 —— `target/` `venv/` `__pycache__/` `vendor/` 只在扫描侧。同一次写入两条通道一个算一个不算，C 的阈值变成「取决于你用哪个工具写」 | `SKIP_DIRS` 改为唯一来源，`DEFAULT_EXCLUDE_PATHS` 由它排序 + 转义拼出 |
+
+伴随的两处可观测性：
+
+- **`watch-abort` 单独一类日志**，不折进 `watch-degraded`。前者是时间性的（下一步会
+  重试，多数自愈），后者是结构性的（按会话永久生效）。合成一类，面板会把一次偶发慢盘
+  说成「此后不再观测」—— 那是谎报。`log.watch.aborts` 单独计数。
+- **`watch-gap` 行**（`seen= skipped= kept=`）让跨轮间隙可对账：`kept` 是被这个窗口
+  抓住的「intent 看不见」的写入，长期为 0 说明基线没跨 turn 保留。`log.watch` 里是
+  `gapRuns` / `gapKept` / `gapSkipped`。
+- 顺带修了 `msNum`：扫描侧写的是 `elapsed=312ms`，`Number('312ms')` 是 NaN —— 面板
+  会把「耗了 312 ms」渲染成 NaN ms。只剥末尾 `ms` 后缀，不做通用单位换算。
+
+---
+
 ## 0.3.9 — 2026-12-07
 
 ### 修复（失败身份：幻影条目让 O 误报、P 永不开口）

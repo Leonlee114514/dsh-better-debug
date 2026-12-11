@@ -99,6 +99,16 @@ inject session=… turn=1 step=19 signals=O inj=e7db4417 chars=235 tokens=204 fi
 | 方法论 | `skill` | 计为有效转向 |
 | 编辑 | `edit` `write` `ops_write` `str_replace` `apply_patch` `notebook_edit` | 计入写入序号 |
 
+**写入侧的判据不是工具名。** 上面这张表只管「怎么算测过」，写入走的是另一条：**工作区字节指纹**
+（`lib/watch.js`）。每个 `agent/pre-step` 扫一遍 `stat`，与上一步比，任何 `size`/`mtimeNs`/
+内容哈希变了的路径都记一次写入 —— 不管它是被 `edit` 工具写的、被 `python - <<'PY'` 批量写的、
+被 `bash` 里 `sed -i` 改的，还是被别的插件代写的。
+
+这条是 0.4.0 的修复重点。0.3.9 及以前只认 `fs/write-intent|edit-intent|delete-intent` 和
+`run_code` 里的 `tools.write(...)` 这四种形状，于是所有脚本化写入都是**完全静默**的：实测一次会话
+连改 5 次 CSS，`blindWrites` 恒 0、0 次 arm、0 次 inject，日志干净得像一切正常。细节见
+[CHANGELOG 0.4.0](./CHANGELOG.md)。
+
 **失败的测试仍是有效测量**：它提供了新事实。`[exit code: 1]` 同样清零盲改计数，只在日志与面板里
 记 `ok=false`。
 
@@ -359,6 +369,10 @@ profile 的 patch 里。
     measureIntent: ""             # 覆盖测量意图正则
     measureScripts: ""            # 覆盖「探针脚本」词干正则（跑探针脚本也算测量）
     excludePaths: ""              # 覆盖盲改排除路径正则
+    watchWorkspace: true          # L1：按工作区字节指纹观测写入（形状无关），关掉退回纯工具调用形状
+    watchMaxFiles: 20000          # L1：单次扫描的文件数上限，超出即降级并落 watch-degraded（100–200000）
+    watchMaxDepth: 12             # L1：目录递归深度上限（1–40）
+    watchBudgetMs: 300            # L1：单次扫描的时间预算。扫到一半超了即丢弃结果并落 watch-abort（下一步重试）；扫完才超则降级并落 watch-degraded reason=slow（20–5000）
     logFile: "~/.dsh/logs/better-debug.log"
     logMaxBytes: 2097152          # 单文件上限（64 KiB–64 MiB），到量轮转
     logKeep: 2                    # 保留几份历史（1–9）
@@ -468,13 +482,14 @@ Wilson 95% CI [9.8%, 26.9%] 完全包含基础概率。所以面板同时摆两�
 ## 本地验证
 
 ```bash
-node test/sim.mjs           # 421 个用例：闸门语义、四套 runner 语料、可移植性
-node test/panel.mjs         # 113 个用例：日志解析、聚合、世代判定、埋点、准入闸
+node test/sim.mjs           # 436 个用例：闸门语义、四套 runner 语料、可移植性
+node test/watch.mjs         # 29 个用例：L1 字节指纹（形状无关写入、去重、不清零抵消、降级/abort、跨轮间隙、路径归一）
+node test/panel.mjs         # 131 个用例：日志解析、聚合、世代判定、埋点、准入闸、watch 四类行
 node test/client.mjs        # 16 个用例：客户端 facade 契约（inject 声明、座位注册）
 node scripts/judge-health.mjs test/fixtures/better-debug.sample.log   # 判据体检（样本日志应全 PASS）
-npm run test:posix          # 以 POSIX 路径语义重跑 sim + panel
+npm run test:posix          # 以 POSIX 路径语义重跑 sim + watch + panel
 npm run test:linux          # 以 Linux 平台语义（区分大小写）重跑
-npm run test:slow           # 落盘延迟 400ms，验证「等条件」而非「等时长」（114 条）
+npm run test:slow           # 落盘延迟 400ms，验证「等条件」而非「等时长」（132 条）
 npm run test:probe          # 端到端信号回路：健康 TDD 不误报 O、jest 补丁链能累计（各带对照组）
 npm run verify              # 全部（含语法检查、死代码、发布契约）
 npm run panel-audit         # 面板读数自洽性：分类桶之和 = 分母、条之和 = observed、中位步数 ≥ 1
