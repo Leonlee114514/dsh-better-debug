@@ -23,10 +23,6 @@
     "KNOWN-ISSUES.md",
     "docs/",
     "screenshots.json",
-    "CODE-REVIEW.md",
-    "ALGO-REVIEW.md",
-    "PANEL-AUDIT.md",
-    "REVIEW-0.3.8.md",
     "LICENSE"
   ],
   "keywords": [

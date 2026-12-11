@@ -569,7 +569,11 @@ measured signal-value findings, and the five items explicitly decided against.
 
 Division of labour between the three documents: "Scope and known limits" above records the boundaries
 **accepted by design**, KNOWN-ISSUES records **problems not yet fixed**, and CHANGELOG records problems
-**already fixed**.
+**already fixed**. The deep reviews written along the way (v0.3.5 code structure, v0.3.6 algorithm,
+v0.3.6 panel audit, v0.3.8 full review) are not kept as separate files: their open findings are in
+KNOWN-ISSUES under the D / PA / ALG identifiers they were filed with, and their closed ones are in the
+matching CHANGELOG sections. For the original argument, the git history has them
+(`git log --diff-filter=D -- "*REVIEW*.md"`).
 
 ## Changelog
 

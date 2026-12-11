@@ -1,4 +1,4 @@
-// PANEL-AUDIT.md §6 复核脚本：断言面板读数与日志自身是否自洽。
+// 面板审计 §6 复核脚本：断言面板读数与日志自身是否自洽。
 // 用法：node check-panel.mjs [logFile]
 // 退出码 0 = 全部成立；1 = 有断言不成立（逐条打印）。
 import { readFileSync } from 'node:fs'

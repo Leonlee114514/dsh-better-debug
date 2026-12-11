@@ -5187,7 +5187,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     JSON.stringify(errorTargetOf('see https://mypy.readthedocs.io/en/stable/x.html#y'))
   )
 }
-// ── 83. 失败身份的四条出口（ALGO-REVIEW D2 / D3 / D7 / D9）
+// ── 83. 失败身份的四条出口（算法层深审 D2 / D3 / D7 / D9）
 //
 // 四个缺陷指向同一个病灶：失败的身份取决于「输出长成什么样」，而不是「哪条用例失败了」。
 // 后果不是「少识别一个失败」，而是同一份红输出在每轮之间换来换去地换身份 ——
