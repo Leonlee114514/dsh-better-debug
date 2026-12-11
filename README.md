@@ -109,12 +109,14 @@ inject session=… turn=1 step=19 signals=O inj=e7db4417 chars=235 tokens=204 fi
 连改 5 次 CSS，`blindWrites` 恒 0、0 次 arm、0 次 inject，日志干净得像一切正常。细节见
 [CHANGELOG 0.4.0](./CHANGELOG.md)。
 
-「字节变了」这条判据本身有两个代价，0.4.1 还没修：**它分不清「模型敲的」与「模型跑的工具敲的」**
+「字节变了」这条判据本身还有两个代价，0.4.2 尚未修：**它分不清「模型敲的」与「模型跑的工具敲的」**
 （`prettier --write` / `git checkout` / `mv src src.bak` 都会一次性推高盲改计数），也分不清
-「模型写的」与「用户在 IDE 里保存的」。另外 `noteWrite` 的 `step|path` 去重键会让**同一步内对同一
-文件的多编辑只算一次**，`repeatEditThreshold` 默认 4 因此实际要求 4 个不同 step —— A 信号在 0.4.x
-上会漏报。这三条的实测数据、影响面与已验证的修法在
+「模型写的」与「用户在 IDE 里保存的」。这两条的实测数据与影响面在
 [KNOWN-ISSUES 的「0.4.0 影响面评估」](./KNOWN-ISSUES.md)。
+
+判据与 intent 通道共用同一个 `step|path` 去重键，但**让位方向只有一个**：只有字节指纹侧会让位给
+已经记过账的 intent，intent 自己的每一次调用都计数。0.4.0 一度写成两边互相让位，导致同一步内对
+同一文件的多次编辑被压成一次，A 在 0.4.x 上完全漏报 —— 0.4.2 已修复并补了回归用例。
 
 **失败的测试仍是有效测量**：它提供了新事实。`[exit code: 1]` 同样清零盲改计数，只在日志与面板里
 记 `ok=false`。
@@ -491,7 +493,7 @@ Wilson 95% CI [9.8%, 26.9%] 完全包含基础概率。所以面板同时摆两�
 
 ```bash
 node test/sim.mjs           # 436 个用例：闸门语义、四套 runner 语料、可移植性
-node test/watch.mjs         # 34 个用例：L1 字节指纹（形状无关写入、去重、不清零抵消、降级/abort/slow、跨轮间隙、路径归一）
+node test/watch.mjs         # 36 个用例：L1 字节指纹（形状无关写入、去重、同一步多编辑、不清零抵消、降级/abort/slow、跨轮间隙、路径归一）
 node test/panel.mjs         # 135 个用例：日志解析、聚合、世代判定、埋点、准入闸、watch 五类行
 node test/client.mjs        # 16 个用例：客户端 facade 契约（inject 声明、座位注册）
 node scripts/judge-health.mjs test/fixtures/better-debug.sample.log   # 判据体检（样本日志应全 PASS）

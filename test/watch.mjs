@@ -263,6 +263,71 @@ const touch = (root, rel, body) => {
   rmSync(root, { recursive: true, force: true })
 }
 
+// ── 3b. 同一步内多次写同一文件：intent 每次都要计数（A 的输入）──────────
+//
+// 这条守的是 0.4.0 引入的真回归：`noteWrite` 的去重键是 `step|path`，
+// 一个 step 内第二次写同一路径会直接 return false，于是 `streakEdits`
+// 每路径每步最多 +1 —— `repeatEditThreshold` 默认 4 实际变成「4 个不同
+// step」，A 信号在 0.4.x 上完全失效（0.3.9 会响）。
+//
+// 去重键本身必须保留（它是 intent 与 L1 之间的跨通道去重，见上一组用例），
+// 但**只有 L1 侧允许被它挡下**：intent 的语义是「一次调用一次」，同一
+// step 内改四次就是四次编辑，这与「一处写入被两条通道各看一次」是两件事。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v0')
+  const io = await import('node:fs/promises')
+
+  const ctx = makeCtx()
+  const log = makeLog()
+  // noVerifyWrites 拉高：本组只关心 A，不想让 C 抢先开口混淆断言。
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-samestep', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+
+  const pre = async (n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+
+  await pre(1) // 基线
+  // 步 2：同一文件改 4 次（内容各不同，宿主 edit 的真实形态：每次一个 intent）
+  const abs = join(root, 'a.js')
+  for (let i = 1; i <= 4; i++) {
+    await ctx.emitWaterfall(
+      'fs/edit-intent',
+      abs,
+      { agent },
+      () => {
+        writeFileSync(abs, `v${i}`, 'utf8')
+      }
+    )
+  }
+  const decision = await pre(2)
+
+  await flush()
+
+  const logText = log.read()
+  check(
+    'L1 同一步多编辑：同一文件在同一步内改 4 次 → A 开口（与 0.3.9 一致）',
+    decision.messages.some((m) => m.content[0].text.includes('累计改了 4 次')),
+    `messages=${decision.messages.length} signalsA=${/signals=A/.test(logText) ? 'yes' : 'no'}`
+  )
+  // 只断言「开口了」不够：去重键塌成 1 次时 worstStreak 也会是 1，
+  // 必须钉住计数本身 —— 这是 0.4.0 真回归与正确实现的唯一分界。
+  const streak = /worstStreak=(\d+)/.exec(logText)
+  check(
+    'L1 同一步多编辑：4 次写入各算一次（worstStreak=4，不是 1）',
+    streak !== null && Number(streak[1]) === 4,
+    streak === null ? '(日志无 worstStreak)' : `worstStreak=${streak[1]}`
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
 // ── 4. 不抵消清零：测量之后 blindWrites 必须真的是 0，且能重新上膛 ──────
 {
   const root = dir()
