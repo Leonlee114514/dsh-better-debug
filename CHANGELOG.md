@@ -8,6 +8,77 @@
 
 ---
 
+## 0.4.3 — 2026-12-13
+
+### 修复（真实测量被漏判，盲改被错误记成 futile）
+
+**事故**：真实会话里用 heredoc 跑验证的写法被整类漏记：
+
+```
+/root/comfyenv/bin/python - <<"PY"
+from pathlib import Path
+assert Path("out.json").exists()
+PY
+```
+
+`isMeasurement()` 先按空白切词，再 `if (word.startsWith('-')) continue` 跳过选项，
+于是 Python 的 stdin 标记 `-` 被当成普通 flag 吃掉 —— 后面没有子命令可认，判定
+`isMeasurement=false`。结果回来时这条调用根本不进 `settleMeasure()`：**跑过验证，
+盲改计数照旧涨**，面板把这一轮显示成 `futile`（提醒过、没测、还在改）。
+同一条命令在 `bash` 里换成 `python -c` 就能认出来，只有 heredoc 这一种写法瞎掉。
+
+**修法**：把「这次执行是什么」从布尔判定升级为可审计的判定，但**不动原有判据**。
+
+1. 新增 `lib/execution.js`：`ExecutionLedger` 按 `callId` 记录 call/result 原始事实
+   （session / turn / step / ptcParent / tool / args / cwd / 完整结果文本 / isError / exitCode），
+   活动调用与已完成调用分开，turn 边界清理。`classifyExecution()` 返回
+   `status`（`confirmed` / `candidate` / `not-measurement` / `unknown`）+ `rule` + `confidence`，
+   与「工具是否成功」是两个独立的轴。
+2. `stdinScriptOf()` 单独识别 `python - <<'PY' … PY`，取 heredoc 实体后按内容判定：
+   出现明确的 `assert` / `raise SystemExit` 才升级为 `confirmed`；只有 print / read / inspect
+   的脚本记为 `candidate`。
+3. **`candidate` 绝不进 `settleMeasure()`**。它只在面板上以 `candidate:<tool>` 显示为「待确认」，
+   不清零盲改、不计入 ok/failed 分母 —— 判不清的时候宁可不洗白。
+4. 确认测量仍然只走原来的 `createMeasureSettler()`。七信号阈值、失败测量仍是测量、
+   目录管辖、PTC 根/子调用去重、`isMeasurement()` 的布尔返回全部未改。
+
+### 新增（测量可归因到具体那条注入）
+
+`measure` 日志追加 `inj / callId / status / rule / confidence`。原先面板只能按
+`session + turn` 找「本 turn 最近的注入」，同一 turn 里连着两条注入时会把测量挂到后一条头上。
+新日志按 `inj` 精确回填，**旧日志没有 `inj` 时仍走原来的 `session + turn` 回填**，
+历史日志的读法不变。
+
+`execution` 行同时落盘原始事实（含 `args` / `cwd` / `text` 的 JSON），面板不再需要
+回头读会话正文来二次推导「这一步到底跑没跑验证」。
+
+### 新增（`telemetryAnomaly`）
+
+聚合 API 多一个读数：同一 `callId` 的 `confirmed` execution 与 `measure` 未成对的条数。
+它同时能发现漏结算、重复结算和顺序异常，且**只检查新账本行** —— 旧日志没有 `callId`，
+不会凭空产生伪异常。
+
+### 修复（面板解析被 JSON 内部转义截断）
+
+`execution` 行的 `args` / `cwd` / `text` 是 JSON 序列化后落盘的，通用的 `key=value`
+扫描器不认 JSON 字符串里的转义，遇到第一个带空格的命令就把值截成
+`{"command":"python`。现在按 JSON 字符串与嵌套对象边界扫描，带空格、带引号、
+带换行的命令都能完整往返。
+
+### 回归
+
+- 新增 `test/execution.mjs`（10 条）：真实 WSL heredoc + assert → `confirmed`；
+  仅 print → `candidate`；`ls` → `not-measurement`；孤儿 result → `unknown`；
+  session/turn/step/cwd 落账；活动与完成同一账本；turn 清理。
+- `test/panel.mjs` 扩了端到端：同一次写入后依次跑 heredoc 断言 / heredoc print / `ls`，
+  期望恰好 1 条 measure 与 3 条 execution；同 turn 两条注入按 `inj` 精确回填；
+  候选执行进统计但不进已确认测量；健康账本 `telemetryAnomaly=0`、缺失结算为 1。
+- 改前 140/142 红（args 往返 + 异常夹具），修后 142/142 绿；`npm run verify` exit 0。
+
+### 文档
+
+- 新增 `docs/execution-ledger-plan.md`：范围、必须保持的不变量、兼容设计与验收口径。
+
 ## 0.4.2 — 2026-12-11
 
 ### 修复（同一步内多次改同一文件被压成一次，A 信号失效）

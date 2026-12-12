@@ -393,8 +393,10 @@ function check(label, pass, detail) {
   )
   check(
     '埋点：测量结果行写出 ok/exit/cleared（失败也是测量）',
-    measured !== void 0 && measured.ok === false && measured.exit === 1 && measured.cleared >= 1,
-    measured ? `ok=${measured.ok} exit=${measured.exit} cleared=${measured.cleared}` : 'no measure line'
+    measured !== void 0 && measured.ok === false && measured.exit === 1 && measured.cleared >= 1 &&
+      measured.inj === inject?.inj && measured.callId === 'c1' &&
+      measured.status === 'confirmed' && measured.rule === 'legacy-measurement',
+    measured ? `ok=${measured.ok} exit=${measured.exit} cleared=${measured.cleared} inj=${measured.inj} call=${measured.callId}` : 'no measure line'
   )
   check(
     '埋点：窗口内转向写出 change 行',
@@ -1580,6 +1582,104 @@ function check(label, pass, detail) {
     aggSlow?.log?.watch?.degradedReason === '',
     JSON.stringify(aggSlow?.log?.watch?.degradedReason)
   )
+}
+
+// ── 执行账本端到端：真实 heredoc 恢复确认测量，候选只观察不清账。
+{
+  const logFile = join(tmpdir(), `better-debug-ledger-${process.pid}-${Date.now()}.log`)
+  const listeners = new Map()
+  const ctx = {
+    on(evt, cb) {
+      if (!listeners.has(evt)) listeners.set(evt, [])
+      listeners.get(evt).push(cb)
+    },
+    async emitPlain(evt, ...args) {
+      for (const cb of listeners.get(evt) ?? []) await cb(...args)
+    },
+    async emitWaterfall(evt, ...args) {
+      const cbs = listeners.get(evt) ?? []
+      const next = args.pop()
+      const step = async (i) => (i >= cbs.length ? next() : cbs[i](...args, () => step(i + 1)))
+      return step(0)
+    }
+  }
+  apply(ctx, { logFile, panel: false })
+  const session = { id: 'sess-ledger', header: { cwd: 'C:/work', origin: 'user', delegationDepth: 0 } }
+  const agent = { session, status: 'running' }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 35 } })
+  await ctx.emitWaterfall('agent/pre-step', { agent, turn: 35, step: 40, signal: { aborted: false } }, () => ({ kind: 'enter', messages: [] }))
+  await ctx.emitWaterfall('fs/write-intent', 'C:/work/src/a.js', { agent }, () => ({ ok: true }))
+  const command = [
+    '/root/comfyenv/bin/python - <<"PY"',
+    "from pathlib import Path",
+    "assert Path('/tmp/example').exists()",
+    'PY'
+  ].join('\n')
+  const emitCall = async (callId, command) => {
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/call', data: { turn: 35, step: 41, callId, name: 'ops_bash', arguments: { command } }
+    })
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/result', data: { turn: 35, step: 41, message: {
+        source: { kind: 'tool', callId }, isError: false,
+        content: [{ type: 'text', text: 'verification finished with status ok [exit code: 0]' }]
+      } }
+    })
+  }
+  await emitCall('ledger-confirmed', command)
+  await emitCall('ledger-candidate', '/root/comfyenv/bin/python - <<"PY"\nprint(1)\nPY')
+  await emitCall('ledger-ordinary', 'ls -la')
+  await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 35 } })
+  const ready = await readLogWhenReady(logFile, ['execution', 'measure'])
+  const records = parseLog(ready.text)
+  const executions = records.filter((r) => r.kind === 'execution')
+  const measured = records.filter((r) => r.kind === 'measure')
+  const confirmed = executions.find((r) => r.callId === 'ledger-confirmed')
+  const candidate = executions.find((r) => r.callId === 'ledger-candidate')
+  check('真实 Python stdin 断言恢复为 confirmed 测量',
+    confirmed?.status === 'confirmed' && confirmed.ok === true &&
+      measured.length === 1 && measured[0].callId === 'ledger-confirmed' &&
+      // 生产序列化 args/cwd/text 都带空格与引号；scanFields 必须完整往返。
+      confirmed.args.command === command && confirmed.cwd === 'C:/work' &&
+      confirmed.text.includes('status ok') && measured[0].cleared === 1,
+    `execution=${confirmed?.status} measures=${measured.length} cleared=${measured[0]?.cleared}`)
+  check('普通 stdin 探针仅 candidate，且不产生确认测量',
+    candidate?.status === 'candidate' && candidate.ok === true && measured.length === 1,
+    `candidate=${candidate?.status} measures=${measured.length}`)
+  check('普通 ls 保留执行事实但明确不是测量',
+    executions.find((r) => r.callId === 'ledger-ordinary')?.status === 'not-measurement' &&
+      executions.length === 3,
+    `executions=${executions.length}`)
+  const healthy = aggregate(records, { logFile, exists: true, bytes: ready.text.length })
+  check('确认执行与 measure 成对时 telemetryAnomaly=0',
+    healthy.telemetryAnomaly === 0, `anomaly=${healthy.telemetryAnomaly}`)
+  try { rmSync(logFile, { force: true }) } catch {}
+}
+
+// ── 精确 inj 优先；没有 inj 的旧 measure 行仍按 session+turn 回填。
+{
+  const text = [
+    '2026-11-11T00:00:00.000Z inject session=s-1 turn=1 step=1 signals=C inj=old chars=1 measured=no',
+    '2026-11-11T00:00:01.000Z inject session=s-1 turn=1 step=2 signals=C inj=new chars=1 measured=no',
+    '2026-11-11T00:00:02.000Z measure session=s-1 turn=1 inj=old callId=c1 status=confirmed confidence=high rule=legacy-measurement tool=bash ok=true exit=0 cleared=1',
+    '2026-11-11T00:00:02.500Z execution session=s-1 turn=1 step=2 callId=c1 ptcParent=- tool=bash args={} isError=false exit=0 cwd=C:/work status=confirmed rule=legacy-measurement confidence=high ok=true text={}',
+    '2026-11-11T00:00:03.000Z execution session=s-1 turn=1 step=3 callId=c2 ptcParent=- tool=bash args={} isError=false exit=0 cwd=C:/work status=candidate rule=python-stdin-script confidence=medium ok=true text={}'
+  ].join('\n')
+  const a = aggregate(parseLog(text), { logFile: '', exists: true, bytes: text.length })
+  const old = a.recent.find((r) => r.inj === 'old')
+  const latest = a.recent.find((r) => r.inj === 'new')
+  const candidate = parseLog(text).find((r) => r.kind === 'execution' && r.status === 'candidate')
+  check('新日志按 inj 精确回填，不误挂到同 turn 最新注入',
+    old.measured === 'yes:bash:ok' && latest.measured === 'no',
+    `old=${old.measured} new=${latest.measured}`)
+  check('候选执行进入面板统计但不进已确认测量',
+    candidate.status === 'candidate' && candidate.ok === true &&
+      a.measures.total === 1 && a.measures.candidate === 1,
+    `total=${a.measures.total} candidate=${a.measures.candidate}`)
+  const anomalyText = text + '\n2026-11-11T00:00:04.000Z execution session=s-1 turn=1 step=4 callId=c3 ptcParent=- tool=bash args={} isError=false exit=0 cwd=C:/work status=confirmed rule=python-stdin-assertion confidence=high ok=true text={}'
+  const anomaly = aggregate(parseLog(anomalyText), { logFile: '', exists: true, bytes: anomalyText.length })
+  check('确认执行没有 measure 结算时明确暴露账本异常',
+    anomaly.telemetryAnomaly === 1, `anomaly=${anomaly.telemetryAnomaly}`)
 }
 
 const failed = results.filter((r) => !r.pass)

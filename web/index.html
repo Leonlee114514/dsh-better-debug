@@ -344,7 +344,7 @@
   </div>
 
   <div class="foot">
-    <p><b>每个数字都能逐行数出来。</b>触发次数、覆盖会话、信号分布来自 <code>inject</code> 行；「提示后首个动作」来自紧接着的那条 <code>outcome</code> 行；窗口内转向来自 <code>change</code> 行；「引用」来自 <code>cite</code> 行（模型自己的话与注入原文的去框架 8-gram 比对，是唯一能区分「因为提示」与「本来就要做」的读数）；测量回路来自 <code>measure</code> 行（它是「有没有反馈回路」的直接证据，跟任何动作分类无关）。<span id="suppressed-note"></span><span id="hist-note"></span></p>
+    <p><b>每个数字都能逐行数出来。</b>触发次数、覆盖会话、信号分布来自 <code>inject</code> 行；「提示后首个动作」来自紧接着的那条 <code>outcome</code> 行；窗口内转向来自 <code>change</code> 行；「引用」来自 <code>cite</code> 行（模型自己的话与注入原文的去框架 8-gram 比对，是唯一能区分「因为提示」与「本来就要做」的读数）；测量回路来自 <code>measure</code> 行（它是「有没有反馈回路」的直接证据，跟任何动作分类无关）；<code>execution</code> 行保留原始参数、结果与分类，候选只展示、不清盲改。<span id="suppressed-note"></span><span id="hist-note"></span></p>
     <p id="boot-note" class="hint">—</p>
   </div>
 
@@ -565,7 +565,9 @@
     $('measures-note').textContent = mtotal === 0
       ? '还没有命中判据的测量调用'
       : (meas.ok || 0) + ' 次成功 / ' + (meas.failed || 0) + ' 次失败（失败的测量同样算回路）· 累计清掉 ' +
-        fmt(meas.cleared || 0) + ' 个文件的盲改计数'
+        fmt(meas.cleared || 0) + ' 个文件的盲改计数' +
+        ((meas.candidate || 0) > 0 ? ' · 另有 ' + fmt(meas.candidate) + ' 次候选执行（未清盲改）' : '') +
+        ((meas.unknown || 0) > 0 ? ' · ' + fmt(meas.unknown) + ' 次结果来源未知' : '')
 
     var bs = inj.bySignal || {}
     var total = Math.max(1, (bs.A || 0) + (bs.B || 0) + (bs.C || 0) + (bs.F || 0) + (bs.O || 0) + (bs.P || 0) + (bs.M || 0))
@@ -624,7 +626,9 @@
         }).join(' ')
         var measured = String(r.measured || '')
         var measuredCell = measured === '' || measured === 'no'
-          ? '<span class="num">—</span>'
+          ? (r.executionPending
+            ? '<span class="tag o" title="候选或来源未知；未清除盲改计数">' + esc(r.executionPending) + '</span>'
+            : '<span class="num">—</span>')
           : '<span class="tag ' + (measured.indexOf(':ok') > 0 ? 'verify' : 'edit') + '">' +
             esc(measured.replace('yes:', '')) + '</span>'
         return '<tr>' +
