@@ -17,7 +17,14 @@ import { charsFor, messageText } from '../lib/text.js'
 // 断言报「no measure line」，看起来像埋点坏了，其实只是读早了。
 // 这个助手每 10ms 读一次，直到目标行型齐了；超时则把**缺哪个**报出来，
 // 让失败信息指向真正的缺口，而不是一句无信息的 'no measure line'。
+//
+// 只等「行型出现」还不够：一个用例连发 3 次工具调用时，第一条 execution 落盘
+// 就满足了 'execution' 这个条件，断言却要求 3 条 —— 这是同一个竞态的第二种形态
+// （2026-12-13 实测：panel.mjs 连跑 12 次里偶发 2 次红）。所以 kinds 支持两种写法：
+//   'measure'                     —— 至少 1 条
+//   { kind: 'execution', min: 3 } —— 至少 3 条
 async function readLogWhenReady(logFile, kinds, budgetMs = 5000) {
+  const want = kinds.map((k) => (typeof k === 'string' ? { kind: k, min: 1 } : { kind: k.kind, min: k.min ?? 1 }))
   const startedAt = Date.now()
   let text = ''
   for (;;) {
@@ -26,8 +33,11 @@ async function readLogWhenReady(logFile, kinds, budgetMs = 5000) {
     } catch {
       text = ''
     }
-    const have = new Set(parseLog(text).map((record) => record.kind))
-    const missing = kinds.filter((kind) => !have.has(kind))
+    const counts = new Map()
+    for (const record of parseLog(text)) counts.set(record.kind, (counts.get(record.kind) ?? 0) + 1)
+    const missing = want
+      .filter(({ kind, min }) => (counts.get(kind) ?? 0) < min)
+      .map(({ kind, min }) => (min > 1 ? `${kind}×${min}` : kind))
     if (missing.length === 0) return { text, missing, waited: Date.now() - startedAt }
     if (Date.now() - startedAt >= budgetMs) return { text, missing, waited: Date.now() - startedAt }
     await new Promise((resolve) => setTimeout(resolve, 10))
@@ -1534,6 +1544,50 @@ function check(label, pass, detail) {
   )
 }
 
+// ── 19b2. watch-removed：删除被看见，但不推盲改
+//
+// 0.4.3 的真机误报：`rm -f .probe_body*.py pipeline/pipe.py.bak-20261213` 清掉 5 个
+// 临时文件（正是 AGENTS.md C2 要求的收尾清场），下一步 diff 把 5 个消失的路径
+// 塞进 changed → `blind=5` → C 开口。现在删除单独成行：可见、但不计数。
+//
+// 面板这一侧的义务是「别让它静默」—— 如果 rm 之后 watch 行消失而面板什么都不说，
+// 「删了却没人知道」和「插件根本没看见」就长得一模一样。
+{
+  const r = parseLine(
+    '2026-12-11T03:05:51.550Z watch-removed session=s-4 step=16 removed=5 paths=5 source=fs-fingerprint'
+  )
+  check(
+    'parseLine 认 watch-removed：removed / paths / source 都要解出来',
+    r.kind === 'watch-removed' && r.removed === 5 && r.paths === 5 && r.source === 'fs-fingerprint',
+    JSON.stringify({ kind: r.kind, removed: r.removed, paths: r.paths, source: r.source })
+  )
+
+  const agg = aggregate(parseLog([
+    '2026-12-11T03:05:51.000Z apply pid=1 logFile=x A=4 B=2 C=4 budget=3 window=6 panel=true F=4/3 O=3 P=3 M=2/1 logMax=2097152 logKeep=2',
+    '2026-12-11T03:05:51.540Z watch-removed session=s-4 step=15 removed=3 paths=3 source=fs-fingerprint',
+    '2026-12-11T03:05:51.550Z watch-removed session=s-4 step=16 removed=5 paths=5 source=fs-fingerprint',
+    '2026-12-11T03:05:51.560Z watch session=s-4 step=17 writes=1 paths=1 total=1 blind=1 source=fs-fingerprint'
+  ].join('\n')))
+  check(
+    '聚合：watch-removed 累计到 removed / removedSteps',
+    agg?.log?.watch?.removed === 8 && agg?.log?.watch?.removedSteps === 2,
+    JSON.stringify({ removed: agg?.log?.watch?.removed, steps: agg?.log?.watch?.removedSteps })
+  )
+  // 核心反向守卫：删除绝不能混进 writes / blind —— 混进去就是 0.4.3 那条误报。
+  check(
+    '反向：删除不落进 watch.writes / watch.steps（否则 rm 清场会顶穿 C 的阈值）',
+    agg?.log?.watch?.writes === 1 && agg?.log?.watch?.steps === 1,
+    JSON.stringify({ writes: agg?.log?.watch?.writes, steps: agg?.log?.watch?.steps })
+  )
+
+  // 页面必须真的把这句说出来。聚合器多出两个字段而页面从不读，等于删除依旧是
+  // 「静默」的 —— 那正是这条改动要消除的状态。断言按源码（页面脚本在浏览器里跑），
+  // 和 11g 同一套办法：只要求「读了 removedSteps 并拼进 watchNote」。
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
+  const rendered = /watch\.removedSteps\s*>\s*0[\s\S]{0,400}?删除不计入盲改/.test(html)
+  check('页面把「看见删除但不计盲改」这句话说出来（否则删除仍然是静默的）', rendered, `found=${rendered}`)
+}
+
 
 // ── 19c. watch-slow：超预算但结果完整（未定性，不降级）
 //
@@ -1630,7 +1684,7 @@ function check(label, pass, detail) {
   await emitCall('ledger-candidate', '/root/comfyenv/bin/python - <<"PY"\nprint(1)\nPY')
   await emitCall('ledger-ordinary', 'ls -la')
   await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 35 } })
-  const ready = await readLogWhenReady(logFile, ['execution', 'measure'])
+  const ready = await readLogWhenReady(logFile, [{ kind: 'execution', min: 3 }, 'measure'])
   const records = parseLog(ready.text)
   const executions = records.filter((r) => r.kind === 'execution')
   const measured = records.filter((r) => r.kind === 'measure')

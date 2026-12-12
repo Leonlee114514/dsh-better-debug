@@ -8,6 +8,88 @@
 
 ---
 
+## 0.4.4 — 2026-12-13
+
+### 修复（收尾清场被记成盲改：`rm` 掉临时文件就开口）
+
+**事故**（真机 turn=103 step=15→16）：
+
+```
+step 15  rm -f .probe_body*.py pipeline/pipe.py.bak-20261213      （删 5 个临时文件）
+step 16  watch writes=5 blind=5  → 上膛 → 开口
+         「自上次测量以来已经变更了 5 处，中间没有跑过任何验证。」
+```
+
+那 5 个文件正是 `AGENTS.md` C2 要求的收尾清场。`diffWorkspace()` 把「消失」和「变了」
+都塞进同一个 `changed` 数组，而 `changed` 会被 `noteWrite()` 逐条计入 `blindWrites` ——
+于是**清理探针**和**写了一堆没验证的新代码**在账本上长得一模一样。
+
+**修法**：口径仍然是「产物的字节变了」（整体枚举 + 排除，优于原来的完全白名单枚举），
+只把「消失」这一种变化从**盲改计数**里摘出去。
+
+1. `lib/watch.js`：`diffWorkspace()` 返回 `{ changed, removed }`。删除落 `removed`，
+   不进 `changed`。判据落在「结果」而不是「命令文本」上 —— 按命令识别 `rm` 会漏掉
+   `python -c "os.remove(…)"`、`git clean -fd`、`Set-Content` 覆盖成空文件这一整族。
+2. `lib/index.js`：删除分支在 `if (changed.length === 0) return` **之前**，
+   过一遍 `excludePaths` 后落 `watch-removed session=… step=… removed=N paths=M source=fs-fingerprint`。
+   **不推 `blindWrites`、不解除交付态**：交付后删临时文件不该让闸门重新武装；
+   让删除清零计数则会让 `git checkout .` 变成洗白盲改的后门。
+3. `lib/panel.js` / `web/index.html`：`watch-removed` 单独解析与聚合（`log.watch.removed` /
+   `removedSteps`），面板明说「另有 N 步看到路径消失，共 M 处；删除不计入盲改」。
+   静默丢弃会让「删了却没人知道」与「插件根本没看见」在面板上一模一样。
+
+### 修复（C 的措辞：说「变更」不说「改」）
+
+C 的注入文案从「自上次测量以来已经**改了** N 处」改成「已经**变更了** N 处」。
+L1 判的是工作区字节，分不清这处变化是模型手写的、格式化器写的、还是 `git checkout`
+还原的（KNOWN-ISSUES L1-3 / L1-6）。写「改了」等于替插件下了一个它证明不了的诊断，
+而模型会照着这句话去解释自己。写「变更」只陈述可数的事实：字节动了 N 处，中间没测量。
+面板那一格的 title 同步改为「全 turn 累计变更 N 处（字节变了就算；分不清是模型敲的还是工具敲的）」。
+
+### 修复（就地测量兑现不了清零：`cleared=0` 的验证被当成没验证）
+
+**事故**：一次**成功**的测量如果一条路径都没清到（`cleared === 0`），旧口径认为它
+「没带来新事实」，`blindWrites` 原样保留。可真机里 `node check_i2i_client.cjs` 正是这种：
+确实在验证，`cleared=0`，于是之后任何一次写入都在旧计数上继续累加，直到撞线。
+
+**修法**：`createMeasureSettler()` 的 `settled` 加第四支 `inPlace` —— 测量在会话 cwd
+里就地跑、命令没指向别处时，它至少证明了「这个工作区在当前状态下是好的」。
+
+```js
+const sessionDir = normDir(cwd)
+const inPlace = sessionDir.length > 0 && dirs.size === 1 && dirs.has(sessionDir)
+settled = ok && (cleared > 0 || s.ptcWrites > 0 || dirs.size === 0 || inPlace)
+```
+
+边界必须收紧到「唯一候选目录就是 cwd」：`cd C:/other && npm test` 会产生两个候选，
+不算就地 —— 那等于允许别的项目替这个项目洗白。`cwd` 缺省时 `sessionDir` 为空、
+`inPlace` 恒 false，老调用方行为不变。
+
+### 修复（测试框架的竞态：按条数等，不按行型等）
+
+`test/panel.mjs` 的 `readLogWhenReady` 只等「某个行型出现过一条」，而执行账本那组
+连发 3 次工具调用、断言要求 `executions.length === 3`。第一条 `execution` 落盘就满足了
+条件，断言随即在 `=== 3` 上偶发失败（实测 12 次跑里红 2 次）。`kinds` 现在支持
+`{ kind, min }` 写法，该处改为 `[{ kind: 'execution', min: 3 }, 'measure']`；
+连跑 25 次全绿。
+
+### 回归
+
+- `test/watch.mjs`：`diffWorkspace` 返回值的两条断言改写（删除落 `removed`、不混进 `changed`）；
+  新增「4b. 删除不是盲改」一组 3 条 —— 删 5 个文件不推 `blindWrites`（不上膛、不开口）/
+  删除仍落 `watch-removed`（可观测，非静默）/ 删除之后真实写入照常计数并开口（没把 L1 一起关掉）。
+- `test/sim.mjs`：`settler` 新增「就地兑现」一组 4 条 —— 就地成功测量兑现 / 兑现后 C 重新武装 /
+  `cd` 到别处不算就地 / 失败测量不兑现。
+- `test/panel.mjs`：新增 19b2 组 4 条 —— `parseLine` 认 `watch-removed` / 聚合累计到
+  `removed`·`removedSteps` / 反向守卫「删除不落进 `watch.writes`·`steps`」/ 页面确实说出那句话。
+- `npm run verify` exit 0：sim 440 / watch 40 / panel 146（slow 变体 147）/ client 16（含 posix / linux / slow 三套注册器）。
+
+### 仍然开着
+
+- **L1-3 的一半**：`prettier --write` / `eslint --fix` / `gofmt` / `cargo fmt` 改的文件仍算盲改。
+  要修得先能标记「工具调用窗口内产生的写入」，不是同一类改动。
+- **L1-2**（预算砍断永不降级）、**L1-4**（同一步先写后测洗不白）—— 见 `KNOWN-ISSUES.md`。
+
 ## 0.4.3 — 2026-12-13
 
 ### 修复（真实测量被漏判，盲改被错误记成 futile）

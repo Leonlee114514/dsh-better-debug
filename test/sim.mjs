@@ -3716,6 +3716,88 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('settler 盘符根：普通目录候选照旧清自己那一层', c4 === 3 && s4.streakEdits.size === 1, 'cleared=' + c4 + ' size=' + s4.streakEdits.size)
 }
 
+// ── 30m：就地测量（唯一候选目录 == 会话 cwd）也要兑现上膛
+//
+// 守的是 cleared 的归因盲区：一次**成功**的测量如果一条 streakEdits 都没清到
+// （cleared === 0），旧口径判它「没带来新事实」，blindWrites 原样保留 —— 于是之后
+// 每次写入都在旧计数上继续累加，直到撞线。真机 step 9/10 的
+// `node check_i2i_client.cjs` 正是这种：确实是验证，cleared=0。
+//
+// 边界是「唯一候选目录就是 cwd」。`cd C:/other && npm test` 会产生两个候选，
+// 不算就地 —— 那等于允许别的项目替这个项目洗白（反向守卫在 30k 里锁着）。
+{
+  // 正例：裸命令 + cwd，streakEdits 全在别的盘 → cleared=0，仍然兑现
+  const s = settlerState({
+    streakEdits: new Map([['d:/other/x.js', 3]]),
+    blindWrites: 4,
+    measureArmed: true,
+    wroteWhileArmed: true
+  })
+  const cleared = settler(s, {
+    tool: 'bash',
+    args: { command: 'node check_i2i_client.cjs' },
+    ok: true,
+    exit: 0,
+    atStep: 9,
+    text: 'ok',
+    cwd: 'C:/work'
+  })
+  check(
+    'settler 就地测量：cleared=0 的成功测量也兑现上膛',
+    cleared === 0 && s.measureArmed === false && s.blindWrites === 0,
+    'cleared=' + cleared + ' armed=' + s.measureArmed + ' blind=' + s.blindWrites
+  )
+  check(
+    'settler 就地测量：C 重新武装（否则同一现场再也开不了口）',
+    s.fired.C === 0,
+    'fired.C=' + s.fired.C
+  )
+
+  // 反例一：cd 到别的目录 → 两个候选 → 不算就地，武装保留
+  const cdOther = settlerState({
+    streakEdits: new Map([['d:/other/x.js', 3]]),
+    blindWrites: 4,
+    measureArmed: true,
+    wroteWhileArmed: true
+  })
+  const cdCleared = settler(cdOther, {
+    tool: 'bash',
+    args: { command: 'cd C:/elsewhere && npm test' },
+    ok: true,
+    exit: 0,
+    atStep: 9,
+    text: 'ok',
+    cwd: 'C:/work'
+  })
+  check(
+    'settler 就地测量：cd 到别处不算就地（两个候选目录）',
+    cdCleared === 0 && cdOther.measureArmed === true && cdOther.blindWrites === 4,
+    'cleared=' + cdCleared + ' armed=' + cdOther.measureArmed + ' blind=' + cdOther.blindWrites
+  )
+
+  // 反例二：就地但测量失败 → 不兑现（D5：红的测试不产生「这批改动被验证过」）
+  const failed = settlerState({
+    streakEdits: new Map([['d:/other/x.js', 3]]),
+    blindWrites: 4,
+    measureArmed: true,
+    wroteWhileArmed: true
+  })
+  const failedCleared = settler(failed, {
+    tool: 'bash',
+    args: { command: 'node check_i2i_client.cjs' },
+    ok: false,
+    exit: 1,
+    atStep: 9,
+    text: 'boom',
+    cwd: 'C:/work'
+  })
+  check(
+    'settler 就地测量：失败的测量不兑现上膛',
+    failedCleared === 0 && failed.measureArmed === true && failed.blindWrites === 4,
+    'cleared=' + failedCleared + ' armed=' + failed.measureArmed + ' blind=' + failed.blindWrites
+  )
+}
+
 // ── 31. createDeliverer：不经过 apply，直接断言日志形状与消息形状（P1-8）
 //
 // 抽工厂的收益就在这里：deliver 过去只能在跑完一整轮、等到某个信号真的开口之后才被间接覆盖，
@@ -4351,7 +4433,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 所以同义改写必须仍然是 false，而半句照抄必须变成 true。
 {
   const injected = messageText([{ kind: 'C', n: 4 }])
-  const half = '自上次测量以来已经改了 4 处'
+  const half = '自上次测量以来已经变更了 4 处'
   const halfResult = injectionQuoteRatio(injected, half)
   check(
     '引用判定：半句照抄算引用（分母里不该有抄不到的跨行 gram）',

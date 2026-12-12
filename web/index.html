@@ -479,6 +479,12 @@
       watchNote += ' 跨轮间隙 ' + fmt(watch.gapRuns) + ' 次：补记 ' + fmt(watch.gapKept) +
         ' 处非工具写入，跳过 ' + fmt(watch.gapSkipped) + ' 处已记账的。'
     }
+    // 删除：看见了、但**不计**盲改。这句话必须存在 —— 否则 rm 清场之后 watch 行的
+    // writes 不涨，面板看起来跟「插件根本没看见这次删除」一模一样。
+    if (watch && watch.removedSteps > 0) {
+      watchNote += ' 另有 ' + fmt(watch.removedSteps) + ' 步看到路径消失，共 ' +
+        fmt(watch.removed) + ' 处；删除不计入盲改（C 数的是未验证的新内容，删临时文件是收尾清场）。'
+    }
     $('suppressed-note').textContent = (lg.suppressed > 0
       ? ' 另有 ' + lg.suppressed + ' 次「交付态主动静默」（suppress reason=done）：闸门醒着、判过了、故意不注入，不计入触发。'
       : '') + watchNote
@@ -639,7 +645,7 @@
           '<td class="mono" title="' +
             '最热文件本 turn 累计 ' + esc(r.worstEdits || 0) + ' 次 · ' +
             '自上次测量起连续 ' + esc(r.worstStreak || 0) + ' 次（A 的判据）；' +
-            '全 turn 累计写入 ' + esc(r.blind || 0) + ' 次（C 的判据，跨文件相加）">' +
+            '全 turn 累计变更 ' + esc(r.blind || 0) + ' 处（C 的判据：字节变了就算，跨文件相加；分不清是模型敲的还是工具敲的）">' +
             esc(r.worstEdits > 0 ? '×' + r.worstEdits : '—') +
             (r.worstStreak > 0 ? ' <span class="tag a">盲×' + esc(r.worstStreak) + '</span>' : '') + '</td>' +
           '<td class="mono">' + esc(r.worstErrors > 0 ? '×' + r.worstErrors : '—') + '</td>' +

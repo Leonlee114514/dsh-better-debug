@@ -109,21 +109,34 @@ const touch = (root, rel, body) => {
   // 改一个字节 → 只有那一处出现在 diff 里
   touch(root, 'a.css', 'x{color:blue}')
   const snap2 = await scanWorkspace(root, { readdir: io.readdir, stat: io.stat })
-  const changed = diffWorkspace(snap.entries, snap2.entries)
+  const { changed, removed } = diffWorkspace(snap.entries, snap2.entries)
   check(
     'L1 差异：只有真正变了的路径被报出来',
     changed.length === 1 && changed[0].endsWith('/a.css'),
     changed.map((p) => p.slice(root.length)).join(',')
   )
+  check(
+    'L1 差异：没有删除时 removed 为空',
+    removed.length === 0,
+    removed.map((p) => p.slice(root.length)).join(',')
+  )
 
-  // 删除也算改动
+  // 删除**不是**「改」：它必须单独落在 removed 里，不能混进 changed。
+  //
+  // 这条断言过去写的是「删除也算一次改动」，而那个口径直接导致 0.4.3 的误报：
+  // 一次 `rm -f .probe_body*.py pipeline/pipe.py.bak-20261213` 清掉 5 个临时文件，
+  // diff 把 5 个消失的路径塞进 changed → blindWrites=5 → 越过阈值 → C 开口说
+  // 「自上次测量以来已经变更了 5 处，中间没有跑过任何验证」。而那正是 AGENTS.md
+  // C2 要求做的收尾清场。C 的语义是「你写了一堆没验证过的东西」，删文件不是这个语义。
   rmSync(join(root, 'src/b.js'))
   const snap3 = await scanWorkspace(root, { readdir: io.readdir, stat: io.stat })
-  const changed3 = diffWorkspace(snap2.entries, snap3.entries)
+  const diff3 = diffWorkspace(snap2.entries, snap3.entries)
   check(
-    'L1 差异：删除也算一次改动',
-    changed3.some((p) => p.endsWith('/b.js')),
-    changed3.map((p) => p.slice(root.length)).join(',')
+    'L1 差异：删除落在 removed 里，不混进 changed',
+    diff3.removed.some((p) => p.endsWith('/b.js')) &&
+      !diff3.changed.some((p) => p.endsWith('/b.js')),
+    `changed=[${diff3.changed.map((p) => p.slice(root.length)).join(',')}] ` +
+      `removed=[${diff3.removed.map((p) => p.slice(root.length)).join(',')}]`
   )
 
   // 排除规则：excludePaths 命中的路径不进指纹（生成物 / 日志 / 锁文件）
@@ -401,6 +414,76 @@ const touch = (root, rel, body) => {
   const rearm = await pre(6)
   check(
     'L1 不抵消清零：清零后重新攒够次数仍会上膛并开口',
+    rearm.messages.some((m) => m.content[0].text.includes('没有跑过任何验证')),
+    `messages=${rearm.messages.length}`
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 4b. 删除不是盲改：`rm -f` 清掉 N 个文件不能推高 blindWrites ────────
+//
+// 这条守的是 0.4.3 真机误报的直接根因（turn=103 step=15）：
+//   `rm -f .probe_body*.py pipeline/pipe.py.bak-20261213` 删掉 5 个临时文件，
+//   下一步 diff 报 `writes=5 blind=5` → arm → 开口说「已经变更了 5 处，中间没有
+//   跑过任何验证」。而那正是 AGENTS.md C2 明确要求做的收尾清场。
+//
+// 判据是「产物的字节变了」这个整体口径（用户已确认方向正确），只把「消失」
+// 这一种变化从**盲改计数**里摘出去：C 数的是「未验证的新内容」，删文件不是。
+{
+  const root = dir()
+  // 6 个待删文件 + 1 个留下的，阈值 4 —— 删除若计入必然撞线。
+  for (const name of ['p1.py', 'p2.py', 'p3.py', 'p4.py', 'p5.py', 'keep.js']) {
+    touch(root, name, 'x')
+  }
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 4 })
+  const session = { id: 's-rm', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+
+  const pre = (n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+
+  await pre(1) // 基线
+  // 步 2：模拟 `rm -f p1.py … p5.py`（5 个文件消失）
+  for (const name of ['p1.py', 'p2.py', 'p3.py', 'p4.py', 'p5.py']) {
+    rmSync(join(root, name))
+  }
+  const afterRm = await pre(3)
+  await flush()
+
+  const text = log.read()
+  check(
+    'L1 删除不是盲改：rm 掉 5 个文件不推高 blindWrites（不上膛、不开口）',
+    !/ arm session=s-rm /.test(text) &&
+      !afterRm.messages.some((m) => m.source?.kind === 'dsh-better-debug'),
+    `arm=${/ arm session=s-rm /.test(text)} messages=${afterRm.messages.length} ` +
+      `lines=${(text.match(/( watch| arm) session=s-rm .*/g) ?? []).join(' | ').slice(0, 200)}`
+  )
+  check(
+    'L1 删除不是盲改：删除仍然落一行 watch-removed（可观测，不是静默丢弃）',
+    / watch-removed session=s-rm .*removed=5/.test(text),
+    (text.match(/ watch-removed .*/) ?? ['no line'])[0].slice(0, 140)
+  )
+
+  // 反向守卫：删除之后**真改内容**仍然要计数。摘掉删除不能顺手把 L1 关掉。
+  await pre(4)
+  writeFileSync(join(root, 'keep.js'), 'y1', 'utf8')
+  writeFileSync(join(root, 'keep2.js'), 'y2', 'utf8')
+  await pre(5)
+  writeFileSync(join(root, 'keep.js'), 'y3', 'utf8')
+  writeFileSync(join(root, 'keep2.js'), 'y4', 'utf8')
+  const rearm = await pre(6)
+  await flush()
+  check(
+    'L1 删除不是盲改：删除之后真实写入照常计数并开口（没有把 L1 一起关掉）',
     rearm.messages.some((m) => m.content[0].text.includes('没有跑过任何验证')),
     `messages=${rearm.messages.length}`
   )
