@@ -111,6 +111,39 @@ function check(label, pass, detail) {
   )
 }
 
+// ── 2b. execution 行的裸 JSON 载荷不能污染行首字段（0.4.6 缺陷 F）
+//
+// `args` / `cwd` / `text` 三个载荷原样躺在行中，而通用 key=value 扫描器不认识
+// JSON 边界 —— 命令里只要出现 `session=`、`inj=`、`tool=` 这类字样，载荷内部的
+// 值就会覆盖行首字段。真机 805 行里 session 错 13、step 错 13、callId 错 7。
+// 后果不是显示难看：session 一错，面板把一条执行算成另一个会话（会话数虚高）；
+// inj 一错，这条执行就关联不到那条注入（引用率与测量兑现全部错配）。
+{
+  const nastyArgs = { command: 'grep -n "session=evil turn=99 tool=fake inj=deadbeef" lib/index.js', cwd: 'C:/evil' }
+  const nastyText = 'session=evil turn=99 status=failed ok=false'
+  const line =
+    '2026-12-15T10:00:00.000Z execution session=s-real turn=3 step=7 callId=c1 ptcParent=- tool=bash inj=abc123 ' +
+    `args=${JSON.stringify(nastyArgs)} isError=false exit=0 cwd=${JSON.stringify('C:/real')} ` +
+    `status=confirmed rule=legacy-measurement confidence=high ok=true text=${JSON.stringify(nastyText)}`
+  const rec = parseLine(line)
+  check(
+    'execution：命令正文里的 session= / inj= / tool= 不覆盖行首字段',
+    rec.kind === 'execution' && rec.session === 's-real' && rec.inj === 'abc123' &&
+      rec.tool === 'bash' && rec.turn === 3 && rec.step === 7 && rec.callId === 'c1',
+    JSON.stringify({ session: rec.session, inj: rec.inj, tool: rec.tool, turn: rec.turn, step: rec.step })
+  )
+  check(
+    'execution：载荷本身仍按 JSON 边界完整解出（抹区间不伤取值）',
+    rec.args?.command === nastyArgs.command && rec.cwd === 'C:/real' && rec.text === nastyText,
+    JSON.stringify({ command: rec.args?.command?.slice(0, 30), cwd: rec.cwd, text: rec.text })
+  )
+  check(
+    'execution：载荷里的 status= / ok= 不覆盖行首判定',
+    rec.status === 'confirmed' && rec.ok === true && rec.confidence === 'high',
+    JSON.stringify({ status: rec.status, ok: rec.ok, confidence: rec.confidence })
+  )
+}
+
 // ── 3. 老日志没有 chars= 时按信号组合回退，且回退值与真实文案一致（不再有硬编码漂移）
 {
   const record = parseLine('2026-11-07T02:38:23.965Z inject session=s turn=1 step=2 signals=A+B files=1 worstEdits=3 worstErrors=2 searched=false')
@@ -405,8 +438,14 @@ function check(label, pass, detail) {
     '埋点：测量结果行写出 ok/exit/cleared（失败也是测量）',
     measured !== void 0 && measured.ok === false && measured.exit === 1 && measured.cleared >= 1 &&
       measured.inj === inject?.inj && measured.callId === 'c1' &&
-      measured.status === 'confirmed' && measured.rule === 'legacy-measurement',
-    measured ? `ok=${measured.ok} exit=${measured.exit} cleared=${measured.cleared} inj=${measured.inj} call=${measured.callId}` : 'no measure line'
+      // 0.4.5 之前这里断言的是 `legacy-measurement` —— 那不是「正确值」，是
+      // `call.rule` 从未被赋值时 `??` 兜底的结果（真机 179/179 条都是它）。
+      // 判据现在真的写下来了：`npm test` 命中命令白名单，就是 command-whitelist。
+      measured.status === 'confirmed' && measured.rule === 'command-whitelist' &&
+      measured.confidence === 'high',
+    measured
+      ? `ok=${measured.ok} exit=${measured.exit} cleared=${measured.cleared} inj=${measured.inj} call=${measured.callId} rule=${measured.rule}`
+      : 'no measure line'
   )
   check(
     '埋点：窗口内转向写出 change 行',
@@ -828,14 +867,19 @@ function check(label, pass, detail) {
 {
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
   // 页面里 `$('first').className` 有两处：`reported === 0` 的 muted 分支，
-  // 以及真正分档的那一行。必须取带三元式的那一行 —— 取第一处会把「空状态置灰」
+  // 以及真正分档的那一行。必须取带分档的那一行 —— 取第一处会把「空状态置灰」
   // 误判成「恒绿没修」，那是断言写错，不是页面错。
-  const line = html.split('\n').find((l) => l.includes("$('first').className") && l.includes('?')) ?? ''
-  const banded = /\?\s*'v good'\s*:\s*[^\n]*\?\s*'v warn'\s*:\s*'v bad'/.test(line)
+  //
+  // 0.4.6 起分档收进 `rateClass(rate, n, dir, good, warn)`（三张卡共用，
+  // 且小样本一律 muted），所以这里断言的是「调用了 rateClass 且方向/阈值齐全」，
+  // 不再要求页面上直接出现三元式 —— 判据从「源码形状」升级成「分档语义」，
+  // 真正的行为断言在第 22 节（打桩 DOM 真跑 render）。
+  const line = html.split('\n').find((l) => l.includes("$('first').className") && l.includes('rateClass')) ?? ''
+  const banded = /rateClass\(factRate,\s*reported,\s*'up',\s*0\.5,\s*0\.2\)/.test(line)
   check('首动作卡按比例分三档（good / warn / bad），不是恒绿', banded, line.trim().slice(0, 90))
 
   // 分档必须真的读比例，不能又变成另一个常量。
-  const usesRate = /factRate\s*>=/.test(line)
+  const usesRate = /rateClass\(factRate/.test(line)
   check('分档判据用的是比例本身（factRate），不是另一个常量', usesRate, line.trim().slice(0, 90))
 
   // `v bad` 必须真有样式规则，否则暗色/亮色下它只是一个没有颜色的类名。
@@ -1348,16 +1392,81 @@ function check(label, pass, detail) {
   )
 
   // 轮转：主文件被换掉（更短的新文件），缓存必须按新文件重来。
+  // 0.4.6 起归档也要补读回来（缺陷 I）：否则每 2 MiB 一次轮转就把面板统计清零，
+  // 而面板一句提示都没有 —— 看起来像插件坏了。旧断言「只读新文件」固化的正是这个错误行为。
   const rotFile = join(dir, 'c.log')
   writeFileSync(rotFile, injectLine('r1', quoted('1')) + injectLine('r2', quoted('2')) + injectLine('r3', quoted('3')), 'utf8')
-  readAggregate(rotFile, {})
+  const beforeRotate = readAggregate(rotFile, {})
   renameSync(rotFile, rotFile + '.1')
   writeFileSync(rotFile, injectLine('r9', quoted('9')), 'utf8')
-  const afterRotate = readAggregate(rotFile, {})
+  const afterRotate = readAggregate(rotFile, { logKeep: 2 })
   check(
-    'readAggregate: 轮转后主文件变小即重置，只读新文件',
-    afterRotate.log.lines === 1 && afterRotate.injects.total === 1 && afterRotate.recent.at(-1).inj === 'r9',
-    'lines=' + afterRotate.log.lines + ' inj=' + (afterRotate.recent.at(-1) || {}).inj
+    'readAggregate: 轮转后补读归档 .1，历史不丢（3 条旧 + 1 条新）',
+    afterRotate.log.lines === 4 &&
+      afterRotate.injects.total === 4 &&
+      afterRotate.recent.at(-1).inj === 'r9' &&
+      afterRotate.log.rotation.count === beforeRotate.log.rotation.count + 1 &&
+      afterRotate.log.rotation.archives.length === 1 &&
+      afterRotate.log.rotation.archives[0] === 1,
+    'lines=' + afterRotate.log.lines +
+      ' total=' + afterRotate.injects.total +
+      ' inj=' + (afterRotate.recent.at(-1) || {}).inj +
+      ' rot=' + JSON.stringify(afterRotate.log.rotation)
+  )
+  // 归档顺序：.{keep} 最老先读，主文件最后读 —— 计数对得上，recent 的末条必须是新的。
+  appendFileSync(rotFile, injectLine('r10', quoted('10')), 'utf8')
+  const afterAppend = readAggregate(rotFile, { logKeep: 2 })
+  check(
+    'readAggregate: 补读归档后增量仍然只读新增字节',
+    afterAppend.log.lines === 5 &&
+      afterAppend.recent.at(-1).inj === 'r10' &&
+      afterAppend.log.rotation.count === afterRotate.log.rotation.count,
+    'lines=' + afterAppend.log.lines + ' inj=' + (afterAppend.recent.at(-1) || {}).inj
+  )
+  // logKeep=0（面板拿不到配置）时退回老行为：只读新主文件，但 rotation 仍然报出来。
+  writeFileSync(rotFile, injectLine('r11', quoted('11')), 'utf8')
+  const noKeep = readAggregate(rotFile, {})
+  check(
+    'readAggregate: 无 logKeep 时不补读归档，但如实报出轮转次数',
+    noKeep.log.lines === 1 &&
+      noKeep.log.rotation.count === afterAppend.log.rotation.count + 1 &&
+      noKeep.log.rotation.archives.length === 0,
+    'lines=' + noKeep.log.lines + ' rot=' + JSON.stringify(noKeep.log.rotation)
+  )
+
+  // ── 缺陷 K（0.4.6）：**首次读**也必须补读归档。
+  //
+  // 0.4.6 的第一版只在「同一路径换了文件」时补，于是进程重启后的第一次请求
+  // 只读当前主文件。真机现场：主文件 242 行、`.1` 2 MiB（唯一的 apply 行和
+  // 全部历史注入都在里面）、`.2` 2 MiB —— 面板重启后显示「0 次注入 / 档位未知」，
+  // 而 rotation.count 是 0，页面连提示都没有。日志 2 MiB 一天转一次、插件热重载
+  // 比重启更频繁，所以「首次读」是**最常见**的读法，不是边缘情况。
+  //
+  // 用一个全新路径（缓存里没有它）造出「首次读」。
+  const rotBefore = noKeep.log.rotation.count
+  const freshFile = join(dir, 'fresh.log')
+  writeFileSync(freshFile + '.1', injectLine('f1', quoted('1')) + injectLine('f2', quoted('2')), 'utf8')
+  writeFileSync(freshFile, injectLine('f3', quoted('3')), 'utf8')
+  const firstRead = readAggregate(freshFile, { logKeep: 2 })
+  check(
+    'readAggregate: 首次读（进程重启）也补读归档，历史不丢',
+    firstRead.injects.total === 3 && firstRead.log.lines === 3 && firstRead.recent.at(-1).inj === 'f3',
+    'total=' + firstRead.injects.total + ' lines=' + firstRead.log.lines +
+      ' inj=' + (firstRead.recent.at(-1) || {}).inj
+  )
+  // `rotation.count` 是进程级累加器（前面几个用例已经把它推到 >0），所以只能断言
+  // 「首次读没有让它 +1」—— 首次读不是轮转。写死 ===0 会随前置用例漂移。
+  check(
+    'readAggregate: 首次读补读归档时不算轮转（count 不涨），但 backfilled 如实报出',
+    firstRead.log.rotation.count === rotBefore && firstRead.log.rotation.backfilled === 1,
+    'rot=' + JSON.stringify(firstRead.log.rotation) + ' before=' + rotBefore
+  )
+  // 反向：没有归档时不能谎报「补读过」。
+  const freshNoArchive = readAggregate(join(dir, 'plain.log'), { logKeep: 2 })
+  check(
+    'readAggregate: 没有归档时不谎报补读（backfilled=0）',
+    freshNoArchive.log.rotation.backfilled === 0 && freshNoArchive.log.rotation.archives.length === 0,
+    'rot=' + JSON.stringify(freshNoArchive.log.rotation)
   )
 
   rmSync(dir, { recursive: true, force: true })
@@ -1530,6 +1639,13 @@ function check(label, pass, detail) {
     '聚合：watch-abort 单独计数（不落进 degraded）',
     agg?.log?.watch?.aborts === 2 && agg?.log?.watch?.degraded === 0,
     JSON.stringify({ aborts: agg?.log?.watch?.aborts, degraded: agg?.log?.watch?.degraded })
+  )
+  // 0.4.6 缺陷 D：abort 必须同时以 `blindSteps` 出现在面板口径里 —— 否则
+  // 「17 步观测 / 131 步没看见」这种现场在页面上只剩前半句。
+  check(
+    '聚合：abort 同时作为 blindSteps 暴露（面板要能算出可见性比例）',
+    agg?.log?.watch?.blindSteps === 2,
+    'blindSteps=' + agg?.log?.watch?.blindSteps
   )
   check(
     '聚合：watch-gap 的 kept / skipped / runs 分别累加',
@@ -1734,6 +1850,381 @@ function check(label, pass, detail) {
   const anomaly = aggregate(parseLog(anomalyText), { logFile: '', exists: true, bytes: anomalyText.length })
   check('确认执行没有 measure 结算时明确暴露账本异常',
     anomaly.telemetryAnomaly === 1, `anomaly=${anomaly.telemetryAnomaly}`)
+}
+
+// ── 自述判定（0.4.5 · 仅本地开发）：模型自己回「这条提醒说对了没有」。
+//
+// 这条链要守的是**误报率不被稀释**：none（模型跳过要求）必须与 true 分开计，
+// 否则「沉默」会被算成「提醒对了」，误报率永远看起来很好。
+// 三个必测点：
+//   1) parseLine 能把 verdict / tries / note 解出来（note 里带空格与引号）；
+//   2) 聚合按 inj 去重，且 none 不落进 decided；
+//   3) 页面把「没自述不计入分母」这句话说出来 —— 否则分母口径对用户是隐形的。
+{
+  const line = '2026-12-13T04:00:00.000Z self session=s-9 turn=7 step=12 inj=i-77 after=A verdict=false tries=2 ' +
+    'note="已经跑过 npm run verify，是扫描没看见"'
+  const parsed = parseLine(line)
+  check('parseLine 认 self：verdict / tries / note 都解出来',
+    parsed.kind === 'self' && parsed.verdict === 'false' && parsed.tries === 2 &&
+      parsed.inj === 'i-77' && parsed.after === 'A' && parsed.note === '已经跑过 npm run verify，是扫描没看见',
+    JSON.stringify({ v: parsed.verdict, t: parsed.tries, note: parsed.note }))
+
+  const lines = [
+    '2026-12-13T04:00:00.000Z inject session=s-9 turn=7 step=10 signals=A inj=i-77 chars=1',
+    line,
+    // 同一条 inj 再来一行：日志拼接 / 轮转重叠时的形态，必须只认第一次。
+    '2026-12-13T04:00:01.000Z self session=s-9 turn=7 step=13 inj=i-77 after=A verdict=true tries=1 note=""',
+    // 第二条：模型跳过要求 → none。它必须单独计数，不进 decided。
+    '2026-12-13T04:00:02.000Z inject session=s-9 turn=7 step=20 signals=B inj=i-78 chars=1',
+    '2026-12-13T04:00:03.000Z self session=s-9 turn=7 step=21 inj=i-78 after=B verdict=none tries=2 note=""',
+    // 第三条：部分属实。
+    '2026-12-13T04:00:04.000Z inject session=s-9 turn=8 step=2 signals=A inj=i-79 chars=1',
+    '2026-12-13T04:00:05.000Z self session=s-9 turn=8 step=3 inj=i-79 after=A verdict=partial tries=1 note="数字对，但不是因为我的提示"'
+  ].join('\n')
+  const a = aggregate(parseLog(lines), { logFile: '', exists: true, bytes: lines.length })
+  const sr = a.selfReport
+  check('聚合：self 按 inj 去重，只认第一次判定',
+    sr.judged === 3 && sr.false === 1 && sr.partial === 1 && sr.true === 0 && sr.none === 1,
+    JSON.stringify(sr))
+  check('聚合：none 不进 decided 分母（沉默不是「提醒对了」）',
+    sr.decided === 2 && sr.falseRate === 0.5,
+    `decided=${sr.decided} falseRate=${sr.falseRate}`)
+  check('聚合：误报按信号分组（判据有问题时会集中在某条信号上）',
+    sr.falseByTag.length === 1 && sr.falseByTag[0].tag === 'A' && sr.falseByTag[0].count === 1,
+    JSON.stringify(sr.falseByTag))
+  check('聚合：只留误报 / 部分属实的理由样本，属实的不留',
+    sr.samples.length === 2 && sr.samples.every((s) => s.verdict !== 'true'),
+    JSON.stringify(sr.samples.map((s) => s.verdict)))
+  const row = a.recent.find((r) => r.inj === 'i-77')
+  check('聚合：自述判定回填到表格那一行',
+    row !== void 0 && row.selfVerdict === 'false', `selfVerdict=${row && row.selfVerdict}`)
+
+  // 反向：只有 none 时 falseRate 必须是 null 而不是 0。
+  // 0 会被画成「0% 误报」的绿卡 —— 而实际是「一条判定都没有」。
+  const onlyNone = aggregate(parseLog([
+    '2026-12-13T05:00:00.000Z inject session=s-8 turn=1 step=1 signals=A inj=j-1 chars=1',
+    '2026-12-13T05:00:01.000Z self session=s-8 turn=1 step=2 inj=j-1 after=A verdict=none tries=2 note=""'
+  ].join('\n')), { logFile: '', exists: true, bytes: 100 })
+  check('反向：全是 none 时 falseRate 为 null（不能画成 0% 误报）',
+    onlyNone.selfReport.decided === 0 && onlyNone.selfReport.falseRate === null,
+    `decided=${onlyNone.selfReport.decided} rate=${onlyNone.selfReport.falseRate}`)
+
+  const page = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
+  check('页面明说「没自述不计入分母」',
+    page.includes('不计入分母'), 'found=' + page.includes('不计入分母'))
+  check('页面有自述卡且文案指向误报率',
+    page.includes('id="self"') && page.includes('这条提醒错了'),
+    'id=' + page.includes('id="self"'))
+  // 误报率本身不告诉人「判据错在哪」，模型自己写的理由才是证据。
+  // API 早就在算 samples，页面过去一个字都不画 —— 那等于把最有用的证据留在 JSON 里。
+  check('页面渲染自述样本容器（否则 API 的 samples 永远没人看）',
+    page.includes('id="self-samples"') && page.includes('sr.samples'),
+    'box=' + page.includes('id="self-samples"') + ' uses=' + page.includes('sr.samples'))
+  // 样本正文是模型输出（用户可控文本），必须走 textContent。
+  // 这条断言盯的是「有人图省事改成 innerHTML 拼字符串」——面板是内联脚本，
+  // 一旦拼 HTML 就等于让模型输出在同源页面上执行。
+  const sampleBlock = page.slice(page.indexOf("var box = $('self-samples')"), page.indexOf("if (reported === 0)"))
+  check('自述样本用 textContent 填入，不拼 innerHTML（模型输出不可信）',
+    sampleBlock.length > 0 &&
+      sampleBlock.includes('textContent') &&
+      !sampleBlock.includes('innerHTML') &&
+      !sampleBlock.includes('insertAdjacentHTML'),
+    `len=${sampleBlock.length} innerHTML=${sampleBlock.includes('innerHTML')}`)
+  check('自述样本对「判了误报但没写理由」有显式文案（空白会被读成没判定）',
+    page.includes('只给了判定，没写理由'), 'found=' + page.includes('只给了判定，没写理由'))
+}
+
+// ── 21. 重置（0.4.5 · 仅本地开发）：reset 行是世代边界，不是删除
+//
+// 设计约束必须由测试守住：
+//   · 旧行仍在文件里（不截断），所以「重置」只能是读端口径，不能是写端破坏；
+//   · `discarded` 必须如实报出被排除的行数，否则「3 次触发」与日志里 900 行 inject
+//     对不上，读的人会以为面板漏读；
+//   · 增量读（readAggregate）与全量读（aggregate）必须同一口径 —— 它们读同一个文件，
+//     口径分叉就等于同一个问题有两个答案；
+//   · `apply` / `lastApply` 不能被重置清掉：阈值是「这次加载的配置」，不是统计窗口。
+{
+  const lines = [
+    '2026-12-13T05:00:00.000Z apply pid=1 logFile=/tmp/r.log A=3 B=2 C=3 budget=3 window=6 panel=true F=4/3 O=3 P=2 M=2/1 logMax=100 logKeep=3',
+    '2026-12-13T05:00:01.000Z inject session=s-old turn=1 step=1 signals=A inj=old1 chars=100 tokens=100 blind=3',
+    '2026-12-13T05:00:02.000Z inject session=s-old turn=1 step=2 signals=A inj=old2 chars=100 tokens=100 blind=3',
+    '2026-12-13T05:00:03.000Z reset by=panel',
+    '2026-12-13T05:00:04.000Z inject session=s-new turn=1 step=1 signals=C inj=new1 chars=50 tokens=50 blind=1'
+  ]
+  const r = aggregate(parseLog(lines.join('\n')), { logFile: '/tmp/r.log', exists: true, bytes: 999 })
+  check('重置：只数 reset 之后的记录',
+    r.injects.total === 1 && r.injects.sessions === 1 && r.log.lines === 1,
+    `injects=${r.injects.total} sessions=${r.injects.sessions} lines=${r.log.lines}`)
+  check('重置：会话集合也从零开始（不残留旧会话）',
+    r.injects.bySignal.A === 0 && r.injects.bySignal.C === 1,
+    JSON.stringify(r.injects.bySignal))
+  check('重置：如实报出被排除的行数与时间',
+    r.log.reset.count === 1 && r.log.reset.discarded === 3 && r.log.reset.at === '2026-12-13T05:00:03.000Z',
+    JSON.stringify(r.log.reset))
+  check('重置：阈值不被重置清掉（apply 是配置，不是统计）',
+    r.thresholds.A === 3 && r.thresholds.B === 2 && r.budget === 3,
+    `A=${r.thresholds.A} B=${r.thresholds.B} budget=${r.budget}`)
+
+  // reset 行本身不进 total：它是边界，不是观测。否则重置后第一眼是「读到 1 行」，
+  // 而那一行什么都没记 —— 面板会显示一个自己造成的空记录。
+  const onlyReset = aggregate(parseLog(['2026-12-13T05:00:03.000Z reset by=panel'].join('\n')), {
+    logFile: '/tmp/r.log', exists: true, bytes: 10
+  })
+  check('重置：reset 行自身不计入行数',
+    onlyReset.log.lines === 0 && onlyReset.log.reset.count === 1 && onlyReset.log.reset.discarded === 0,
+    `lines=${onlyReset.log.lines} reset=${JSON.stringify(onlyReset.log.reset)}`)
+
+  // 多次重置：discarded 累加，起点取最后一次。
+  const twice = aggregate(parseLog([
+    '2026-12-13T05:00:01.000Z inject session=s1 turn=1 step=1 signals=A inj=a1 chars=10 tokens=10',
+    '2026-12-13T05:00:02.000Z reset by=panel',
+    '2026-12-13T05:00:03.000Z inject session=s2 turn=1 step=1 signals=A inj=a2 chars=10 tokens=10',
+    '2026-12-13T05:00:04.000Z reset by=panel',
+    '2026-12-13T05:00:05.000Z inject session=s3 turn=1 step=1 signals=A inj=a3 chars=10 tokens=10'
+  ].join('\n')), { logFile: '', exists: true, bytes: 10 })
+  check('重置：多次重置累加 discarded，只数最后一次之后的记录',
+    twice.log.reset.count === 2 && twice.injects.total === 1 && twice.log.reset.discarded === 2,
+    `count=${twice.log.reset.count} injects=${twice.injects.total} discarded=${twice.log.reset.discarded}`)
+
+  // 增量读与全量读同一口径：同一份内容走 readAggregate 必须与 aggregate 相等。
+  // 这是本节最重要的一条 —— 面板走增量、测试与 judge-health 走全量。
+  const dir = join(tmpdir(), 'better-debug-reset-' + process.pid + '-' + Date.now())
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'r.log')
+  writeFileSync(file, lines.join('\n') + '\n', 'utf8')
+  const inc = readAggregate(file, { thresholds: { A: 3 } })
+  check('重置：增量读（readAggregate）与全量读（aggregate）口径一致',
+    inc.injects.total === r.injects.total &&
+      inc.log.lines === r.log.lines &&
+      inc.log.reset.count === r.log.reset.count &&
+      inc.log.reset.discarded === r.log.reset.discarded,
+    `inc=${inc.injects.total}/${inc.log.lines}/${inc.log.reset.count} full=${r.injects.total}/${r.log.lines}/${r.log.reset.count}`)
+  // 追加一条 reset 之后再增量读：边界必须被增量路径认出来。
+  appendFileSync(file, '2026-12-13T05:00:09.000Z reset by=panel\n', 'utf8')
+  const inc2 = readAggregate(file, { thresholds: { A: 3 } })
+  check('重置：增量追加的 reset 行也被认出来（不必整份重读）',
+    inc2.log.reset.count === 2 && inc2.injects.total === 0 && inc2.log.lines === 0,
+    `count=${inc2.log.reset.count} injects=${inc2.injects.total} lines=${inc2.log.lines}`)
+  rmSync(dir, { recursive: true, force: true })
+
+  // POST /better-debug/reset 真跑一次：写一行标记、回新数字、GET 拒绝。
+  {
+    const dir2 = join(tmpdir(), 'better-debug-reset-api-' + process.pid + '-' + Date.now())
+    mkdirSync(dir2, { recursive: true })
+    const file2 = join(dir2, 'r.log')
+    writeFileSync(file2, [
+      '2026-12-13T06:00:00.000Z apply pid=7 logFile=' + file2 + ' A=3 B=2 C=3 budget=3 window=6 panel=true',
+      '2026-12-13T06:00:01.000Z inject session=s-a turn=1 step=1 signals=A inj=x1 chars=10 tokens=10'
+    ].join('\n') + '\n', 'utf8')
+
+    const routes2 = []
+    const ctx2 = {
+      webServer: {
+        prefixes: new Map(),
+        register(route) { routes2.push(route); return () => {} }
+      },
+      effect(run) { run() }
+    }
+    registerPanel(ctx2, () => ({ logFile: file2 }))
+    const handler = routes2[routes2.length - 1].handler
+    const call2 = async (path, method = 'GET') => {
+      const out = { status: 0, headers: {}, body: '' }
+      const res = {
+        writeHead(status, headers) { out.status = status; out.headers = headers ?? {} },
+        end(body) { out.body = String(body ?? '') }
+      }
+      // 空 body 的异步可迭代：Node 的 IncomingMessage 就是这么被消费的。
+      const req = { url: path, method, async *[Symbol.asyncIterator]() {} }
+      await handler(req, res)
+      return out
+    }
+
+    const before = await call2('/better-debug/api')
+    const beforeJson = JSON.parse(before.body)
+    const post = await call2('/better-debug/reset', 'POST')
+    let postJson
+    try { postJson = JSON.parse(post.body) } catch { postJson = void 0 }
+    check('重置路由：POST 之后统计归零，且响应里就是重置后的数字（不必等轮询）',
+      post.status === 200 && postJson?.injects?.total === 0 && postJson?.log?.reset?.count === 1 &&
+        beforeJson.injects.total === 1,
+      `before=${beforeJson.injects.total} after=${postJson?.injects?.total} reset=${JSON.stringify(postJson?.log?.reset)}`)
+    check('重置路由：标记行真的写进了日志（不是只改了内存）',
+      readFileSync(file2, 'utf8').includes(' reset by=panel'),
+      'has=' + readFileSync(file2, 'utf8').includes(' reset by=panel'))
+    check('重置路由：旧记录仍在文件里（重置不是删除）',
+      readFileSync(file2, 'utf8').includes('inj=x1'),
+      'kept=' + readFileSync(file2, 'utf8').includes('inj=x1'))
+
+    const get = await call2('/better-debug/reset', 'GET')
+    check('重置路由：GET 被拒（<img src> 不能顺手把计数清零）',
+      get.status === 405 && get.body.includes('method-not-allowed'), 'status=' + get.status)
+
+    const disabled = { logFile: '' }
+    const routes3 = []
+    registerPanel({
+      webServer: { prefixes: new Map(), register(r) { routes3.push(r); return () => {} } },
+      effect(run) { run() }
+    }, () => disabled)
+    const out3 = { status: 0, body: '' }
+    await routes3[routes3.length - 1].handler(
+      { url: '/better-debug/reset', method: 'POST', async *[Symbol.asyncIterator]() {} },
+      { writeHead(s) { out3.status = s }, end(b) { out3.body = String(b ?? '') } }
+    )
+    check('重置路由：logFile 为空时明确拒绝（不能假装成功）',
+      out3.status === 409 && out3.body.includes('log-disabled'), 'status=' + out3.status)
+    rmSync(dir2, { recursive: true, force: true })
+  }
+
+  // 页面：按钮、确认文案、以及「不删日志」的承诺都必须在。
+  const page = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
+  check('重置：页面有按钮且指向 POST 路由',
+    page.includes('id="reset"') && page.includes("'/better-debug/reset'") && page.includes("method: 'POST'"),
+    'button=' + page.includes('id="reset"'))
+  check('重置：页面明说不删日志（否则会被读成「删证据」）',
+    page.includes('不删日志') || page.includes('不会被删除或截断'),
+    'found=' + (page.includes('不删日志') || page.includes('不会被删除或截断')))
+  // 轮转提示（缺陷 I）：补读归档这件事必须写在页面上，且要区分「补回来了」与
+  // 「超出 logKeep 已经丢了」—— 只说前者就是另一种谎报。
+  check('轮转：页面报出轮转次数与补读归档，且区分「已丢弃」',
+    page.includes('lg.rotation') &&
+      page.includes('补读回来') &&
+      page.includes('超出 logKeep 的部分已丢弃'),
+    'rot=' + page.includes('lg.rotation') +
+      ' replay=' + page.includes('补读回来') +
+      ' lost=' + page.includes('超出 logKeep 的部分已丢弃'))
+}
+
+// ── 22. 页面渲染的比率分档：小样本不许分颜色（0.4.6 缺陷 E / D / J）
+//
+// 静态字符串检查拦不住这类缺陷：三张卡都「有」色档代码，问题在**判据**。
+// 所以这里把 web/index.html 的脚本真跑一遍（打桩 DOM），喂小样本与大样本，
+// 断言 className 与文案。这是唯一能在 CI 里跑、又不装浏览器的办法。
+{
+  const page = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
+  const blocks = page.match(/<script>([\s\S]*?)<\/script>/g) || []
+  const source = blocks.length >= 2 ? blocks[1].replace(/<\/?script>/g, '') : ''
+  // 把 render 暴露出来（脚本原本是 IIFE，render 不外泄）。
+  const hooked = source.replace('  load()\n', '  window.__render = render\n  load()\n')
+
+  function makeDom() {
+    const nodes = new Map()
+    const make = () => ({
+      textContent: '', className: '', hidden: false, disabled: false, innerHTML: '',
+      style: {}, appendChild() {}, addEventListener() {}, setAttribute() {},
+      getAttribute() { return null }, querySelectorAll() { return [] }
+    })
+    const document = {
+      getElementById(id) {
+        if (!nodes.has(id)) nodes.set(id, make())
+        return nodes.get(id)
+      },
+      createElement: make,
+      addEventListener() {},
+      querySelectorAll() { return [] },
+      hidden: false
+    }
+    return { nodes, document }
+  }
+
+  function runRender(payload) {
+    const { nodes, document } = makeDom()
+    const window = { addEventListener() {}, location: { search: '' }, confirm: () => false }
+    const run = new Function('document', 'window', 'fetch', 'setInterval', hooked)
+    run(document, window, () => Promise.reject(new Error('offline')), () => 0)
+    window.__render(payload)
+    return nodes
+  }
+
+  const base = (over = {}) => ({
+    injects: { total: 3, sessions: 1, turns: 1, chars: 10, tokens: 10, bySignal: {}, byTag: { C: 3 } },
+    firstAction: { reported: 1, silent: 0, byClass: { edit: 1 } },
+    turned: { observed: 1, total: 1, rate: 0, byClass: {}, medianSteps: 1 },
+    measures: { total: 0, ok: 0, failed: 0, cleared: 0, candidate: 0, unknown: 0 },
+    citation: { judged: 1, quoted: 0, rate: 0, hits: 0, grams: 10, ratio: 0 },
+    selfReport: { judged: 1, true: 0, partial: 0, false: 0, none: 1, decided: 1, falseRate: 0, triesMax: 1, falseByTag: [], samples: [] },
+    log: {
+      file: 'x', exists: true, bytes: 1, lines: 1,
+      reset: { count: 0, at: null, discarded: 0 },
+      rotation: { count: 0, at: null, archives: [], replayed: 0 },
+      watch: { writes: 0, steps: 0, blindSteps: 0, degraded: 0, degradedReason: '', aborts: 0, slows: 0, slowMax: 0, gapRuns: 0, gapKept: 0, gapSkipped: 0, removed: 0, removedSteps: 0 },
+      current: { disabled: 0, skillFailed: 0, panelFailed: 0, since: null, pid: 0, markers: 0 },
+      testSessions: []
+    },
+    futile: { total: 0, bySession: {}, lastCount: 0 },
+    applied: { count: 0, lastAt: null, pid: 0 },
+    thresholds: { A: 4, B: 2, C: 4 }, budget: 3, window: 6,
+    advanced: { family: 0, oscillation: 0, patchChain: 0, meta: 0 },
+    recent: [],
+    ...over
+  })
+
+  const small = runRender(base())
+  check(
+    '页面分档：1 条样本时三张比率卡都不上色（muted，不用单样本背书）',
+    small.get('cite').className === 'v muted' &&
+      small.get('self').className === 'v muted' &&
+      small.get('first').className === 'v muted',
+    'cite=' + small.get('cite').className + ' self=' + small.get('self').className +
+      ' first=' + small.get('first').className
+  )
+  check(
+    '页面分档：样本不足时文案明说「比例还不稳定」',
+    /比例还不稳定/.test(small.get('cite-note').textContent) &&
+      /比例还不稳定/.test(small.get('first-note').textContent),
+    'cite=' + small.get('cite-note').textContent.slice(-40)
+  )
+
+  const big = runRender(base({
+    injects: { total: 10, sessions: 1, turns: 1, chars: 10, tokens: 10, bySignal: {}, byTag: { C: 10 } },
+    firstAction: { reported: 10, silent: 0, byClass: { edit: 10 } },
+    citation: { judged: 10, quoted: 0, rate: 0, hits: 0, grams: 100, ratio: 0 },
+    selfReport: { judged: 10, true: 3, partial: 1, false: 2, none: 4, decided: 6, falseRate: 2 / 6, triesMax: 1, falseByTag: [], samples: [] }
+  }))
+  check(
+    '页面分档：样本够且比率差 → 引用卡必须变红（以前只有 good/warn，0% 是黄的）',
+    big.get('cite').className === 'v bad',
+    'cite=' + big.get('cite').className
+  )
+  check(
+    '页面分档：误报率 33% → 自述卡红；首动作 0% → 首动作卡红',
+    big.get('self').className === 'v bad' && big.get('first').className === 'v bad',
+    'self=' + big.get('self').className + ' first=' + big.get('first').className
+  )
+
+  // 缺陷 D / J：可见性必须按「尝试步数」说，不能只说扫到结果的那部分。
+  const blind = runRender(base({
+    log: {
+      ...base().log,
+      watch: { writes: 17, steps: 17, blindSteps: 131, degraded: 0, degradedReason: '', aborts: 131, slows: 0, slowMax: 0, gapRuns: 0, gapKept: 0, gapSkipped: 0, removed: 0, removedSteps: 0 }
+    }
+  }))
+  const note = blind.get('suppressed-note').textContent
+  check(
+    '页面可见性：报出「148 步里 17 步扫到结果」而不是只说 17 步（真机 131/148 现场）',
+    /148 步里有 17 步扫到结果/.test(note) && /131 步（89%）/.test(note),
+    note.slice(0, 200)
+  )
+  check(
+    '页面可见性：砍断多于扫到时明说「常态失明」而不是「下一步会重试」',
+    // 注意：文案里本来就写着「不是偶发抖动」，所以负向断言不能查 `偶发抖动`
+    // （那会把正确的句子判红）。查的是它的归属句「属于偶发抖动」不出现。
+    /常态失明/.test(note) && !/属于偶发抖动/.test(note),
+    note.slice(0, 260)
+  )
+
+  // 反向：砍断只占少数时才说偶发。
+  const minor = runRender(base({
+    log: {
+      ...base().log,
+      watch: { writes: 40, steps: 40, blindSteps: 2, degraded: 0, degradedReason: '', aborts: 2, slows: 0, slowMax: 0, gapRuns: 0, gapKept: 0, gapSkipped: 0, removed: 0, removedSteps: 0 }
+    }
+  }))
+  const minorNote = minor.get('suppressed-note').textContent
+  check(
+    '页面可见性：砍断占少数时说偶发抖动（不把 2/42 说成常态失明）',
+    /属于偶发抖动/.test(minorNote) && !/常态失明/.test(minorNote),
+    minorNote.slice(0, 220)
+  )
 }
 
 const failed = results.filter((r) => !r.pass)

@@ -264,16 +264,51 @@
   .foot b { color: var(--fg-dim); font-weight: 600; }
   .foot code { font-family: var(--mono); font-size: 11px; }
   .empty { color: var(--fg-faint); font-size: 12px; padding: 14px 2px; }
+
+  /* 自述样本：每条一行「信号 + 判定 + 原话」。原话是用户可控文本（模型的输出），
+     只能走 textContent，绝不能拼进 innerHTML —— 面板是内联脚本，一旦拼 HTML
+     就等于让模型输出在同源页面上执行。 */
+  .samples { display: flex; flex-direction: column; gap: 8px; }
+  .sample {
+    border: 1px solid var(--card-border); border-radius: 8px;
+    background: var(--card); padding: 9px 11px; font-size: 12px; line-height: 1.55;
+  }
+  .sample .head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .sample .note { color: var(--fg-dim); white-space: pre-wrap; word-break: break-word; }
+  .sample .note.blank { color: var(--fg-faint); font-style: italic; }
+  .sample .meta { color: var(--fg-faint); font-family: var(--mono); font-size: 10.5px; }
   .err {
     border: 1px solid var(--err-border); background: var(--err-bg);
     color: var(--err-fg); padding: 10px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 14px;
   }
   .err code { font-family: var(--mono); }
+
+  /* 重置条：它**不是**只读操作，所以要视觉上跟只读的说明分开，
+     并且把「旧记录还在文件里」写在按钮旁边 —— 否则「重置」会被读成「删掉」。 */
+  .reset-bar {
+    display: flex; align-items: center; gap: 10px;
+    margin: 0 0 14px; padding: 8px 10px;
+    border: 1px solid var(--card-border); border-radius: 8px; background: var(--card);
+  }
+  .reset-bar button {
+    font: inherit; font-size: 12px; padding: 4px 12px;
+    color: var(--fg); background: transparent;
+    border: 1px solid var(--card-border); border-radius: 6px; cursor: pointer;
+  }
+  .reset-bar button:hover { border-color: var(--fg-dim); }
+  .reset-bar button:disabled { color: var(--fg-faint); cursor: default; }
+  .reset-note { color: var(--fg-faint); font-size: 11.5px; line-height: 1.5; }
+  .reset-note code { font-family: var(--mono); font-size: 11px; }
 </style>
 </head>
 <body>
   <h1>better-debug 观测面板</h1>
   <p class="sub">数据源：<code id="logfile">…</code> · 只读，不改插件行为</p>
+
+  <div class="reset-bar">
+    <button id="reset" type="button">重置计数</button>
+    <span class="reset-note" id="reset-note">—</span>
+  </div>
 
   <div id="error" class="err" hidden></div>
 
@@ -292,6 +327,11 @@
       <div class="k">模型真的引用了那条观察</div>
       <div class="v" id="cite">—</div>
       <div class="n" id="cite-note">—</div>
+    </div>
+    <div class="card">
+      <div class="k">模型自己判：这条提醒错了</div>
+      <div class="v" id="self">—</div>
+      <div class="n" id="self-note">—</div>
     </div>
     <div class="card">
       <div class="k">提示后首个动作</div>
@@ -327,6 +367,12 @@
     <p class="hint">在注入后固定步数窗口内看。中位步数只从这些「真转向」里算。</p>
     <div class="bars" id="turn-bars"></div>
     <p class="hint" id="turn-note"></p>
+  </div>
+
+  <div class="section">
+    <h2>模型自述：它说哪条提醒错了</h2>
+    <p class="hint">只在模型自己写了判定标记（<code>[判定=误报]</code> 等）时才有内容 —— 沉默不算「提醒对了」。这里逐条列出它判成误报或部分属实时的原话，因为「误报率 30%」本身不能告诉你判据错在哪，这几句话能。</p>
+    <div id="self-samples" class="samples"><span class="empty">暂无样本</span></div>
   </div>
 
   <div class="section">
@@ -376,6 +422,29 @@
   function shortSession(id) {
     if (!id) return '—'
     return id.length > 16 ? id.slice(0, 12) + '…' : id
+  }
+
+  // 比率卡的分档（0.4.6 缺陷 E）。
+  //
+  // 三张卡（引用 / 自述误报 / 首动作）都在报「比例」，而比例在小样本上没有意义：
+  // 1 条里 0 次引用 = 0%，画成红色等于宣布「这个插件没用」，而它只说明
+  // 一次观察还没结算完。反过来 1/1 = 100% 画绿也一样假。
+  //
+  // 门槛用**分母**（可判定条数），不是注入总数 —— 分母才是那个比例的样本量。
+  // 低于门槛一律 muted 并在文案里明说「样本太少」，不画颜色：宁可什么都不说，
+  // 也不要用一个 1 样本的百分比替一次实验背书。
+  //
+  // `dir` 决定方向：'up' = 越大越好（引用率、首动作），'down' = 越小越好（误报率）。
+  // 阈值与三张卡原有的量级一致（0.2 / 0.3 / 0.5），只补齐缺失的档位。
+  var MIN_RATE_SAMPLE = 5
+  function rateClass(rate, n, dir, good, warn) {
+    if (!(n >= MIN_RATE_SAMPLE)) return 'v muted'
+    var r = rate || 0
+    if (dir === 'down') return r >= warn ? 'v bad' : r >= good ? 'v warn' : 'v good'
+    return r >= good ? 'v good' : r >= warn ? 'v warn' : 'v bad'
+  }
+  function smallSample(n) {
+    return n < MIN_RATE_SAMPLE
   }
 
   function bar(label, value, total, cls) {
@@ -451,6 +520,36 @@
     $('boot-note').textContent = boot.length > 0
       ? '本次加载：' + boot.join(' · ')
       : '还没有读到任何 apply 行，档位与进程信息未知（可能日志被截断）'
+    // 重置条：说明「已重置过几次、排除了多少行」，并解释按钮不会删数据。
+    // 这一句必须一直在（包括没重置过时），否则用户第一次点按钮前不知道会发生什么。
+    var rs = lg.reset || {}
+    var resetBits = []
+    if (rs.count > 0) {
+      resetBits.push('已重置 ' + fmt(rs.count) + ' 次' +
+        (rs.at ? '（最近 ' + new Date(rs.at).toLocaleString() + '）' : '') +
+        '，重置前的 ' + fmt(rs.discarded) + ' 行已不计入上面的数字，但仍留在日志文件里')
+    } else {
+      resetBits.push('重置只追加一行标记，不删日志：上面的数字会归零，旧记录仍在文件里可查')
+    }
+    // 轮转（0.4.6）：日志到 2 MiB 会被换走一份。过去换走就丢，统计清零且不吭声，
+    // 看起来像插件坏了。现在补读归档，但「补读了几份」必须说出来 ——
+    // 归档被 logKeep 丢掉的那部分是真丢了，不说明就成了另一种谎报。
+    var rot = lg.rotation || {}
+    // 进程重启后的首次读也会补归档（缺陷 K）：那不算「轮转过」，但同样是
+    // 「上面的数字不只来自主文件」，必须分开说，否则读者会以为主文件里就这些记录。
+    if (rot.count > 0) {
+      var rep = (rot.archives || []).length
+      resetBits.push(rep > 0
+        ? '日志轮转过 ' + fmt(rot.count) + ' 次，已把 ' + fmt(rep) + ' 份归档（' +
+          (rot.archives || []).map(function (n) { return '.' + n }).join(' / ') + '）补读回来，上面的数字包含它们'
+        : '日志轮转过 ' + fmt(rot.count) + ' 次，但没读到归档（超出 logKeep 的部分已丢弃），上面的数字只含当前主文件')
+    } else if (rot.backfilled > 0) {
+      resetBits.push('本次启动时补读了 ' + fmt(rot.backfilled) + ' 份归档（' +
+        (rot.archives || []).map(function (n) { return '.' + n }).join(' / ') +
+        '）：上面的数字包含轮转前的历史，不只来自当前主文件')
+    }
+    $('reset-note').textContent = resetBits.join('；')
+    $('reset').disabled = !lg.file
     var watch = lg.watch || null
     var watchNote = ''
     if (watch && watch.degraded > 0) {
@@ -458,13 +557,29 @@
       // 不说出来，这份面板就会替一次失明背书（0.4.0 事故的直接形态）。
       watchNote = ' ⚠ 观测面已降级（' + (watch.degradedReason || '原因未知') + '，' + fmt(watch.degraded) +
         ' 次）：此后的写入没有被观测到，「没有触发」不代表没改过文件。'
-    } else if (watch && watch.steps > 0) {
-      watchNote = ' 观测面：' + fmt(watch.steps) + ' 步里看到 ' + fmt(watch.writes) + ' 次工作区写入（按字节指纹，与工具无关）。'
+    } else if (watch && (watch.steps > 0 || watch.blindSteps > 0)) {
+      // 可见性必须按「扫到结果 / 尝试过」两个数一起说（0.4.6 缺陷 D）。
+      // 只报「17 步里看见 17 次」是最坏的谎报形态：真机现场 148 步里 131 步被
+      // 预算砍断，那句话读起来像一切正常，实际可见性只剩 11%。
+      var tried = (watch.steps || 0) + (watch.blindSteps || 0)
+      if (watch.blindSteps > 0) {
+        watchNote = ' 观测面：' + fmt(tried) + ' 步里有 ' + fmt(watch.steps) + ' 步扫到结果，' +
+          '看到 ' + fmt(watch.writes) + ' 次工作区写入；另有 ' + fmt(watch.blindSteps) +
+          ' 步（' + Math.round((watch.blindSteps / tried) * 100) + '%）扫描被预算砍断、结果丢弃。'
+      } else {
+        watchNote = ' 观测面：' + fmt(watch.steps) + ' 步里看到 ' + fmt(watch.writes) + ' 次工作区写入（按字节指纹，与工具无关）。'
+      }
     }
     // 时间性失明（预算砍断、结果丢弃、下一步重试）与结构性降级必须分开说：
     // 前者会自愈，后者不会。合成一句「偶发慢盘 → 此后不再观测」是谎报。
-    if (watch && watch.aborts > 0) {
-      watchNote += ' 另有 ' + fmt(watch.aborts) + ' 步扫描被预算砍断、结果丢弃（下一步会重试，不影响后续观测）。'
+    // 但「会自愈」也不能无条件说 —— 只在 abort 占少数时才是偶发（缺陷 J）：
+    // 131/148 是常态失明，说成「下一步会重试」等于替一次失明背书。
+    if (watch && watch.blindSteps > 0 && (watch.steps || 0) === 0) {
+      watchNote += ' ⚠ 这一步起就一直没扫到结果：观测面实际上已经失效，只是还没到降级阈值。'
+    } else if (watch && watch.blindSteps > 0 && watch.blindSteps > (watch.steps || 0)) {
+      watchNote += ' ⚠ 被砍断的步数多于扫到结果的步数：这是常态失明，不是偶发抖动 —— 调大 watchBudgetMs 或把生成物目录加进 excludePaths。'
+    } else if (watch && watch.blindSteps > 0) {
+      watchNote += ' 被砍断的那几步下一步会重试，属于偶发抖动。'
     }
     // 超预算但结果完整：这一步**照常观测了**，只是花了多久。与 aborts 必须分开说，
     // 否则「看见了但慢」会被读成「没看见」。句子要自足 —— 上面两个分支都可能没走到
@@ -474,8 +589,14 @@
         fmt(watch.slowMax) + ' ms），已照常计入观测。'
     }
     // turn 间隙的收成：kept 是被这个窗口抓住的「intent 看不见」的写入
-    // （heredoc / sed -i / Set-Content）。长期为 0 说明基线没跨 turn 保留 —— 那正是丢窗口的形态。
-    if (watch && watch.gapRuns > 0) {
+    // （heredoc / sed -i / Set-Content）。
+    //
+    // 只有**真有收成或真跳过**时才说（0.4.6 缺陷 G）。真机取证：两条 gap 行都是
+    // `seen=0 skipped=0 kept=0` —— 因为 L1 的每步 diff 本来就看得见 heredoc 写入，
+    // turn 间隙里只剩模型思考时间，不会有文件变化。旧文案照样报「跨轮间隙 2 次：
+    // 补记 0 处非工具写入，跳过 0 处已记账的」，读者会以为有一条通道在干活，
+    // 实际是它在报「什么也没发生」。数字为 0 的行不渲染，比渲染成 0 更诚实。
+    if (watch && (watch.gapKept > 0 || watch.gapSkipped > 0)) {
       watchNote += ' 跨轮间隙 ' + fmt(watch.gapRuns) + ' 次：补记 ' + fmt(watch.gapKept) +
         ' 处非工具写入，跳过 ' + fmt(watch.gapSkipped) + ' 处已记账的。'
     }
@@ -521,10 +642,91 @@
         : '还没有注入，无从判断'
     } else {
       $('cite').textContent = pct(cite.rate || 0)
-      $('cite').className = (cite.rate || 0) >= 0.2 ? 'v good' : 'v warn'
+      // 以前这里只有 good / warn 两档，没有 bad —— 引用率 0% 与 15% 长得一样。
+      // 补齐方向档，并在样本不足时一律 muted（缺陷 E）。
+      $('cite').className = rateClass(cite.rate, judged, 'up', 0.2, 0.1)
       $('cite-note').textContent =
         cite.quoted + '/' + judged + ' 条注入的观察被模型自己复述过（独有片段平均命中 ' +
-        pct(cite.ratio || 0) + '：' + cite.hits + '/' + cite.grams + ' 个 8-gram）'
+        pct(cite.ratio || 0) + '：' + cite.hits + '/' + cite.grams + ' 个 8-gram）' +
+        (smallSample(judged) ? ' · 样本只有 ' + judged + ' 条，比例还不稳定（≥' + MIN_RATE_SAMPLE + ' 条才分档）' : '')
+    }
+
+    // 模型自己说「这条提醒说对了没有」（0.4.5 · 仅本地开发）。
+    //
+    // 这张卡是面板上**唯一**能算误报率的地方，和上面那张「引用」必须分开摆：
+    //   · 引用 = 机器判「有没有复述那条观察」。判「没引用」时分不清「没读到」
+    //     与「读到了但用自己的话说了」，所以它永远不能用来算误报。
+    //   · 自述 = 模型自己写的判定。只有它能说「这条提醒本身是错的」。
+    // 分母用 decided（回了判定的条数），不是注入总数：沉默不是「提醒对了」，
+    // 把 none 算进分母会让误报率系统性偏低，那正是这张卡唯一要守住的东西。
+    var sr = d.selfReport || {}
+    var sdec = sr.decided || 0
+    if (sdec === 0) {
+      $('self').textContent = '—'
+      $('self').className = 'v muted'
+      $('self-note').textContent = (sr.judged || 0) > 0
+        ? '已判定 ' + sr.judged + ' 条，但全部是「没回自述」（' + (sr.none || 0) + ' 条）：模型跳过了要求，无从算误报'
+        : '还没有模型自述（0.4.5 起才有 self 行；老日志里没有）'
+    } else {
+      var frate = sr.falseRate
+      $('self').textContent = pct(frate || 0)
+      // 阈值反着来：这张卡越小越好。≥30% 红（判据本身有问题），
+      // ≥10% 黄（需要看样本），否则绿。样本不足一律 muted（缺陷 E）。
+      $('self').className = rateClass(frate, sdec, 'down', 0.1, 0.3)
+      var parts = []
+      parts.push('误报 ' + (sr.false || 0) + ' · 部分属实 ' + (sr.partial || 0) + ' · 属实 ' + (sr.true || 0))
+      if ((sr.none || 0) > 0) parts.push('没自述 ' + sr.none + ' 条（不计入分母）')
+      var fbt = sr.falseByTag || []
+      if (fbt.length > 0) {
+        parts.push('误报最多：' + fbt.slice(0, 3).map(function (x) {
+          return x.tag + '×' + x.count
+        }).join(' · '))
+      }
+      $('self-note').textContent = (sr.false || 0) + '/' + sdec + ' 条回了判定的注入被判误报（' +
+        parts.join(' · ') + '）' +
+        (smallSample(sdec) ? ' · 样本只有 ' + sdec + ' 条，误报率还不稳定（≥' + MIN_RATE_SAMPLE + ' 条才分档）' : '')
+    }
+
+    // 自述样本：只列误报与部分属实。判成「属实」的原话对「判据错在哪」没有信息量，
+    // 列出来只会把有用的那几条挤下去（API 那边也只留这两种，长度上限 12）。
+    // 每一条都用 textContent 逐段填，绝不拼 HTML —— note 是模型输出，属用户可控文本。
+    var box = $('self-samples')
+    var samples = sr.samples || []
+    box.textContent = ''
+    if (samples.length === 0) {
+      var none = document.createElement('span')
+      none.className = 'empty'
+      none.textContent = (sr.judged || 0) > 0
+        ? '已判定 ' + sr.judged + ' 条，没有一条被判成误报或部分属实'
+        : '还没有模型自述（0.4.5 起才有 self 行；老日志里没有）'
+      box.appendChild(none)
+    } else {
+      samples.forEach(function (s) {
+        var wrap = document.createElement('div')
+        wrap.className = 'sample'
+        var head = document.createElement('div')
+        head.className = 'head'
+        var tag = document.createElement('span')
+        tag.className = 'tag ' + (s.after || 'other')
+        tag.textContent = s.after || '?'
+        var verdict = document.createElement('span')
+        verdict.className = 'tag ' + (s.verdict === 'false' ? 'edit' : 'shell')
+        verdict.textContent = s.verdict === 'false' ? '误报' : '部分属实'
+        var meta = document.createElement('span')
+        meta.className = 'meta'
+        meta.textContent = s.inj || ''
+        head.appendChild(tag)
+        head.appendChild(verdict)
+        head.appendChild(meta)
+        var note = document.createElement('div')
+        note.className = 'note' + (s.note ? '' : ' blank')
+        // 空理由要显式写出来：「判了误报但没给理由」本身就是一条信息
+        // （说明提示词里「指出哪里不对」那一句没被执行），不能画成空白。
+        note.textContent = s.note || '（只给了判定，没写理由）'
+        wrap.appendChild(head)
+        wrap.appendChild(note)
+        box.appendChild(wrap)
+      })
     }
 
     if (reported === 0) {
@@ -544,11 +746,12 @@
       // 分档，不是恒绿。这张卡的语义是「这个插件有没有用」—— 恒绿等于永远宣称有用，
       // 而 0% 的现场（提示后每次都在盲改）与 100% 的现场长得一模一样。
       // 阈值与引用卡同一量级（0.2）：>= 0.5 绿、>= 0.2 黄、否则红。
-      $('first').className = factRate >= 0.5 ? 'v good' : factRate >= 0.2 ? 'v warn' : 'v bad'
+      $('first').className = rateClass(factRate, reported, 'up', 0.5, 0.2)
       $('first-note').textContent =
         factCount + '/' + reported + ' 次首个动作就在取得新事实（测量 ' + (bc.verify || 0) +
         ' · 搜索 ' + (bc.search || 0) + ' · 读文件 ' + (bc.read || 0) + '）' +
-        (first.silent > 0 ? ' · ' + first.silent + ' 次未观察到后续' : '')
+        (first.silent > 0 ? ' · ' + first.silent + ' 次未观察到后续' : '') +
+        (smallSample(reported) ? ' · 样本只有 ' + reported + ' 次，比例还不稳定（≥' + MIN_RATE_SAMPLE + ' 次才分档）' : '')
     }
 
     var fut = d.futile || {}
@@ -568,12 +771,43 @@
 
     var mtotal = meas.total || 0
     $('measures').textContent = fmt(mtotal)
+    // 按判据分桶（0.4.6）：`rule=` 回答「这条测量凭什么算测量」。
+    // 六条判据里 `description-intent` 是唯一一条只听模型自称的（confidence=low），
+    // 它开口时 C 会被洗白；过去所有行都写 `legacy-measurement`，这个区别在面板上不存在。
+    var RULE_LABEL = {
+      'hard-tool': '专用测量工具',
+      'command-whitelist': '命令命中白名单',
+      'script-whitelist': '脚本命中白名单',
+      'probe-script': '跑探针脚本',
+      'ptc-command': 'PTC 里跑白名单命令',
+      'ptc-probe-script': 'PTC 里跑探针脚本',
+      'python-stdin-assertion': 'stdin 断言脚本',
+      'python-stdin-script': 'stdin 脚本',
+      'description-intent': '仅凭自称在测量',
+      'legacy-measurement': '旧路径兜底（0.4.5 前的日志）',
+      'not-measurement': '非测量'
+    }
+    var byRule = meas.byRule || []
+    var lowCount = 0
+    for (var ri = 0; ri < byRule.length; ri += 1) {
+      if (byRule[ri].rule === 'description-intent') lowCount = byRule[ri].count
+    }
+    var ruleText = byRule.length === 0
+      ? ''
+      : ' · 判据：' + byRule.slice(0, 3).map(function (x) {
+        return (RULE_LABEL[x.rule] || x.rule) + ' ' + fmt(x.count)
+      }).join(' / ')
+    // low 必须单独说一句：它意味着这些「测量」只有一句 description 作证。
+    var lowText = lowCount > 0
+      ? ' · ⚠ 其中 ' + fmt(lowCount) + ' 次只有模型自称在测量（description 命中，无命令证据）'
+      : ''
     $('measures-note').textContent = mtotal === 0
       ? '还没有命中判据的测量调用'
       : (meas.ok || 0) + ' 次成功 / ' + (meas.failed || 0) + ' 次失败（失败的测量同样算回路）· 累计清掉 ' +
         fmt(meas.cleared || 0) + ' 个文件的盲改计数' +
         ((meas.candidate || 0) > 0 ? ' · 另有 ' + fmt(meas.candidate) + ' 次候选执行（未清盲改）' : '') +
-        ((meas.unknown || 0) > 0 ? ' · ' + fmt(meas.unknown) + ' 次结果来源未知' : '')
+        ((meas.unknown || 0) > 0 ? ' · ' + fmt(meas.unknown) + ' 次结果来源未知' : '') +
+        ruleText + lowText
 
     var bs = inj.bySignal || {}
     var total = Math.max(1, (bs.A || 0) + (bs.B || 0) + (bs.C || 0) + (bs.F || 0) + (bs.O || 0) + (bs.P || 0) + (bs.M || 0))
@@ -734,6 +968,25 @@
       })
       .catch(function (e) { fail(e && e.message ? e.message : String(e)) })
   }
+
+  // 重置：POST 一行标记，成功后立刻用响应体里的新数字重画，不等 5 秒轮询。
+  // 二次确认是必要的 —— 按钮就在页面顶部，误点会让正在观察的一次事故现场
+  // 从数字里消失（虽然日志还在）。确认框里写清「不删日志」，避免用户以为会丢证据。
+  $('reset').addEventListener('click', function () {
+    if (!window.confirm('把面板上的计数归零？\n\n日志文件不会被删除或截断：会追加一行 reset 标记，之后的统计从零开始，旧记录仍然留在文件里可以 grep。')) return
+    var btn = $('reset')
+    btn.disabled = true
+    fetch('/better-debug/reset', { method: 'POST', cache: 'no-store' })
+      .then(function (r) {
+        return r.json().then(function (d) {
+          if (!r.ok || d.ok === false) throw new Error(d && d.error ? d.error : 'HTTP ' + r.status)
+          return d
+        })
+      })
+      .then(function (d) { render(d) })
+      .catch(function (e) { fail(e && e.message ? e.message : String(e)) })
+      .then(function () { btn.disabled = false })
+  })
 
   load()
   setInterval(load, 5000)

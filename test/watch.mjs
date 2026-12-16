@@ -730,14 +730,65 @@ const touch = (root, rel, body) => {
     (line.match(/ watch-abort .*/) ?? ['no line'])[0].slice(0, 160)
   )
   check(
-    'L1 时长预算：abort 不算降级（时间性的失败，下一步要重试）',
+    'L1 时长预算：单次 abort 不降级（时间性的失败，下一步要重试）',
     !/ watch-degraded session=s-abort /.test(line),
     (line.match(/ watch-degraded .*/) ?? ['no degraded line'])[0].slice(0, 120)
+  )
+  check(
+    'L1 时长预算：abort 也计入连击（0.4.6 缺陷 D：过去 abort 完全不碰 strikes）',
+    / watch-abort session=s-abort .*strikes=1\/3/.test(line),
+    (line.match(/ watch-abort .*/) ?? ['no abort line'])[0].slice(0, 160)
   )
   check(
     'L1 时长预算：abort 之后一步都不记写入（缺文件的结果绝不能拿去 diff）',
     !/ watch session=s-abort /.test(line) && !/ arm session=s-abort /.test(line),
     (line.match(/ watch session=s-abort .*/) ?? ['no watch line'])[0].slice(0, 120)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7b-2. 连续 abort 必须升到降级（0.4.6 缺陷 D）────────────────────────
+//
+// 真机现场：148 步里 131 步被预算砍断，面板只显示「17 步观测」，而插件
+// 从不降级、从不报警 —— 那是最严重的失明，却被记成「没事发生」。
+// 判据：连续 watchSlowStrikes 次 abort → watch-degraded reason=abort。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, {
+    logFile: log.file,
+    watchWorkspace: true,
+    watchIo: io,
+    watchBudgetMs: 20,
+    watchSlowStrikes: 2
+  })
+  const session = { id: 's-abort2', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  for (let i = 0; i < 1000; i += 1) touch(root, `pad/f${i}.js`, 'x'.repeat(200))
+  for (const step of [1, 2, 3]) {
+    await ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+    await flush()
+  }
+  const text = log.read()
+  check(
+    'L1 时长预算：连续 abort 达到阈值时降级，reason=abort 带 strikes',
+    / watch-degraded session=s-abort2 .*reason=abort .*strikes=2/.test(text),
+    (text.match(/ watch-degraded .*/) ?? ['no degraded line'])[0].slice(0, 160)
+  )
+  const aborts = (text.match(/ watch-abort session=s-abort2 /g) ?? []).length
+  check(
+    'L1 时长预算：降级后不再继续刷 abort 行（只记到降级那一步）',
+    aborts === 1,
+    'watch-abort 行数=' + aborts + '（应为 1：第 2 次就降级了）'
   )
   log.cleanup()
   rmSync(root, { recursive: true, force: true })

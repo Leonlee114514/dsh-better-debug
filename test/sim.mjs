@@ -13,6 +13,7 @@ import {
   inject,
   classifyTool,
   isMeasurement,
+  measureVerdict,
   measureDirs,
   errorFingerprint,
   errorTargetOf,
@@ -1017,6 +1018,62 @@ const injections = (injected) =>
   ]
   const bad = cases.filter(([pass]) => !pass).map(([, label]) => label)
   check('工具分类 / 测量判据 / 指纹目标', bad.length === 0, bad.length === 0 ? `${cases.length} 项` : bad.join(', '))
+}
+
+// ── 28a2. 测量判据必须自己说「凭什么算测量」（rule / confidence）
+//
+// 这一条守的是真机日志里 179/179 条 `measure` 行全部写 `rule=legacy-measurement` 的事故：
+// `isMeasurement` 只回布尔，调用方从没给 `call.rule` 赋值，于是 `execution.js` 的
+// `?? 'legacy-measurement'` 兜底命中。后果有两层 ——
+//   · 读日志的人会以为所有测量都来自旧模糊判据（实际上全是命令白名单命中）；
+//   · 最弱的一条判据（`description` 自称在测量）与最强的一条（专用测量工具）
+//     过去都记 `confidence=high`，面板无法区分「真跑了测试」与「模型说它在测」。
+// 所以 rule 必须按证据强度排序、confidence 必须跟着判据走。
+{
+  // 自带一份最小 cfg：`isMeasurement` / `measureVerdict` 是导出的公共判据，
+  // 外部调用方只传 measureCommands + measureIntent（与 28 节同形）。
+  const cfgLike = {
+    measureCommands: /(npm|pnpm)\s+(run\s+)?(test|verify)/i,
+    measureIntent: /验证|测试/i
+  }
+  const v = (name, args) => measureVerdict(name, args, cfgLike)
+  const cases = [
+    // 强判据 → high
+    [v('run_tests', {}).rule === 'hard-tool', '专用测量工具 → hard-tool'],
+    [v('run_tests', {}).confidence === 'high', 'hard-tool 是 high'],
+    [v('ops_bash', { command: 'npm test' }).rule === 'command-whitelist', 'npm test → command-whitelist'],
+    [v('ops_bash', { script_path: 'npm test' }).rule === 'script-whitelist', 'script_path 命中 → script-whitelist'],
+    [v('ops_bash', { command: 'node probe.mjs' }).rule === 'probe-script', 'node probe.mjs → probe-script'],
+    [
+      v('run_code', { code: 'await tools.bash({ command: "npm test" })' }).rule === 'ptc-command',
+      'run_code 里跑白名单命令 → ptc-command'
+    ],
+    [
+      v('run_code', { code: 'await tools.bash({ command: "node probe.mjs" })' }).rule === 'ptc-probe-script',
+      'run_code 里跑探针 → ptc-probe-script'
+    ],
+    // 弱判据 → low：只有一句 description 作证，它开口时 C 会被洗白
+    [
+      v('ops_bash', { command: 'node x.mjs', description: '运行测试验证' }).rule === 'description-intent',
+      '只有自称在测量 → description-intent'
+    ],
+    [
+      v('ops_bash', { command: 'node x.mjs', description: '运行测试验证' }).confidence === 'low',
+      'description-intent 必须是 low（不能与命令白名单同级）'
+    ],
+    // 反例：description 自称测量 + ls 不算（老规则不能丢）
+    [v('ops_bash', { command: 'ls -la', description: '测试一下' }).measure === false, 'ls + 自称测量 仍不算'],
+    // 反例：非测量工具的 rule 必须是 not-measurement，不能空着让兜底生效
+    [v('ops_read_files', {}).rule === 'not-measurement', '只读工具 → not-measurement'],
+    [v('ops_read_files', {}).measure === false, '只读工具 measure=false'],
+    // isMeasurement 必须与 measureVerdict 完全同源（否则两套判据会漂移）
+    [isMeasurement('ops_bash', { command: 'npm test' }, cfgLike) === v('ops_bash', { command: 'npm test' }).measure,
+      'isMeasurement 与 measureVerdict 同源'],
+    [isMeasurement('ops_bash', { command: 'ls' }, cfgLike) === v('ops_bash', { command: 'ls' }).measure,
+      'isMeasurement 与 measureVerdict 同源（反例）']
+  ]
+  const bad = cases.filter(([pass]) => !pass).map(([, label]) => label)
+  check('测量判据带 rule / confidence', bad.length === 0, bad.length === 0 ? `${cases.length} 项` : bad.join(', '))
 }
 
 // ── 28b. 路径语义必须与平台无关
@@ -5476,6 +5533,176 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     '引用判定：模型没说话 → 不写 cite 行（判不出 ≠ 没引用）',
     silent.opened === 'yes' && !/ cite /.test(silent.text),
     `开口 = ${silent.opened} · cite 行数 = ${(silent.text.match(/ cite /g) ?? []).length}`
+  )
+}
+
+// ── 85. 自述判定的端到端：注入真的带上了要求，模型回的标记真的落成 self 行
+//
+// 84 测的是「机器判引用」，这里测「模型自己判提醒对不对」——两者是**不同读数**，
+// 面板上分开摆（误报率只能从这条算）。端到端要钉住三件事：
+//   · 注入文本里真的有那两句要求（文案没落进 messageText 就等于白做）；
+//   · 模型回标记 → self 行落盘，verdict 正确；
+//   · 一个 turn 里注入两条、模型只回一句 → **只落一行**（否则分母翻倍）。
+{
+  // answerEach：每次注入都单独作答一次（造「顺序作答」现场）。
+  // 默认 false = 整个 turn 只回一句，那是「模型只答最后一条」的真实形态。
+  const runSelf = async (makeSaid, id, { plan, answerEach = false } = {}) => {
+    const logFile = join(tmpdir(), 'bd-sim-85-' + id + '.log')
+    try { unlinkSync(logFile) } catch {}
+    const ctx = makeCtx()
+    apply(ctx, { logFile, noVerifyWrites: 2, maxInjectsPerTurn: plan === void 0 ? 1 : 2 })
+    const session = makeSession({ id })
+    const agent = { session }
+    await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+    // 默认计划：四步盲改（把 C 推过阈值），之后每一步说一句。
+    // 自定义计划用来造「同一 turn 两条注入」：A 开口 → 测量 → 再盲改 → A 再开口。
+    const steps = plan ?? ['w1', 'w2', 'w3', 'w4', 'say', 'say', 'say', 'say']
+    let injected = ''
+    let injectedCount = 0
+    let said = false
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = i + 1
+      const decision = await ctx.emitWaterfall(
+        'agent/pre-step',
+        { agent, turn: 1, step, signal: { aborted: false } },
+        () => ({ kind: 'enter', messages: [] })
+      )
+      const extra = decision.messages.filter((m) => m.source?.kind === 'dsh-better-debug')
+      if (extra.length > 0) {
+        injected = extra[0].content[0].text
+        injectedCount += 1
+      }
+      const action = steps[i]
+      if (action === 'measure') {
+        await measure(`v${step}`)(session, ctx, step)
+      } else if (action === 'say') {
+        // 带标记的那句只回一次（模型不会重复回答同一个问题）；
+        // 不带标记的「继续干活」可以说很多次 —— 那正是「跳过了要求」的真实形态，
+        // 而 selfTries 要靠两次开口才判 none。
+        if (makeSaid !== null && injected.length > 0) {
+          const words = makeSaid(injected)
+          const hasMarker = /\[判定\s*[=＝]/u.test(words)
+          if (!hasMarker || answerEach || !said) {
+            if (hasMarker) said = true
+            await say(words, { turn: 1 })(session, ctx, step)
+          }
+        }
+      } else if (action === 'hold') {
+        // 空步：不发任何事件，给 pre-step 一个位置。
+      } else if (action === 'same') {
+        // 反复改**同一个**文件：这是 A（同文件累计改）与 C（盲改）同时存在的现场，
+        // 也是「同一 turn 两条注入」最真实的来源 —— 两个信号在同一步各开一次口。
+        await ctx.emitWaterfall('fs/write-intent', 'C:/work/src/x.js', { agent }, () => ({ ok: true }))
+      } else if (action === 'murmur') {
+        // 不带标记的一句「继续干活」。用来造「模型只说了一句话，之后又说了几句
+        // 无关的」——被取代的那条注入不该因为后面这些闲话而落成 none。
+        await say('继续改下一处。', { turn: 1 })(session, ctx, step)
+      } else {
+        await ctx.emitWaterfall('fs/write-intent', `C:/work/src/${action}.js`, { agent }, () => ({ ok: true }))
+      }
+    }
+    // 等日志「不再增长」而不是「出现第一行 self」。
+    //
+    // 原来的写法一看到 self 行就 break，而后面几步还会再落行 —— 断言读到的是快照，
+    // 于是「旧行为会多落一行」这种缺陷被快照掩盖：把代码改回旧的，测试照样全绿
+    // （实测踩过）。判据必须等写盘静止，才看得见多出来的那一行。
+    let text = ''
+    let stable = 0
+    let last = -1
+    for (let wait = 0; wait < 60; wait += 1) {
+      text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+      if (text.length === last) stable += 1
+      else stable = 0
+      last = text.length
+      if (stable >= 4 && wait >= 4) break
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 1 } })
+    try { unlinkSync(logFile) } catch {}
+    const lines = text.match(/^.* self .*$/gm) ?? []
+    return { injected, injectedCount, lines, text }
+  }
+
+  const carrier = await runSelf(() => '我在看。', 'carrier')
+  check(
+    '自述：注入文本里带上「这条提醒说对了没有」的要求',
+    carrier.injected.includes('这条提醒说对了没有') && carrier.injected.includes('[判定=误报]'),
+    carrier.injected.slice(0, 80)
+  )
+
+  const falseReport = await runSelf(
+    () => '我已经跑过 node test/panel.mjs，155 条全绿，扫描没看见。\n[判定=误报]',
+    'false'
+  )
+  check(
+    '自述：模型回「误报」→ self 行落盘且 verdict=false',
+    falseReport.lines.length === 1 && / verdict=false /.test(falseReport.lines[0]),
+    falseReport.lines[0] ? falseReport.lines[0].slice(0, 120) : '(no self line)'
+  )
+  check(
+    '自述：note 取的是标记上一行那句理由（不是空串）',
+    / note=".*155 条全绿.*"/.test(falseReport.lines[0] ?? ''),
+    falseReport.lines[0] ? falseReport.lines[0].slice(-90) : '(none)'
+  )
+
+  const silent = await runSelf(() => '继续干活，不看提醒。', 'silent')
+  check(
+    '自述：模型没回标记 → 记 none（沉默是信号，不是「属实」）',
+    silent.lines.length === 1 && / verdict=none /.test(silent.lines[0]),
+    silent.lines[0] ? silent.lines[0].slice(0, 120) : '(no self line)'
+  )
+
+  // 一个 turn 两条注入、模型只回一句：必须只落一行。
+  // 造法：盲改三次让 C 开口 → 一次测量恢复武装 → 再盲改三次让 C 再开口。
+  // 计划里只有最后一个 'say' 之前的那次注入会被认领（selfOwner 取最晚的一条）。
+  const twoInj = await runSelf(() => '这条提醒属实。\n[判定=属实]', 'two', {
+    plan: ['w1', 'w2', 'w3', 'say', 'measure', 'w4', 'w5', 'w6', 'say']
+  })
+  check(
+    '自述：同一 turn 注入两条但只回一句 → 只落一行（不把一句回答记成两次判定）',
+    twoInj.injectedCount >= 2 && twoInj.lines.length === 1,
+    `注入 ${twoInj.injectedCount} 条 · self 行 ${twoInj.lines.length} 条`
+  )
+
+  // 被取代的那条**不许**继任 owner。
+  //
+  // 现场：同一 turn 两条注入 → 模型回了一句（属于后一条）→ 之后又说了几句不带标记的
+  // 闲话。若每条 assistant/message 都重算 owner，先被取代的那条会捡起闲话当自己的
+  // 回答，两次之后落一行 `verdict=none` —— 那条注入从没被给过机会，却被记成
+  // 「模型跳过了要求」，误报率的分母与分子同时被污染。
+  // 断言：闲话不产生第二行 self；先那条留 undefined（既不冒充没自述，也不冒充属实）。
+  // 现场复刻：w1..w3 → 注入#1；一句不带标记的闲话（tries=1）；measure 重新武装；
+  // w4..w6 → 注入#2；带标记的一句（属于#2）；再来几句闲话。
+  // 旧行为：owner 判完后候选只剩 #1，两句话就给它落 none。
+  // 计划来自真机复现（/tmp/dbg4）：反复改同一个文件让 A 与 C 各开一次口。
+  //   1-3 同文件盲改 → C 在第 3 步开口（注入#1）
+  //   4   一句不带标记的闲话 → 注入#1 的 tries=1
+  //   5   再改一次
+  //   6   第 4 次改同文件 → A 开口（注入#2），同一步模型回了标记 → 属于 #2
+  //   7-8 又两句闲话 → 旧行为在这里给 #1 落 none
+  const superseded = await runSelf(() => '这条提醒属实。\n[判定=属实]', 'superseded', {
+    plan: ['same', 'same', 'same', 'murmur', 'same', 'say', 'murmur', 'murmur']
+  })
+  check(
+    '自述：被取代的注入不继任 owner（闲话不许给它落 none）',
+    superseded.lines.length === 1,
+    `self 行 ${superseded.lines.length} 条 · ${superseded.lines.map((l) => (l.match(/verdict=\w+/) ?? [''])[0]).join(',')}`
+  )
+
+  // 反向：**顺序作答**必须两条都落。
+  //
+  // 修「被取代的不许继任」时最省事的写法是「本 turn 有一条判完就整 turn 收口」，
+  // 那会把这条现场一起误杀：#1 在第 4 步被回答 → #2 第 8 步才注入 → 模型第 9 步
+  // 又回了一句。两次独立作答、两条都该有判定，按 turn 收口会让 #2 永远拿不到。
+  // 所以判据只能是「被取代」（投递时打标），不能是「本 turn 已经判过」。
+  const sequential = await runSelf(() => '这条提醒属实。\n[判定=属实]', 'sequential', {
+    plan: ['same', 'same', 'same', 'say', 'same', 'same', 'same', 'say'],
+    answerEach: true
+  })
+  check(
+    '自述：顺序作答（两条各自被回答）→ 两条都落行',
+    sequential.injectedCount >= 2 && sequential.lines.length === 2,
+    `注入 ${sequential.injectedCount} 条 · self 行 ${sequential.lines.length} 条`
   )
 }
 

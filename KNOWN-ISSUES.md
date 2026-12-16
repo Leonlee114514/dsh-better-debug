@@ -3,8 +3,8 @@
 > 本文件记录 **当前版本里已知但尚未解决** 的问题，按「影响面 × 可观察性」分级。
 > 这里每一条都经过实测或逐行核对，并带代码位置；写下来是为了让下一轮审查不再把它们当成新发现重捞一遍。
 >
-> - 对应版本：0.4.4（`package.json` 与 tag `v0.4.4` 一致）；0.3.9 的条目在下方标注「0.4.0 已关闭」
-> - 用例基线：sim 440/440（默认 / posix / linux 三套变体各一遍）、execution 10/10、watch 40/40（三套变体各一遍）、panel 146/146（slow 147/147，slow 变体多一条）、client 16/16
+> - 对应版本：0.4.6（`package.json` 已升到 0.4.6，tag 待打）；0.3.9 的条目在下方标注「0.4.0 已关闭」
+> - 用例基线：sim 448/448（默认 / posix / linux 三套变体各一遍）、execution 10/10、watch 43/43（三套变体各一遍）、panel 190/190（slow 191/191，slow 变体多一条）、client 16/16
 > - 相关文档：`README.md` 的「适用范围与边界」记录的是**设计上接受的边界**，本文件记录的是**实现上尚未修掉的问题**，`CHANGELOG.md` 记录的是**已经修掉的问题**。历次审查的原始文档已不再单独保留（结论并进这两份），需要论证过程时查 git 历史。
 > - **0.4.0 影响面评估**在最前面（第 16 行起）：那一节是「换判据」这次改动单独的一份评估，含 1 条真回归（L1-1，A 信号失效，**0.4.2 已修复**）与 3 条未关闭的 P1。读本文件先读那一节。
 
@@ -25,7 +25,7 @@
 | ID | 问题 | 级别 | 位置 |
 |---|---|---|---|
 | L1-1 | ~~同一步内多次改同一文件被压成一次，A 信号在 0.4.1 完全失效~~（**真回归**，0.4.2 已修复） | 已关闭 | `lib/index.js:3845` |
-| L1-2 | 扫描被预算砍断时永不降级，结构性失明复活 | **P1** | `lib/index.js:4002` |
+| L1-2 | ~~扫描被预算砍断时永不降级，结构性失明复活~~（0.4.6 缺陷 D 已关闭） | 已关闭 | `lib/index.js:4185` |
 | L1-3 | 一条命令批量改文件全算盲改（格式化器 / VCS；~~批量删除~~ 0.4.4 已摘出） | **P1**（删除部分已关闭） | `lib/index.js:3970` |
 | L1-4 | 同一步「先写后测」的写入洗不白，下一步必误报 C | **P1** | `lib/index.js:4124` |
 | L1-5 | 日志文件落在 cwd 内即自污染（`.txt`/`.jsonl`/`.md`） | P2 | `lib/index.js:309-313` |
@@ -214,7 +214,7 @@ L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工�
 | PANEL-1 | 日志尾部按解码后长度回算字节偏移，非法 UTF-8 会吞掉整条 inject | P2 | `lib/panel.js:661-669` |
 | PANEL-2 | CSP 含 `script-src 'unsafe-inline'` | P2 | `lib/panel.js:796-804` |
 | PANEL-3 | 500 回显 `error.message`，泄漏绝对路径 | P2 | `lib/panel.js:841` |
-| PANEL-4 | ~~`?raw=1` 写死 `version: 3`~~（0.4.0 已关闭：改用 `PANEL_API_VERSION`，当前 4） | 已关闭 | `lib/panel.js:1219` |
+| PANEL-4 | ~~`?raw=1` 写死 `version: 3`~~（0.4.0 已关闭：改用 `PANEL_API_VERSION`，当前 5） | 已关闭 | `lib/panel.js:1715` |
 | PANEL-5 | `logCache` 是模块级单例，只缓存一个日志文件 | P3 | `lib/panel.js:625` |
 | PANEL-6 | `finish()` 每次都全量排序算中位数 | P3 | `lib/panel.js:292-297` |
 | TOOL-1 | `judge-health` 的分母与面板 `instrumented` 不等 | P3 | `scripts/judge-health.mjs:87` |
@@ -224,7 +224,7 @@ L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工�
 | ENG-2 | 多会话并发与 `session/disposed` 零覆盖 | P2 | `test/sim.mjs` |
 | ENG-3 | 用例数漂移（0.3.6 已改对，但无脚本校验） | P3 | `README.md:415` 等 |
 | L1-1 | ~~同一步内多次改同一文件塌成一次，A 信号在 0.4.1 完全失效~~（0.4.2 已关闭，见下方小节） | 已关闭 | `lib/index.js:3845` |
-| L1-2 | 扫描被预算砍断时永不降级，结构性失明复活 | P1 | `lib/index.js:4002` |
+| L1-2 | ~~扫描被预算砍断时永不降级，结构性失明复活~~（0.4.6 缺陷 D 已关闭） | 已关闭 | `lib/index.js:4185` |
 | L1-3 | 一条命令批量改文件（prettier / git checkout / rm / mv）全算盲改 | P1 | `lib/index.js:3970` |
 | L1-4 | 同一步「先写后测」的写入洗不白，下一步必误报 C | P1 | `lib/index.js:4124` |
 | L1-5 | 日志文件落在 cwd 内即自污染（`.txt`/`.jsonl`/`.md`） | P2 | `lib/index.js:309-313` |
@@ -319,7 +319,7 @@ logCache.tail = buffer.subarray(cut + 1)
 
 ### PANEL-4 `?raw=1` 写死 `version: 3` — 已关闭（0.4.0）
 
-`lib/panel.js:1219` 现在返回 `PANEL_API_VERSION`（`:60` 定义，当前 **4**）。面板 API 版本随 watch 字段一起升到 4，`?raw=1` 能如实反映装的是哪一代面板契约。前端 `web/index.html` 仍不读这个字段（`grep -c raw web/index.html` = 0），所以它只是探针接口，不是握手协议 —— 这一点没变。
+`lib/panel.js:1715` 现在返回 `PANEL_API_VERSION`（`:60` 定义，当前 **5**）。面板 API 版本随 watch / reset / selfReport 字段一起升到 5，`?raw=1` 能如实反映装的是哪一代面板契约。前端 `web/index.html` 仍不读这个字段（`grep -c raw web/index.html` = 0），所以它只是探针接口，不是握手协议 —— 这一点没变。
 
 ### PANEL-5 `logCache` 是模块级单例 — P3
 
