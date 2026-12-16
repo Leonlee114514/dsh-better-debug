@@ -75,3 +75,86 @@ if (failures.length > 0) {
   })
   check('confidence：缺字段时兜底 high（不产生 undefined）', legacy.confidence === 'high' && legacy.rule === 'legacy-measurement', JSON.stringify(legacy))
 }
+
+// ── 两轴：obtains（取得事实）与 verifies（证明正确）不是同一件事
+//
+// 这是 0.4.7 唯一的结构性改动，也是它唯一的存在理由。下游有三个消费者按不同轴读：
+//   · settleMeasure 清 streakEdits → verifies（A 问「有没有验证修法」）
+//   · settleMeasure 解武装       → obtains （C 问「视野回来没有」）
+//   · 面板 measures.total        → verifies（那格是「回路」）
+// 任何一个消费者读错轴，都会退回「一个布尔装两个问题」的老毛病。
+{
+  // `--fix`：改了文件 = 取得事实，但不证明正确。status 必须是 obtained 而不是
+  // confirmed —— 写成 confirmed 的那一刻，A 的账本又被洗白了。
+  const fix = classifyExecution({
+    call: {
+      callId: 'x1', tool: 'ops_bash', args: { command: 'eslint . --fix' },
+      measure: false, obtains: true, verifies: false, rule: 'write-mode', confidence: 'none'
+    },
+    result: { isError: false, exitCode: 0, text: 'fixed 3 problems' }
+  })
+  check(
+    '两轴：--fix 判 obtained（取得事实、未证明正确），不是 confirmed',
+    fix.status === 'obtained' && fix.obtains === true && fix.verifies === false && fix.rule === 'write-mode',
+    JSON.stringify(fix)
+  )
+
+  // 真测量：两轴都为真 → confirmed。
+  const real = classifyExecution({
+    call: {
+      callId: 'x2', tool: 'ops_bash', args: { command: 'npm test' },
+      measure: true, obtains: true, verifies: true, rule: 'command-whitelist', confidence: 'high'
+    },
+    result: { isError: false, exitCode: 0, text: 'ok' }
+  })
+  check(
+    '两轴：真测量判 confirmed（obtains 与 verifies 同时为真）',
+    real.status === 'confirmed' && real.obtains === true && real.verifies === true,
+    JSON.stringify(real)
+  )
+
+  // 老调用方只给 measure + confidence=low（description-intent 的形态）：
+  // 兜底必须推出 verifies=false。推成 true 的话，一句「我来测一下」就重新能清 A 的账 ——
+  // 这正是拆轴要消掉的那个洗白入口，从兜底路径复活是最难发现的那种回归。
+  const legacyLow = classifyExecution({
+    call: { callId: 'x3', tool: 'ops_bash', args: { command: 'ls', description: '测试一下' }, measure: true, confidence: 'low', rule: 'description-intent' },
+    result: { isError: false, exitCode: 0, text: '' }
+  })
+  check(
+    '两轴：只传 measure + confidence=low 时兜底 verifies=false（自述不能清账）',
+    legacyLow.status === 'obtained' && legacyLow.obtains === true && legacyLow.verifies === false,
+    JSON.stringify(legacyLow)
+  )
+
+  // 而只传 measure 不给 confidence 的老日志仍按 verifies 处理：那时的语义就是「算测量」，
+  // 不能因为拆轴让历史日志里的 confirmed 全部退化成 obtained。
+  const legacyBare = classifyExecution({
+    call: { callId: 'x4', tool: 'ops_bash', args: { command: 'npm test' }, measure: true },
+    result: { isError: false, exitCode: 0, text: 'ok' }
+  })
+  check(
+    '两轴：只传 measure 不给 confidence 时仍判 confirmed（老日志不退级）',
+    legacyBare.status === 'confirmed' && legacyBare.verifies === true,
+    JSON.stringify(legacyBare)
+  )
+
+  // 账本落账：call.measure 保持旧口径（= confirmed），两轴各自留痕。
+  // 顺序也有意义 —— 先 finish 才有 verdict，settleMeasure 读的是 finish 之后的 call。
+  const ledger = new ExecutionLedger()
+  ledger.start({ callId: 'y1', tool: 'ops_bash', args: { command: 'eslint . --fix' }, obtains: true, verifies: false, rule: 'write-mode', confidence: 'none' })
+  const done = ledger.finish('y1', { isError: false, exitCode: 0, text: 'fixed' })
+  check(
+    '两轴：账本把 obtains/verifies 落到 call 上，measure 保持旧口径',
+    done.obtains === true && done.verifies === false && done.measure === false,
+    'obtains=' + done.obtains + ' verifies=' + done.verifies + ' measure=' + done.measure
+  )
+
+  const ledger2 = new ExecutionLedger()
+  ledger2.start({ callId: 'y2', tool: 'ops_bash', args: { command: 'npm test' }, obtains: true, verifies: true, rule: 'command-whitelist', confidence: 'high' })
+  const done2 = ledger2.finish('y2', { isError: false, exitCode: 0, text: 'ok' })
+  check(
+    '两轴：真测量在账本上 measure=true（isMeasurement 公共判据仍读它）',
+    done2.obtains === true && done2.verifies === true && done2.measure === true,
+    'obtains=' + done2.obtains + ' verifies=' + done2.verifies + ' measure=' + done2.measure
+  )
+}

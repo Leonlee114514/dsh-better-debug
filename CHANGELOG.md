@@ -8,6 +8,117 @@
 
 ---
 
+## 0.4.8 — 2026-12-17
+
+> 0.4.7 把「改文件命令不算测量」压住了症状，但它自己在 CHANGELOG 里写着：
+> 「拆语义（`obtains` / `verifies`）是 §8 指出的根因，仍未解」。本版就是解它的那一版。
+
+### 修复（判据拆成两轴：一个布尔装不下两个问题）
+
+`measureVerdict` 过去返回单个 `measure` 布尔，于是同一个信号被拿去回答两个不同的问题：
+
+- **闸门**问的是「**有没有验证修法**」→ 需要 `verifies`；
+- **观测**问的是「**这次执行到底交回了什么**」→ 需要 `obtains` 与 `verifies` 两个。
+
+旧实现只有一个布尔，于是观测层被迫借闸门的布尔去描述事实，两件事被压成一件：
+
+| 形态 | 旧行为 | 后果 |
+|---|---|---|
+| `eslint --fix` | `measure=true` → 清空 streakEdits | 「改 4 处没验证」被一条格式化命令洗成「已验证」（0.4.7 用 flag 否决压住了症状） |
+| `eslint --fix`（0.4.7 修后） | `measure=false`，与 `cat a.js` 同形 | 面板把「跑了 12 次 `--fix`」和「读了 12 次文件」数成同一格，日志里 `rule=write-mode` 与 `rule=not-measurement` 无法区分「动了文件」与「什么都没做」 |
+
+拆轴之后，`--fix` 是 `obtains=true / verifies=false`：它确实交了新事实（文件现在是那个
+样子），但证明不了任何正确性。**闸门对它仍然一条账都不清** —— 这一点本版没有放宽，
+理由见下。
+
+现在 `measureVerdict` 返回 `{ obtains, verifies, measure, rule, confidence }`：
+
+- `obtains` = 这次执行交回了模型此前没有的事实；
+- `verifies` = 这条事实能回答「改动对不对」；
+- `measure` 保留为旧口径（`= verifies`），因为 `isMeasurement` 是导出公共判据，
+  日志 `status=confirmed` 也挂在它上面 —— 不能为了内部整洁去改外部契约。
+
+只有 `confidence === 'high'` 才升到 `verifies`。`medium`（候选探针脚本）与
+`low`（`description-intent`：模型自称在测）只算 `obtains`。
+
+**闸门看 `verifies`，观测看两轴。** 这句话是本版最容易被改错的地方，所以写死在这里：
+
+- **闸门不放宽一条**。清 `streakEdits`（A 的账本）与解除武装（C 的前提）都只由
+  `verifies` 动。`obtains && !verifies` 的形态（`--fix` / 探针只打印 / 自述在测）
+  仍然一条账都不清、一次武装都不解。
+  理由是**文案与判据必须一致**：C 的原话是「自上次测量以来已经变更了 N 处，
+  中间没有跑过任何验证」—— `eslint --fix` 跑完，那句话仍然成立。让 `obtains`
+  去解 C 的武装，就会出现「一条 `--fix` 之后 C 沉默，而它本该说的话完全没变」。
+  审查报告 §7-1 建议「C 看 obtains」，本版**没有采纳这一半**，这是有意的分歧。
+- **观测第一次能说真话**。拆出来的 `obtains` 有三个真实读者：
+  日志/面板的 `status=obtained`（让「跑了 12 次 `--fix`」显示成「12 次只取得事实」，
+  而不是混进 `measures.total` 冒充「12 次验证」）、`rule=write-mode`（日志里区分
+  「压根不是命令」与「是命令但不产出结论」）、`lastMeasure`（事后能回答「上一次
+  到底验证了没有」）。单布尔时代的问题是观测层被迫用闸门的布尔描述事实，
+  于是面板只能把 `--fix` 数成验证。
+
+**新增 `status=obtained`**：`classifyExecution` 过去只有 `confirmed` / `candidate` /
+`unknown` / `not-measurement` 四态，两轴拆开后需要第五态 —— 「交回了新事实，但证明
+不了正确性」。面板 `measures.obtained` 单独计数，**不进** `measures.total`
+（那格是「回路」）；否则「跑了 12 次 `--fix`」会在面板上显示成「12 次验证」，
+而这恰恰是本插件要指出的那种假回路。
+
+### 修复（`rule` 不再出现 `undefined`）
+
+`measureVerdict` 的 `run_code` 分支里 `if (code.length === 0) return false` 是六条判据中
+唯一返回布尔而非对象的路径。调用点读 `verdict.measure` 得到 `undefined`，日志行里
+写出 `rule=undefined confidence=undefined`。0.4.5 修的「179/179 条 rule=legacy-measurement」
+在这里以另一种形态复发。改为 `return NO`。
+
+### 修复（面板读数）
+
+- `web/index.html` 的测量说明补一档：`obtained` 与 `candidate`、`unknown` 并列，
+  文案明说「只取得事实、未证明正确（`--fix` / 探针只打印 / 自称在测）」。
+- `lib/panel.js` 的 `resetState()` 同步清 `measureObtained`（重置必须清全部累加器，
+  0.4.6 修过一次同类漏项）。
+
+### 修复（`measure` 行只在真验证时写）
+
+`measure` 日志行被三处消费：面板的 `measures.total`、注入行的 `measured=yes` 回填、
+`telemetryAnomaly` 的 callId 配对。三者问的都是「这条注入之后有没有人真的验证过」。
+
+拆轴后入口条件放宽到 `confirmed || obtained`，于是 `--fix` 也走到了 `record()` 前面。
+不加门的话，那三处会一起把「改了 4 处然后格式化了一下」读成「验证过了」——
+面板数字是对的，只是它数的是另一件事。这一处漏进来最隐蔽：没有任何类型错误，
+测试也全绿，只有读数悄悄变了意思。
+
+现在 `measure` 行只在 `verifies === true` 时写；`--fix` 的事实由
+`execution ... status=obtained obtains=true verifies=false` 那行落盘，
+面板的 `measures.obtained` 单独读它。两处不重不漏。
+
+### 回归
+
+`npm run verify` exit 0。用例基线：
+`sim 476/476` · `execution 19/19` · `watch 50/50` · `panel 190/190`（slow 变体 `191/191`）· `client 16/16`。
+
+新增用例（每条都先写红再改实现）：
+- `sim` 30n：`--fix` 一条 streakEdits 都不清 / **不解除武装** / 不重新武装 A；
+  真测量照旧三件事全做；失败的 `--fix` 两轴都不动。
+  其中「不解除武装」那条是写用例时才发现写反的：第一版实现让 `obtains` 去解 C 的
+  武装，用例红在那里，顺着红的地方看才发现「判据松了而文案没改」这个更严重的问题。
+- `sim` 70b2 补：`obtains=true` 而 `verifies=false` 的口径锁；真测量三者为真；
+  `description-intent` 不再能清账；未命中判据时四条轴齐全（不产生 `undefined`）。
+- `sim` 30o：`lastMeasure` 记下两轴（`--fix` → `obtains=true/verifies=false`；`npm test` → 双真）。
+- `execution`：`--fix` → `obtained`；真测量 → `confirmed`；只传 `measure` + `confidence=low`
+  兜底 `verifies=false`（防止洗白入口从兜底路径复活）；只传 `measure` 不给 confidence
+  仍判 `confirmed`（老日志不退级）；账本落账两轴留痕且 `measure` 保持旧口径。
+
+### 仍然开着
+
+- `test/sim.mjs` 里 28 处历史 `settler(` 调用仍不传 `cwd`，跑的是生产环境不存在的老语义。
+- 面板 `byConfidence` 数据已正确，但前端仍不消费。
+- `KNOWN-ISSUES.md` 的日志解析层缺口（时间戳只认 `Z`、未知 kind 静默吞、`rotationCount`
+  跨文件不清零、`logKeep=1` 丢 reset 边界等）。
+- `SKIP_DIRS` 与扫描器 `startsWith('.')` 的两侧口径仍不一致（隐藏目录 intent 侧计入、
+  扫描侧整棵跳过）。
+
+---
+
 ## 0.4.7 — 2026-12-16
 
 > 0.4.6 的 tag 之后，`CODE-REVIEW-2026-12-16.md` §2 的判据缺陷被逐条复验并修复。

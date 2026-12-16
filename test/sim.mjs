@@ -3562,7 +3562,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 30e：失败测量无条件推进 failSeq —— 哪怕一条条目都解析不出来（P1-11 的直接断言）。
 {
   const s = settlerState({ writeSeq: 1, lastFailWriteSeq: 0 })
-  settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: false, exit: 1, atStep: 8, text: '[exit code: 1]' })
+  settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: false, exit: 1, atStep: 8, text: '[exit code: 1]' , cwd: 'C:/work' })
   check('settler 失败但解析不出条目：failSeq 仍然 +1', s.failSeq === 1, 'failSeq=' + s.failSeq)
   check('settler 失败但解析不出条目：不造 episode', s.failEpisodes.size === 0, 'episodes=' + s.failEpisodes.size)
 }
@@ -3572,13 +3572,13 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const one = failureSetOf(tscA)
   const two = new Set([...one, ...failureSetOf(tscB)])
   const shrunk = settlerState({ writeSeq: 2, lastFailWriteSeq: 1, repairChain: 2, lastFailSet: two, seenFailTargets: failureTargetsOf(two) })
-  settler(shrunk, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 9, text: tscA })
+  settler(shrunk, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 9, text: tscA , cwd: 'C:/work' })
   check('settler P：失败面严格变小 → repairChain 归零', shrunk.repairChain === 0, 'chain=' + shrunk.repairChain)
   const same = settlerState({ writeSeq: 2, lastFailWriteSeq: 1, repairChain: 2, lastFailSet: one, seenFailTargets: failureTargetsOf(one) })
-  settler(same, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 9, text: tscA })
+  settler(same, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 9, text: tscA , cwd: 'C:/work' })
   check('settler P：一字未变 → 清零且不计数', same.repairChain === 0, 'chain=' + same.repairChain)
   const grew = settlerState({ writeSeq: 2, lastFailWriteSeq: 1, repairChain: 0, lastFailSet: one, seenFailTargets: failureTargetsOf(one) })
-  settler(grew, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 9, text: tscA + '\n' + tscB })
+  settler(grew, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 9, text: tscA + '\n' + tscB , cwd: 'C:/work' })
   check('settler P：变了但没变小 → 补丁链 +1', grew.repairChain === 1, 'chain=' + grew.repairChain)
   check('settler P：写入序号被记下，下一轮没有新写入就不再计', grew.lastFailWriteSeq === 2, 'lastFailWriteSeq=' + grew.lastFailWriteSeq)
 }
@@ -3627,7 +3627,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const s = mk()
   const run = (set) => {
     s.writeSeq += 1
-    settler(s, { tool: 'bash', args: { command: 'npx jest' }, ok: false, exit: 1, atStep: s.writeSeq * 2, text: jestOut(set) })
+    settler(s, { tool: 'bash', args: { command: 'npx jest' }, ok: false, exit: 1, atStep: s.writeSeq * 2, text: jestOut(set) , cwd: 'C:/work' })
     return s.repairChain
   }
   const c1 = run([['one', 2, 1], ['two', 4, 3]])
@@ -3641,12 +3641,14 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 30g：O 用条目交集判复发 —— 老失败里又添一条新的，仍算「同一个失败回来了」。
 {
   const one = failureSetOf(tscA)
-  const key = measureKey('bash', { command: 'npx tsc --noEmit' })
+  // key 必须与 settler 内部算出的完全一致：measureKey 会把 cwd 拼进去（30a3），
+  // 手写一个不含 cwd 的 key 会在补上 cwd 之后对不上，O 于是查不到历史。
+  const key = measureKey('bash', { command: 'npx tsc --noEmit' }, 'C:/work')
   const recurring = settlerState({ writeSeq: 3, measureSeries: new Map([[key, { lastOk: true, lastWriteSeq: 2, flips: 0, recentFailSets: [[...one]] }]]) })
-  settler(recurring, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 10, text: tscA + '\n' + tscB })
+  settler(recurring, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 10, text: tscA + '\n' + tscB , cwd: 'C:/work' })
   check('settler O：整集合变了但与历史有交集 → flips +1', recurring.measureSeries.get(key)?.flips === 1, 'flips=' + recurring.measureSeries.get(key)?.flips)
   const fresh = settlerState({ writeSeq: 3, measureSeries: new Map([[key, { lastOk: true, lastWriteSeq: 2, flips: 0, recentFailSets: [[...failureSetOf(tscB)]] }]]) })
-  settler(fresh, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 10, text: tscA })
+  settler(fresh, { tool: 'bash', args: { command: 'npx tsc --noEmit' }, ok: false, exit: 1, atStep: 10, text: tscA , cwd: 'C:/work' })
   check('settler O：零交集（健康 TDD 的新红）→ 不计翻转', fresh.measureSeries.get(key)?.flips === 0, 'flips=' + fresh.measureSeries.get(key)?.flips)
 }
 // ── 30h：部分清除也解除武装（C 误报的直接根因）
@@ -3670,7 +3672,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // ── 30i：失败的测量既不给 C 也不给 A 新的开口额度（没带来新事实，现场还在）
 {
   const s = settlerState({ fired: { A: 1, B: 0, C: 1, F: 0, P: 0, M: 0 } })
-  settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: false, exit: 1, atStep: 6, text: '[exit code: 1]' })
+  settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: false, exit: 1, atStep: 6, text: '[exit code: 1]' , cwd: 'C:/work' })
   check('settler 失败测量：fired.C 保持 1（不重新武装）', s.fired.C === 1, 'C=' + s.fired.C)
   check('settler 失败测量：fired.A 保持 1（D5：失败的测量不算「测过了」）', s.fired.A === 1, 'A=' + s.fired.A)
 }
@@ -3876,6 +3878,160 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     'settler 就地测量：失败的测量不兑现上膛',
     failedCleared === 0 && failed.measureArmed === true && failed.blindWrites === 4,
     'cleared=' + failedCleared + ' armed=' + failed.measureArmed + ' blind=' + failed.blindWrites
+  )
+}
+
+// ── 30n：两轴分流 —— `--fix` 解武装但不清账（A 类 P0 的正解）
+//
+// 这是拆轴的**唯一**存在理由，所以必须在这里锁住，否则下次有人图省事把
+// `checked || got` 改回 `checked`，测试不会红。
+//
+// 现场（真机形态）：改 4 处 → `npx eslint --fix src/`。
+//   · 旧行为：measure=true → 清空 streakEdits、blindWrites 归零、武装解除。
+//     结果「改了 4 处从没验证过」被一条格式化命令洗成「已验证」。
+//   · 只有 verifies：A 的账本保住了，但 C 也一起不解 —— 模型确实看见了改后的
+//     代码（--fix 打印了它改了什么），「一次都没回头看过」这句话与事实相反，
+//     之后 blindWrites 继续累积到撞线，撞线时说的话是错的。
+//   · 两轴：解武装（got）+ 不清账（!checked）。两句话各自成立。
+{
+  const s = settlerState({
+    streakEdits: new Map([['C:/work/src/a.js', 4]]),
+    blindWrites: 4,
+    measureArmed: true,
+    wroteWhileArmed: true,
+    fired: { A: 2, B: 0, C: 1, F: 0, O: 0, P: 0, M: 0 }
+  })
+  const cleared = settler(s, {
+    tool: 'bash',
+    args: { command: 'npx eslint --fix src/' },
+    ok: true,
+    exit: 0,
+    atStep: 12,
+    text: 'fixed 3 problems',
+    cwd: 'C:/work',
+    obtains: true,
+    verifies: false
+  })
+  check(
+    '30n 两轴：--fix 一条 streakEdits 都不清（改文件不是验证）',
+    cleared === 0 && s.streakEdits.get('C:/work/src/a.js') === 4,
+    'cleared=' + cleared + ' size=' + s.streakEdits.size + ' n=' + s.streakEdits.get('C:/work/src/a.js')
+  )
+  // C 的文案是「中间没有跑过任何验证」。`--fix` 跑完，那句话**仍然成立** ——
+  // 它改了文件，没有验证任何东西。所以武装保留。这一条是拆轴时最容易搞反的地方：
+  // 直觉说「模型看见新代码了，视野回来了」，但闸门说的是「没验证过」，两句话不同。
+  // 若哪天有人把 obtains 接到这一支上，这条会立刻 red。
+  check(
+    '30n 两轴：--fix 不解除武装（它没验证任何东西，C 那句话仍成立）',
+    s.measureArmed === true && s.blindWrites === 4,
+    'armed=' + s.measureArmed + ' blind=' + s.blindWrites
+  )
+  check(
+    '30n 两轴：--fix 不重新武装 A（证据没变，同一句话不该再说一遍）',
+    s.fired.A === 2,
+    'fired.A=' + s.fired.A
+  )
+
+  // 反向：真测量两轴都为真 → 照旧清账、解武装、重新武装 A。拆轴不能把正常路径搞坏。
+  const t = settlerState({
+    streakEdits: new Map([['C:/work/src/a.js', 4]]),
+    blindWrites: 4,
+    measureArmed: true,
+    wroteWhileArmed: true,
+    fired: { A: 2, B: 0, C: 1, F: 0, O: 0, P: 0, M: 0 }
+  })
+  const tCleared = settler(t, {
+    tool: 'bash',
+    args: { command: 'npm test' },
+    ok: true,
+    exit: 0,
+    atStep: 12,
+    text: 'ok',
+    cwd: 'C:/work',
+    obtains: true,
+    verifies: true
+  })
+  check(
+    '30n 两轴：真测量照旧清账 + 解武装 + 重新武装 A',
+    tCleared === 1 && t.streakEdits.size === 0 && t.measureArmed === false &&
+      t.blindWrites === 0 && t.fired.A === 0,
+    'cleared=' + tCleared + ' size=' + t.streakEdits.size + ' armed=' + t.measureArmed +
+      ' blind=' + t.blindWrites + ' firedA=' + t.fired.A
+  )
+
+  // 失败时两轴一律不动（D5）：红的 --fix 连视野都算不上 —— 它没跑完。
+  const f = settlerState({
+    streakEdits: new Map([['C:/work/src/a.js', 4]]),
+    blindWrites: 4,
+    measureArmed: true,
+    wroteWhileArmed: true
+  })
+  const fCleared = settler(f, {
+    tool: 'bash',
+    args: { command: 'npx eslint --fix src/' },
+    ok: false,
+    exit: 1,
+    atStep: 12,
+    text: 'error',
+    cwd: 'C:/work',
+    obtains: true,
+    verifies: false
+  })
+  check(
+    '30n 两轴：失败的 --fix 既不清账也不解武装',
+    fCleared === 0 && f.streakEdits.size === 1 && f.measureArmed === true && f.blindWrites === 4,
+    'cleared=' + fCleared + ' size=' + f.streakEdits.size + ' armed=' + f.measureArmed + ' blind=' + f.blindWrites
+  )
+}
+
+// ── 30o：`measure` 行是回路的账，只有 verifies 才写
+//
+// 面板的 `measures.total`、注入行的 `measured=yes` 回填、`telemetryAnomaly` 的
+// callId 配对，三者都读这一行。`--fix` 写进来会让它们一起把「改了 4 处然后
+// 格式化了一下」读成「验证过了」—— 面板数字是对的，只是它数的是另一件事。
+//
+// 这条守的是**写日志的条件**，不是判据本身：判据那边 30n 已经锁了。
+// 两处都要锁，因为中间隔着一个 `record()` 调用，删掉那个 if 不会有任何类型错误。
+{
+  const state = settlerState({
+    streakEdits: new Map([['C:/work/src/a.js', 4]]),
+    blindWrites: 4,
+    measureArmed: true,
+    wroteWhileArmed: true
+  })
+  // 直接走结算器看不到 record()；这里改用 deliverer 的日志断言路径太绕，
+  // 改为断言 `lastMeasure` 的两轴 —— 它是 record 决策的输入，也是审计读的那份。
+  settler(state, {
+    tool: 'bash',
+    args: { command: 'npx eslint --fix src/' },
+    ok: true,
+    exit: 0,
+    atStep: 7,
+    text: 'fixed',
+    cwd: 'C:/work',
+    obtains: true,
+    verifies: false
+  })
+  check(
+    '30o lastMeasure 记下两轴：--fix 是 obtains=true / verifies=false',
+    state.lastMeasure.obtains === true && state.lastMeasure.verifies === false,
+    JSON.stringify(state.lastMeasure)
+  )
+  settler(state, {
+    tool: 'bash',
+    args: { command: 'npm test' },
+    ok: true,
+    exit: 0,
+    atStep: 9,
+    text: 'ok',
+    cwd: 'C:/work',
+    obtains: true,
+    verifies: true
+  })
+  check(
+    '30o lastMeasure 记下两轴：npm test 两轴都为真',
+    state.lastMeasure.obtains === true && state.lastMeasure.verifies === true,
+    JSON.stringify(state.lastMeasure)
   )
 }
 
@@ -4582,6 +4738,42 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     vetoed.measure === false && vetoed.rule === 'write-mode',
     'measure=' + vetoed.measure + ' rule=' + vetoed.rule
   )
+
+  // 两轴口径锁：`--fix` 改完文件，文件确实变成新样子 —— 这是**新事实**（obtains），
+  // 但「它现在对不对」没有被回答（verifies=false）。旧的单轴实现把这两件事压成
+  // 一个 measure=false，于是 C 那边永远解不开：改完真的跑过构建，模型却继续
+  // 被当成在盲飞。锁住 obtains=true，任何人把它改回 false 都会在这里 red。
+  check(
+    'A：改文件类命令 obtains=true（取得事实）但 verifies=false（未证明正确）',
+    vetoed.obtains === true && vetoed.verifies === false,
+    'obtains=' + vetoed.obtains + ' verifies=' + vetoed.verifies
+  )
+
+  // 反过来：真测量必须两轴都为真，且 measure 保持 true（公共判据 isMeasurement 挂在它上面）。
+  const real = measureVerdict('ops_bash', { command: 'npm test' }, cfg)
+  check(
+    'A：真测量 obtains/verifies/measure 三者为真',
+    real.obtains === true && real.verifies === true && real.measure === true,
+    'obtains=' + real.obtains + ' verifies=' + real.verifies + ' measure=' + real.measure
+  )
+
+  // description-intent 是唯一的 low：它算「看见了点东西」，不算「验证过」。
+  // 旧实现在这里 measure=true 且能清 A 的账 —— 一句「我来测一下」就能洗白盲改。
+  const selfReport = measureVerdict('ops_bash', { command: 'echo start', description: '测试一下这个函数' }, cfg)
+  check(
+    'A：自述在测 obtains=true / verifies=false（不再能清盲改计数）',
+    selfReport.obtains === true && selfReport.verifies === false && selfReport.confidence === 'low',
+    'obtains=' + selfReport.obtains + ' verifies=' + selfReport.verifies + ' conf=' + selfReport.confidence
+  )
+
+  // 不命中任何判据时四条轴必须齐全，否则日志里又出现 rule=undefined。
+  const nothing = measureVerdict('ops_bash', { command: 'cat src/a.js' }, cfg)
+  check(
+    'A：未命中判据时 obtains/verifies/measure 全为 false 且 rule 有值',
+    nothing.obtains === false && nothing.verifies === false && nothing.measure === false &&
+      typeof nothing.rule === 'string' && nothing.rule.length > 0,
+    JSON.stringify(nothing)
+  )
 }
 
 // ── 70b3. 多段命令里任一段是测量 → 整条命令就是测量（A 类 P0 的姊妹缺口）
@@ -5278,13 +5470,13 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 
   const one = failureSetOf(tscA)
   const s = settlerState({ writeSeq: 2, lastFailWriteSeq: 1, repairChain: 2, lastFailSet: one, seenFailTargets: failureTargetsOf(one) })
-  settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: false, exit: 1, atStep: 3, text: '[exit code: 1]' })
+  settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: false, exit: 1, atStep: 3, text: '[exit code: 1]' , cwd: 'C:/work' })
   check('β：认不出的红不清补丁链（也不会被读成收缩）', s.repairChain === 2, 'chain=' + s.repairChain)
   check('β：认不出的红不改写 lastFailSet', s.lastFailSet === one, 'size=' + s.lastFailSet.size)
 
   // 对照：真的没有失败（健康输出）时清链是正确行为，不能被 β 挡住。
   const okState = settlerState({ writeSeq: 2, lastFailWriteSeq: 1, repairChain: 2, lastFailSet: one, seenFailTargets: failureTargetsOf(one) })
-  settler(okState, { tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0, atStep: 3, text: 'ok 12 tests passed' })
+  settler(okState, { tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0, atStep: 3, text: 'ok 12 tests passed' , cwd: 'C:/work' })
   check('β：一次成功测量照常清链', okState.repairChain === 0 && okState.lastFailSet.size === 0, 'chain=' + okState.repairChain)
 }
 
