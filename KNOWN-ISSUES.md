@@ -3,8 +3,8 @@
 > 本文件记录 **当前版本里已知但尚未解决** 的问题，按「影响面 × 可观察性」分级。
 > 这里每一条都经过实测或逐行核对，并带代码位置；写下来是为了让下一轮审查不再把它们当成新发现重捞一遍。
 >
-> - 对应版本：0.4.6（`package.json` 已升到 0.4.6，tag 待打）；0.3.9 的条目在下方标注「0.4.0 已关闭」
-> - 用例基线：sim 448/448（默认 / posix / linux 三套变体各一遍）、execution 10/10、watch 43/43（三套变体各一遍）、panel 190/190（slow 191/191，slow 变体多一条）、client 16/16
+> - 对应版本：0.4.7（`package.json` 0.4.7，tag `v0.4.7` 已打）；0.3.9 条目标注「0.4.0 已关闭」，判据层条目标注「0.4.7 已关闭」
+> - 用例基线：sim 465/465（默认 / posix / linux 三套变体各一遍）、execution 16/16、watch 50/50（三套变体各一遍）、panel 190/190（slow 191/191，slow 变体多一条）、client 16/16
 > - 相关文档：`README.md` 的「适用范围与边界」记录的是**设计上接受的边界**，本文件记录的是**实现上尚未修掉的问题**，`CHANGELOG.md` 记录的是**已经修掉的问题**。历次审查的原始文档已不再单独保留（结论并进这两份），需要论证过程时查 git 历史。
 > - **0.4.0 影响面评估**在最前面（第 16 行起）：那一节是「换判据」这次改动单独的一份评估，含 1 条真回归（L1-1，A 信号失效，**0.4.2 已修复**）与 3 条未关闭的 P1。读本文件先读那一节。
 
@@ -30,10 +30,10 @@
 | L1-4 | 同一步「先写后测」的写入洗不白，下一步必误报 C | **P1** | `lib/index.js:4124` |
 | L1-5 | 日志文件落在 cwd 内即自污染（`.txt`/`.jsonl`/`.md`） | P2 | `lib/index.js:309-313` |
 | L1-6 | 模型零动作、用户 IDE 保存也计入盲改并触发 A/C | P2 | `lib/index.js:3970` |
-| L1-7 | `watchIo` 部分注入 → 完全静默失明，连 `watch-degraded` 都没有 | P2 | `lib/index.js:3079` |
+| L1-7 | ~~`watchIo` 部分注入 → 完全静默失明~~（**0.4.7 已关闭**：缺 fs 注入改为当场抛 TypeError，由 scan-failed 分支落 `watch-degraded`） | 已关闭 | `lib/watch.js:158` |
 | L1-8 | `cwd` 不存在/不是字符串 → 零日志 | P3 | `lib/index.js:3976` |
-| L1-9 | 点目录（`.github` 等源码目录）整棵跳过 | P3（已记录） | `lib/watch.js:150` |
-| L1-10 | 自定义 `excludePaths` 整体替换默认，`node_modules` 不再被排除 | P2 | `lib/index.js:479` |
+| L1-9 | ~~点目录（`.github` 等源码目录）整棵跳过~~（**0.4.7 已关闭**：改按 `DOT_SKIP_DIRS` 判断，两侧共用同一份名单） | 已关闭 | `lib/watch.js:222` |
+| L1-10 | ~~自定义 `excludePaths` 整体替换默认~~（**0.4.7 已关闭**：`toRegExpUnion` 改成并集） | 已关闭 | `lib/index.js:530` |
 | L1-11 | `bin/` `obj/` 等构建产物目录未排除 | P2 | `lib/watch.js:SKIP_DIRS` |
 | L1-12 | 路径大小写不归一，同一文件被计两次 | P2 | `lib/watch.js:66` |
 | L1-13 | 每步固定税：20000 文件 664–719 ms/步 | P2 | `lib/index.js:4002` |
@@ -229,9 +229,9 @@ L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工�
 | L1-4 | 同一步「先写后测」的写入洗不白，下一步必误报 C | P1 | `lib/index.js:4124` |
 | L1-5 | 日志文件落在 cwd 内即自污染（`.txt`/`.jsonl`/`.md`） | P2 | `lib/index.js:309-313` |
 | L1-6 | 模型零动作、用户 IDE 保存也计入盲改并触发 A/C | P2 | `lib/index.js:3970` |
-| L1-7 | `watchIo` 部分注入 → 完全静默失明，连 `watch-degraded` 都没有 | P2 | `lib/index.js:3079` |
+| L1-7 | ~~`watchIo` 部分注入 → 完全静默失明~~（**0.4.7 已关闭**：缺 fs 注入改为当场抛 TypeError，由 scan-failed 分支落 `watch-degraded`） | 已关闭 | `lib/watch.js:158` |
 | L1-8 | `cwd` 不存在/不是字符串 → 零日志 | P3 | `lib/index.js:3976` |
-| L1-10 | 自定义 `excludePaths` 整体替换默认，`node_modules` 不再被排除 | P2 | `lib/index.js:479` |
+| L1-10 | ~~自定义 `excludePaths` 整体替换默认~~（**0.4.7 已关闭**：`toRegExpUnion` 改成并集） | 已关闭 | `lib/index.js:530` |
 | L1-11 | `bin/` `obj/` 等构建产物目录未排除 | P2 | `lib/watch.js` `SKIP_DIRS` |
 | L1-12 | 路径大小写不归一，同一文件被计两次 | P2 | `lib/watch.js:66` |
 | L1-13 | 每步固定税：20000 文件 664–719 ms/步 | P2 | `lib/index.js:4002` |
