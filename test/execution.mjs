@@ -49,3 +49,29 @@ if (failures.length > 0) {
   console.error(`${failures.length} execution ledger checks failed`)
   process.exit(1)
 }
+
+// ── confidence 必须跟着调用走，不能硬编码 high（G 类）
+//
+// measureVerdict 的六条判据证据强度不同：`description-intent` 是唯一一条
+// 「只听模型自己说」的，判据里明确给 low。旧实现一律写成 high，于是面板的
+// byConfidence 分桶永远只有一个桶 —— 最弱证据与专用测量工具在数据上长得一样。
+{
+  const lowConf = classifyExecution({
+    call: { callId: 'c4', tool: 'ops_bash', args: { command: 'ls -la', description: '验证一下' }, measure: true, rule: 'description-intent', confidence: 'low' },
+    result: { isError: false, exitCode: 0, text: '' }
+  })
+  check('confidence：low 判据不被改写成 high', lowConf.confidence === 'low' && lowConf.rule === 'description-intent', JSON.stringify(lowConf))
+
+  const highConf = classifyExecution({
+    call: { callId: 'c5', tool: 'ops_bash', args: { command: 'npm test' }, measure: true, rule: 'command-whitelist', confidence: 'high' },
+    result: { isError: false, exitCode: 0, text: 'ok' }
+  })
+  check('confidence：high 判据照旧 high', highConf.confidence === 'high', highConf.confidence)
+
+  // 老日志 / 外部调用只传 measure 不传 confidence：兜底 high，不能变成 undefined。
+  const legacy = classifyExecution({
+    call: { callId: 'c6', tool: 'ops_bash', args: { command: 'npm test' }, measure: true },
+    result: { isError: false, exitCode: 0, text: 'ok' }
+  })
+  check('confidence：缺字段时兜底 high（不产生 undefined）', legacy.confidence === 'high' && legacy.rule === 'legacy-measurement', JSON.stringify(legacy))
+}

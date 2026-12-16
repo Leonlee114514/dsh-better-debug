@@ -14,6 +14,7 @@ import {
   classifyTool,
   isMeasurement,
   measureVerdict,
+  stripHeredocBodies,
   measureDirs,
   errorFingerprint,
   errorTargetOf,
@@ -1386,7 +1387,14 @@ check(
   const cases = [
     [[...measureDirs({ command: 'cd /home/u/projB && npm test' })], ['/home/u/projB'], 'POSIX cd 绝对路径'],
     [[...measureDirs({ command: 'cd C:/work/projB && npm test' })], ['C:/work/projB'], 'Windows cd 绝对路径'],
-    [[...measureDirs({ workdir: '/home/u', command: 'cd projB && npm test' })].sort(), ['/home/u', '/home/u/projB'].sort(), 'cd 相对路径靠 workdir 落地'],
+    // `cd projB && npm test` 的管辖范围**只有 projB**：工作目录被 cd 搬走了，
+    // workdir 本身不再参与。旧断言写的是 `['/home/u', '/home/u/projB']`（两个都在），
+    // 那正是 E 类 P0 —— 候选里留着 workspace，任何一次在别处跑的测试都能命中它，
+    // 于是「在 B 项目跑绿测试，A 项目改完没验证的记录被一起洗白」。
+    [[...measureDirs({ workdir: '/home/u', command: 'cd projB && npm test' })].sort(), ['/home/u/projB'], 'cd 相对路径靠 workdir 落地（workspace 不参与）'],
+    // 反向：命令**不在**开头 cd（先在本目录跑，之后才切目录）时，workspace 必须留着，
+    // 否则真跑过的账清不掉 —— 方向相反，是 C 多报。
+    [[...measureDirs({ workdir: '/home/u', command: 'npm test && cd projB && npm test' })].sort(), ['/home/u', '/home/u/projB'].sort(), 'cd 不在开头时 workspace 仍在管辖内'],
     [[...measureDirs({ command: 'cd projB && npm test' })], [], 'cd 相对又没有 workdir → 不猜'],
     [[...measureDirs({ workdir: '/home/u/projB', command: 'npm test' })], ['/home/u/projB'], 'workdir 原样'],
     [[...measureDirs({ command: 'npm test -- src/a.test.js' })], [], '测试文件路径不带绝对路径 → 不猜'],
@@ -3424,14 +3432,28 @@ const settler = createMeasureSettler({ cfg: { decayEditsOnVerify: true } })
 const tscA = "src/a.ts(12,9): error TS2322: Type 'string' is not assignable to type 'number'."
 const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 
-// 30a：测量不带目录 → 全部路径的盲改计数清零（那次测试覆盖了整个工作区）。
+// 30a：测量既没有路径、也没有会话 cwd → 无法归因，不动账本（A 类 P0 第 4 条）
+//
+// 这条用例原来守的是「命令里没有路径 = 管全部路径」，30a2 又把范围收到 cwd。
+// 两者合起来的真实含义是：**只有知道工作区在哪时**，「没有路径参数」才等于覆盖全部。
+// 一旦 cwd 也缺（宿主没给 / 老接口 / 外部调用），measureDirs 给空集合，旧实现
+// 把它读成「覆盖全部」→ 清空 streakEdits、解除上膛、blindWrites 归零。
+// 也就是最不知道范围的那一次测量，反而洗得最干净。
+//
+// 新口径：无法归因就不归因，只记 lastMeasure。方向是 C 多问一次，不是多清。
 {
   const s = settlerState({ streakEdits: new Map([['C:/work/src/a.js', 3]]), blindWrites: 4, measureArmed: true, wroteWhileArmed: true })
   const cleared = settler(s, { tool: 'bash', args: {}, ok: true, exit: 0, atStep: 4, text: 'ok' })
-  check('settler 无目录：streakEdits 清空，返回清掉的条数', cleared === 1 && s.streakEdits.size === 0, 'cleared=' + cleared + ' size=' + s.streakEdits.size)
-  check('settler 无目录：上膛解除', s.measureArmed === false && s.wroteWhileArmed === false, 'armed=' + s.measureArmed + ' wrote=' + s.wroteWhileArmed)
-  check('settler 无目录：盲改计数清零', s.blindWrites === 0, 'blindWrites=' + s.blindWrites)
-  check('settler 记下 lastMeasure 并推进 clock', s.lastMeasure?.atStep === 4 && s.lastMeasure.ok === true && s.clock === 1, JSON.stringify(s.lastMeasure) + ' clock=' + s.clock)
+  check('settler 无目录无 cwd：一条都不清（无法归因 ≠ 覆盖全部）', cleared === 0 && s.streakEdits.size === 1, 'cleared=' + cleared + ' size=' + s.streakEdits.size)
+  check('settler 无目录无 cwd：不解除上膛', s.measureArmed === true && s.blindWrites === 4, 'armed=' + s.measureArmed + ' blind=' + s.blindWrites)
+  check('settler 无目录无 cwd：仍记 lastMeasure 并推进 clock（测量事实照记）', s.lastMeasure?.atStep === 4 && s.lastMeasure.ok === true && s.clock === 1, JSON.stringify(s.lastMeasure) + ' clock=' + s.clock)
+
+  // 唯一例外：PTC 写入（run_code 里的 tools.write）位置本来就未知，没有任何可匹配的
+  // 目录，跑过任何一次测量都是它唯一能拿到的证据。这一支必须留着，否则纯 PTC 会话里
+  // C 退化成「每次写入都开口」。
+  const ptc = settlerState({ streakEdits: new Map(), blindWrites: 4, ptcWrites: 2, measureArmed: true, wroteWhileArmed: true })
+  settler(ptc, { tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0, atStep: 5, text: 'ok' })
+  check('settler 无 cwd 但有待归因 PTC 写入：仍然算兑现', ptc.blindWrites === 0 && ptc.measureArmed === false, 'blind=' + ptc.blindWrites + ' armed=' + ptc.measureArmed)
 }
 
 // 30a2：裸命令 + 会话 cwd → 只清 cwd 下的路径（第四轮 F5）
@@ -3503,9 +3525,10 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 }
 
 // 30d：ok 测量重新武装 A / C / F / P，并把 futile 清零；B 不在此重新武装。
+// 必须带 cwd：无候选目录的测量现在无法归因（30a），既不清账也不算兑现。
 {
-  const s = settlerState({ fired: { A: 2, B: 1, C: 2, F: 1, P: 2, M: 0 }, futile: 3 })
-  settler(s, { tool: 'bash', args: {}, ok: true, exit: 0, atStep: 7, text: 'ok' })
+  const s = settlerState({ streakEdits: new Map([['C:/work/src/a.js', 3]]), fired: { A: 2, B: 1, C: 2, F: 1, P: 2, M: 0 }, futile: 3 })
+  settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0, atStep: 7, text: 'ok', cwd: 'C:/work' })
   check('settler ok：A/C/F/P 重新武装、B 保持', s.fired.A === 0 && s.fired.C === 0 && s.fired.F === 0 && s.fired.P === 0 && s.fired.B === 1, JSON.stringify(s.fired))
   check('settler ok：futile 清零', s.futile === 0, 'futile=' + s.futile)
 }
@@ -3701,10 +3724,11 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('settler PTC：带目录的测量照样解除武装', s.measureArmed === false && s.wroteWhileArmed === false, 'armed=' + s.measureArmed + ' wrote=' + s.wroteWhileArmed)
   check('settler PTC：盲改与 PTC 计数一起归零', s.blindWrites === 0 && s.ptcWrites === 0, 'blind=' + s.blindWrites + ' ptc=' + s.ptcWrites)
 
-  // 裸测量（无目录）：本来就管全部路径，即使 streakEdits 空也要解除。
+  // 裸测量 + cwd：管得到 cwd，即使 streakEdits 空也要解除（30a 之后必须带 cwd，
+  // 否则「无候选目录」会走无法归因那一支，见 30a3）。
   const bare = settlerState({ blindWrites: 5, measureArmed: true, wroteWhileArmed: true })
-  const bareCleared = settler(bare, { tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0, atStep: 3, text: 'ok' })
-  check('settler 裸测量：没有 streakEdits 也解除武装', bareCleared === 0 && bare.measureArmed === false && bare.blindWrites === 0, 'cleared=' + bareCleared + ' armed=' + bare.measureArmed)
+  const bareCleared = settler(bare, { tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0, atStep: 3, text: 'ok', cwd: 'C:/work' })
+  check('settler 裸测量（有 cwd）：没有 streakEdits 也解除武装', bareCleared === 0 && bare.measureArmed === false && bare.blindWrites === 0, 'cleared=' + bareCleared + ' armed=' + bare.measureArmed)
 
   // 反向守卫：带目录 + 目录不匹配 + 没有 PTC 写入 → 仍然保留武装。
   // 「别的目录的测量不该替这个目录洗白」这条设计不能顺手破掉。
@@ -4191,6 +4215,34 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('excludePaths: 默认值不排除 /work/gen/，三次改仍落 A', has(def, '同一个文件累计改了') !== void 0, 'signals=' + injections(def))
   check('excludePaths 自定义命中 → 三次改完全不计入', custom.length === 0, 'signals=' + injections(custom))
   check('excludePaths 自定义未命中 → 照常落 A', has(other, '同一个文件累计改了') !== void 0, 'signals=' + injections(other))
+
+  // P1-11：用户值必须**并集**内置默认，不能整体替换。
+  //
+  // 语义上这个键是「别把这些当我的代码」，而默认排除的 node_modules / 锁文件 /
+  // *.log / *.map 对任何项目都成立。整体替换时，用户只要加一个自己的生成目录，
+  // 默认那一条就整条失效 —— 一个构建产物就能把 blindWrites 推过线。
+  const unionCases = [
+    ['C:/work/node_modules/x/index.js', 'node_modules 仍在默认里'],
+    ['C:/work/dist/app.js', 'dist 仍在默认里'],
+    ['C:/work/src/__pycache__/a.pyc', '__pycache__ 仍在默认里'],
+    ['C:/work/target/debug/x.rs', 'target 仍在默认里'],
+    ['C:/work/pnpm-lock.yaml', '锁文件仍在默认里'],
+    ['C:/work/logs/run.log', '*.log 仍在默认里']
+  ]
+  const leaked = []
+  for (const [target, label] of unionCases) {
+    const res = await run({ excludePaths: '(^|/)gen/' }, target)
+    if (res.length !== 0) leaked.push(label + ' → ' + injections(res))
+  }
+  check('excludePaths：自定义值并集默认，默认排除项不被挤掉', leaked.length === 0, leaked.join(' | '))
+
+  // 反向守卫：并集不能顺手把「用户没排除的东西」也排掉。
+  const keptGen = await run({ excludePaths: '(^|/)gen/' }, 'C:/work/src/main.js')
+  check(
+    'excludePaths：并集不误伤（用户规则之外、默认之外照常计数）',
+    has(keptGen, '同一个文件累计改了') !== void 0,
+    'signals=' + injections(keptGen)
+  )
 }
 // ── 65. 指纹换轴：换用例名不再被当成「同一个错重复」
 //
@@ -4450,6 +4502,196 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('测量白名单：负样本一条都不命中（否则一行 cat 就能洗白 C）', negativeHits.length === 0, negativeHits.join(' | '))
 }
 
+// ── 70b2. 改文件 / 永不退出 / 只装类型的 flag 必须否决「测量」身份（A 类 P0）
+//
+// 命令头锚点挡住了 `cat x | grep jest`，但**挡不住带 flag 的真命令**：
+// `npx eslint --fix src/` 的命令头确实是 eslint，可它改文件、不产出任何关于正确性的
+// 新信息 —— 认成测量等于给了「改 N 处没验证」一条 `--fix` 的洗白路径，而这是日常命令。
+//
+// 实测（修前）：`eslint . --fix` / `ruff check --fix .` / `cargo clippy --fix` /
+// `npm test -- --watch`（永不退出）/ `jest --updateSnapshot` / `mypy . --install-types`
+// 全部 measure=true 且把 streakEdits 清空、blindWrites 归零、武装解除。
+// 反例 `prettier --write .` 因为根本不在白名单里反而保住了状态 —— 说明白名单是
+// 唯一防线，而它缺 flag 维度。
+//
+// 判据方向：这些 flag 让「命令跑过」与「验证过」脱钩，所以否决的是**测量身份**
+// （obtains/verifies 都为假），不是「命令合法」。被否决的命令仍然算一次普通执行。
+{
+  const cfg = { measureCommands: DEFAULT_MEASURE_COMMANDS, measureIntent: /验证|测试/i }
+  const writes = [
+    ['npx eslint --fix src/', 'eslint --fix'],
+    ['eslint . --fix', 'eslint --fix（无 npx）'],
+    ['ruff check --fix .', 'ruff --fix'],
+    ['cargo clippy --fix', 'cargo clippy --fix'],
+    ['cargo fix --allow-dirty', 'cargo fix'],
+    ['gofmt -w .', 'gofmt -w 直接改文件'],
+    ['goimports -w ./...', 'goimports -w 直接改文件'],
+    ['npm test -- --watch', '--watch：永不退出，拿不到结论'],
+    ['vitest --watch', 'vitest watch 模式'],
+    ['tsc --watch', 'tsc watch 永不退出'],
+    ['jest --updateSnapshot', 'jest 改快照文件'],
+    ['jest -u', 'jest 短 flag'],
+    ['mypy . --install-types', 'mypy 装包'],
+    ['npm run lint -- --fix', 'run 脚本转发 flag'],
+    ['npx prettier --write .', 'prettier 改文件（本来就不在白名单）']
+  ]
+  const wrong = writes
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).measure === true)
+    .map(([, label]) => label)
+  check('A：改文件 / watch / 装依赖类 flag 一律不算测量', wrong.length === 0, wrong.join(' | '))
+
+  // 反向守卫：正常测量不能被这条否决顺手杀掉。每一格都对应一条真实跑法。
+  const keeps = [
+    ['npm test', '裸 npm test'],
+    ['npx tsc --noEmit', '--noEmit 是只读'],
+    ['eslint .', 'eslint 不带 flag（只报不改）'],
+    ['ruff check .', 'ruff check 不带 --fix'],
+    ['cargo clippy', 'cargo clippy 不带 --fix'],
+    ['jest', 'jest 默认单跑'],
+    ['mypy .', 'mypy 不带 --install-types'],
+    ['npm test -- --run', '--run 是一次性'],
+    ['pytest -q --maxfail=1', '普通 pytest 参数'],
+    ['node --test', 'node --test'],
+    ['cd C:/proj && npm test', '带 cd 前缀'],
+    // `--write` 作为**被测量脚本的参数**出现时同样不该否决整条命令：
+    // `node probe.mjs --write` 是探针自己写报告，命令本身仍在产出结论。
+    ['node probe.mjs', '跑探针脚本']
+  ]
+  const missed = keeps
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).measure !== true)
+    .map(([, label]) => label)
+  check('A：正常测量不被 flag 否决误杀', missed.length === 0, missed.join(' | '))
+
+  // 引号里的 flag 是**取值**不是 flag：`grep -rn -- "--fix" src/` 是搜这个词，
+  // 不该因为搜索词长得像 flag 就被判成改文件。这类命令本来就不算测量，
+  // 所以断言的是「没被 write-mode 否决」，而不是「算测量」。
+  const quotedValues = [
+    ['grep -rn -- "--fix" src/', 'grep 搜 --fix'],
+    ['pytest -k "--fix"', 'pytest 用 -k 筛 --fix'],
+    ['rg -- "--write" .', 'rg 搜 --write']
+  ]
+  const vetoedByValue = quotedValues
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).rule === 'write-mode')
+    .map(([, label]) => label)
+  check('A：引号里的 flag 当取值，不否决', vetoedByValue.length === 0, vetoedByValue.join(' | '))
+
+  // 否决必须带自己的 rule，否则日志里读成「压根不是命令」而不是「是命令但不算验证」。
+  const vetoed = measureVerdict('ops_bash', { command: 'eslint . --fix' }, cfg)
+  check(
+    'A：被否决的命令保留自己的 rule（可区分「不是命令」与「是命令但不验证」）',
+    vetoed.measure === false && vetoed.rule === 'write-mode',
+    'measure=' + vetoed.measure + ' rule=' + vetoed.rule
+  )
+}
+
+// ── 70b3. 多段命令里任一段是测量 → 整条命令就是测量（A 类 P0 的姊妹缺口）
+//
+// 命令头锚点 `^\s*(?:cd …&&)?(?:MEASURE_HEAD)` 只认**第一段**。于是：
+//   · `echo hi && npm test`   → 命令头是 echo → 不算测量
+//   · `cd src\neslint .`      → 第一段是 cd src，第二段不在锚点上
+// 这两种都是真实形态（跑前先打印、先切目录再跑），而它们被判「没测量」。
+// 方向是**漏认**：C 会在真跑过测试之后仍然开口，属于误报，正是最刺人的那种。
+//
+// 判据必须与 flag 否决共用同一次切段，否则会出现「多段里带 --fix 被认成测量」
+// 的反向洗白（那是 A 类本来的 P0，不能因为放宽多段而复活）。
+{
+  const cfg = { measureCommands: DEFAULT_MEASURE_COMMANDS, measureIntent: /验证|测试/i }
+  const multiline = [
+    ['echo hi && npm test', '&& 串联'],
+    ['echo hi; npm test', '分号串联'],
+    ['echo hi\nnpm test', '换行脚本'],
+    ['cd src && npx eslint .', 'cd + eslint'],
+    ['cd "C:/proj" && npm run build && pytest -q', '三段，最后一段是测量'],
+    ['ls -la\necho ---\nnpx tsc --noEmit', '多行，末段是测量']
+  ]
+  const missed = multiline
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).measure !== true)
+    .map(([, label]) => label)
+  check('A：多段命令里任一段是测量就算测量（不许只认第一段）', missed.length === 0, missed.join(' | '))
+
+  // 反向守卫：多段里带 --fix 的仍然不算测量 —— 放宽多段不能把 A 类洗白复活。
+  const stillVetoed = [
+    ['echo hi && eslint . --fix', '&& 后 --fix'],
+    ['cd src\nnpx prettier --write .', '换行后 --write'],
+    ['npm run lint -- --fix', '转发 --fix']
+  ]
+  const leaked = stillVetoed
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).measure === true)
+    .map(([, label]) => label)
+  check('A：多段命令里的改文件 flag 仍然一票否决', leaked.length === 0, leaked.join(' | '))
+
+  // 纯写入的多段（没有任何一段是测量）不许被放宽成测量。
+  const pureWrites = [
+    ['echo hi && echo there', '两段 echo'],
+    ['cd src && ls -la', 'cd + ls'],
+    ['git add . && git commit -m x', 'git 串联']
+  ]
+  const fake = pureWrites
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).measure === true)
+    .map(([, label]) => label)
+  check('A：多段里没有任何一段是测量时仍不算测量', fake.length === 0, fake.join(' | '))
+
+  // 引号里的分隔符不是命令边界。
+  //
+  // 这是放宽多段匹配时最容易踩的坑：`echo "a; npm test"` 一旦按 `;` 切开，
+  // 第二段 `npm test"` 就会命中白名单 —— 一条只打印字符串的 echo 被判成测量。
+  // 真机上这类形态大量存在（提交信息、脚本参数、文档字符串都会写命令名），
+  // 认错的方向是「把提到当执行」，与 C 类那条纪律正好相反。
+  const quoted = [
+    ['echo "a; npm test"', '双引号里的分号'],
+    ["echo 'x && npm test'", '单引号里的 &&'],
+    ['git commit -m "fix: a; npm test 说明"', '提交信息里提到 npm test'],
+    ['node -e "console.log(1); // npm test"', 'node -e 字符串里提到'],
+    ['echo "npm test" && echo done', '两段都是 echo，其中一段含命令名'],
+    ['echo `npm test`', '反引号里的命令名（未真的执行白名单命令）']
+  ]
+  const quotedLeak = quoted
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).measure === true)
+    .map(([, label]) => label)
+  check('A：引号里的分隔符不算命令边界（提到不等于执行）', quotedLeak.length === 0, quotedLeak.join(' | '))
+}
+
+// ── 70c2. heredoc 正文是**数据**，不是命令（C 类 P0）
+//
+// `cat > x.sh <<'EOF'\npython probe.py\nEOF` 只做一件事：把那段文本写进文件。
+// 它一个进程都没起，更没跑那个探针。旧实现把整条命令（含 heredoc 正文）丢给
+// runsProbeScript，正文里的 `python probe.py` 于是被当成本次执行 —— 一次写入
+// 直接变成一次测量，C 被洗白。
+//
+// 实测（修前）：`cat > /tmp/x.sh <<'EOF' … python probe.py … EOF` → measure=true
+// rule=probe-script；`echo hi && bash <<'EOF' … python _probe_x.py … EOF` → 同样 true。
+// 后者更糟：命令头是 bash，正文被当命令行解析。
+{
+  const cfg = { measureCommands: DEFAULT_MEASURE_COMMANDS, measureIntent: /验证|测试/i }
+  const dataOnly = [
+    ["cat > /tmp/x.sh <<'EOF'\npython probe.py\nEOF", 'cat 写文件，正文是内容'],
+    ["cat > run.sh <<'EOF'\nnpm test\nEOF", 'cat 写一个含 npm test 的脚本'],
+    ["echo hi && bash <<'EOF'\npython _probe_x.py\nEOF", 'bash 吃 heredoc 标准输入'],
+    ["cat <<'EOF' > notes.md\nnpx tsc --noEmit\nEOF", '重定向在后'],
+    ['cat > x.sh <<EOF\npytest -q\nEOF', '不带引号的 heredoc'],
+    ["cat > x.sh <<-'EOF'\n\tpython probe.py\nEOF", '<<- 去缩进形态']
+  ]
+  const wrong = dataOnly
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).measure === true)
+    .map(([, label]) => label)
+  check('C：heredoc 正文里的命令不算执行', wrong.length === 0, wrong.join(' | '))
+
+  // 反向守卫：剥离只吞正文，不吞终止行之后的骨架。
+  //
+  // 注意这里断言的是**剥离本身**，不是 measureVerdict 的结论：白名单只锚第一条
+  // 命令（`cat …`），所以「写脚本 + 紧接着跑测试」在判据上仍算「不是测量」。
+  // 那个方向是安全的（C 多问一次），而把「写文件」认成「跑测试」不是。
+  const skeleton = stripHeredocBodies("cat > x.sh <<'EOF'\nbody\nEOF\nnpm test")
+  check('C：heredoc 剥离保留终止行之后的命令', /\nnpm test\s*$/.test(skeleton) && !skeleton.includes('body'), JSON.stringify(skeleton))
+
+  // 普通命令里的 `<<` 不是 heredoc（比较运算、参数），不能因为出现就吞掉后半句。
+  check(
+    'C：`a << b` 这种非 heredoc 用法不吃掉命令',
+    measureVerdict('ops_bash', { command: 'npm test -- --shard 1<<2' }, cfg).measure === true,
+    'measure=' + measureVerdict('ops_bash', { command: 'npm test -- --shard 1<<2' }, cfg).measure
+  )
+}
+
 // ── 70c. run_code 只认「真的调了工具」，注释与字符串里的命令名不算（F6）
 //
 // 旧实现对**整段 code 原文**跑 measureCommands，于是
@@ -4474,6 +4716,90 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   ]
   const wrong = rows.filter(([code, want]) => isMeasurement('run_code', { code }, cfg) !== want).map(([, , label]) => label)
   check('run_code：注释/字符串里的命令名不算测量，真调用算', wrong.length === 0, wrong.join(' | '))
+}
+
+// ── 70b4. `node --check` 是语法验证，粒度不该倒挂（B 类 P0）
+//
+// `npm run check` 算测量（命令白名单里有 `npm run check`），而它的内容就是把
+// 24 个文件逐个 `node --check`。于是同一件事两种粒度：
+//   整条 `npm run check` → 1 次测量
+//   逐个 `node --check f` → 0 次测量（旧行为）
+// 方向是**漏认**：真做了语法验证，闸门认为没验证。而 `node --check` 恰恰是本插件
+// 开发者最常用的 red 信号（见 AGENTS.md「要 red 信号用什么工具」），认不出来
+// 直接损伤可信度。
+//
+// 判据要窄：只认 `--check` / `--check=<file>` 这一种**只解析不执行**的形态。
+// `node --inspect` / `node --watch` / `node -e` 都不是验证，不许顺带认进来。
+{
+  const cfg = { measureCommands: DEFAULT_MEASURE_COMMANDS, measureIntent: /验证|测试/i }
+  const syntaxOnly = [
+    ['node --check lib/index.js', '--check + 相对路径'],
+    ['node --check src/whatever.mjs', '--check + 任意文件'],
+    ['node --check C:/proj/a.js', '--check + 绝对路径'],
+    ['node --check a.js && node --check b.js', '多段逐个 check'],
+    ['cd src && node --check index.js', 'cd 前缀'],
+    ['node --check=index.js', '--check= 形态']
+  ]
+  const missed = syntaxOnly
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).measure !== true)
+    .map(([, label]) => label)
+  check('B：node --check 是语法验证，必须算测量', missed.length === 0, missed.join(' | '))
+
+  // 反向守卫：不是语法检查的 node 形态不许被顺带认进来。
+  const notSyntax = [
+    ['node -e "console.log(1)"', 'node -e 执行代码'],
+    ['node --inspect app.js', '--inspect 调试'],
+    ['node app.js', '普通执行'],
+    ['node --watch app.js', '--watch 常驻'],
+    ['node --experimental-strip-types a.ts', '实验开关']
+  ]
+  const leaked = notSyntax
+    .filter(([cmd]) => measureVerdict('ops_bash', { command: cmd }, cfg).measure === true)
+    .map(([, label]) => label)
+  check('B：非语法检查的 node 形态不算测量', leaked.length === 0, leaked.join(' | '))
+}
+
+// ── 70b5. `cd 别处 && npm test` 不能清掉本目录的账（E 类 P0）
+//
+// `measureDirs` 把会话 cwd **无条件**放进候选集，于是候选里永远有「本目录」。
+// 匹配逻辑是 `candidate.startsWith(dir+'/') || dir.startsWith(candidate+'/')`，
+// 只要候选含本目录，任何一次测量都能命中本目录的任何 streakEdits ——
+// 「在 B 项目跑一次绿测试，A 项目改完没验证的记录被一起洗白」。
+//
+// 而 `test/sim.mjs` 里那条守卫用例名字就叫「settler 目录不匹配：没有 PTC 写入时
+// 武装保留」，它是绿的 —— 因为它**不传 cwd**，测的是一个生产环境不存在的调用形态。
+// 全文件 33 处 settler( 调用只有 5 处传 cwd，整组用例都跑在无 cwd 的老语义上。
+// 这条用例专门钉住「传了 cwd 但命令在别的目录」这个生产形态。
+{
+  const fresh = () =>
+    settlerState({
+      streakEdits: new Map([['C:/work/src/a.js', 3]]),
+      blindWrites: 4,
+      fired: { A: 0, B: 0, C: 1, F: 0, P: 0, M: 0 }
+    })
+
+  // 裸 npm test 在 cwd 跑：候选就是 cwd，清账正确（这条一直是绿的）。
+  const bare = fresh()
+  const bareCleared = settler(bare, { tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0, atStep: 4, text: 'ok', cwd: 'C:/work' })
+  check('E：裸 npm test 在 cwd 跑，覆盖本目录', bareCleared === 1, 'cleared=' + bareCleared)
+
+  // **关键**：传了 cwd，但命令 cd 到别的目录。生产路径就是这么调的
+  // （`lib/index.js` 的 settleMeasure 传 `cwd: session.header?.cwd`）。
+  const elsewhere = fresh()
+  const elsewhereCleared = settler(elsewhere, {
+    tool: 'bash',
+    args: { command: 'cd C:/other && npm test' },
+    ok: true,
+    exit: 0,
+    atStep: 4,
+    text: 'ok',
+    cwd: 'C:/work'
+  })
+  check(
+    'E：cd 到别的目录跑测试，不得清本目录的账',
+    elsewhereCleared === 0 && elsewhere.fired.C === 1,
+    'cleared=' + elsewhereCleared + ' firedC=' + elsewhere.fired.C
+  )
 }
 
 // ── 70d. 引用判定的分母：逐行建 gram，不跨行边界（第四轮 F13）

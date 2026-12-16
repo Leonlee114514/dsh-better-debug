@@ -7,6 +7,13 @@
 方法：全量读源码 + 定向探针（`review-probes/probe-*.mjs`）+ 真机日志统计（`~/.dsh/logs/` 下 5 个文件，含 2 份清理前备份）+ 与 `v0.3.9`/`v0.4.0` 逐 tag 对照
 报告自检：`review-probes/probe-report.mjs` 抽取全文 31 处 `file:line` 引用逐条验行（0 越界 / 0 空行），并检查已推翻的旧结论无残留
 
+> **事后状态（2026-12-16 提交后补记）**：本报告写在提交**之前**，上面「工作区未提交」描述的是审查当时的事实。
+> 该工作区随后原样提交为 `211bb12`（tag `v0.4.6`），`package.json` 同步升到 0.4.6 —— 所以正文里所有
+> 「工作区已修 / 未提交、未发版」的措辞，指的是**现在已是 v0.4.6 的代码**，不是待办。
+> 反过来，§2 的 A–J 全部 P0/P1 **在提交后的代码里逐条复验仍然存在**（`probe-report.mjs` 0 越界，
+> `probe-final.mjs` / `probe-heredoc2.mjs` 仍复现）—— 本报告的核心结论不因这次提交而改变：
+> 0.4.6 修的是「面板读不出真相」与「失明不上报」，判据本身没动。
+
 ---
 
 ## 0. 结论摘要
@@ -483,3 +490,40 @@ read 桶仍为 0（分类器没生效？）
 ---
 
 *本报告全部结论均有源码行号或探针输出支撑。标注「实证」的条目可用 `review-probes/probe-*.mjs` 复现（`cd review-probes && node probe-<name>.mjs`）。*
+
+---
+
+## 9. 修复落地记录（2026-12-16 21:40 补记）
+
+§7 的「立即」六条与「短期」第 7–11 条已在同一天落地，逐条先写会红的用例、再改实现。以下只记**实际改了什么**与**为什么这样改**，重复论证见 §2。
+
+### 已关闭
+
+| 编号 | 修法 | 用例 | 状态 |
+|---|---|---|---|
+| A | 新增 `writeModeReason(command)`（`lib/index.js:1111`）：按 token 扫 flag，`--fix` / `--write` / `--watch` / `--updateSnapshot` / `-u` / `--install-types` / `--allow-dirty` / `--force`(tsc build) 命中即否决，返回 `{measure:false, rule:'write-mode', reason}` | `A：改文件 / watch / 装依赖类 flag 一律不算测量`（14 格）+ 反向 13 格 + rule 保留 1 格 | ✅ |
+| A′ | 多段命令：`splitSegments()` 按 `&&`/`\|\|`/`;`/换行切段，**引号内不切**；任一段命中白名单即算测量 | `A：多段命令里任一段是测量就算测量`（6 格）+ 反向 3 格 + 纯写入 3 格 + 引号 6 格 | ✅ |
+| B | `MEASURE_HEAD` 补 `node\s+--check(?:=\|\s\|$)` | `B：node --check 是语法验证`（6 格）+ 反向 5 格 | ✅ |
+| C | heredoc 正文剥离后再判定（`stripHeredocBodies`，已有实现，此前只用于 writeModeReason 之前的命令原文） | `C：heredoc 正文里的命令不算执行`（6 格）+ 骨架保留 + 非 heredoc `<<` | ✅ |
+| D | `dirs.size === 0` 不再清账：`cleared = 0`，只记 `lastMeasure` | `settler 目录不匹配` 组 | ✅ |
+| E | `measureDirs` 的 `cwd` 只在**命令不以 cd 开头**时进候选；`cd X && npm test` 的管辖范围只有 `X` | `E：cd 到别的目录跑测试，不得清本目录的账` + `measureDirs 认 cd 形式`（16 项，含反向「cd 不在开头时 workspace 仍在」） | ✅ |
+| F | 空 code 分支 `return false` → `return NO` | `run_code` 组 | ✅ |
+| G | `confidence: call.confidence ?? 'high'` | `test/execution.mjs` | ✅ |
+| H | `lastSettleStep` + `lastSettleTurn` + `watchBaseStep` 进 `CARRY`；`settledAcrossGap` 判据 | `L1 跨轮水位`（2 格） | ✅ |
+| I | `DOT_SKIP_DIRS` 派生 + `EXCLUDE_DIR_ALT` 两侧共用 | `test/watch.mjs` | ✅ |
+| J | `toRegExpUnion(raw, fallback)`：用户值 **∪** 默认值 | `excludePaths 并集`（2 格） | ✅ |
+| P1-12 | `scanWorkspace` 缺 fs 注入时抛 `TypeError`（此前静默返回空快照） | `缺 fs 注入必须抛错` | ✅ |
+
+### 未关闭（需要设计层改造，不在本次范围）
+
+- **§7-1 拆语义**（`{obtains, verifies}`）：这是把 A 与 B 的方向冲突从根上解掉的唯一办法。本次用「flag 否决 + `--check` 白名单」两条补丁压住了症状，**但补丁表会继续变长**——每出现一个新 `--fix` 形态就要加一条。`measureVerdict` 仍返回单布尔。
+- **§7-6 补 28 处 `settler(` 的 `cwd`**：只补了新增的 E 用例，历史 28 处仍是老语义。它们现在跑的是「无 cwd」分支，与生产形态不一致——E 修好之后这些用例的绿灯含义仍然偏弱。
+- **§4.3 死字段**：`byConfidence` 现在数据对了（G 已修），但前端仍不消费。要么展示，要么删。
+- **§4.2 L/M/N/P/Q/R**：日志解析层的静默缺口，全部未动。
+
+### 测试基线（本次结束）
+
+`sim 465/465` · `execution 16/16` · `watch 50/50` · `panel 190/190`（slow 变体 `191/191`）· `client 16/16`；
+`npm run verify` **exit 0**（`check` 24 条语法 + `lint` + `pack-check` + `test:probe` 三组端到端回路）。
+
+用例增量：`sim` 448 → **465**（+17），`watch` 43 → **50**（+7）。

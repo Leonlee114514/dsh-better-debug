@@ -92,6 +92,26 @@ const touch = (root, rel, body) => {
 }
 
 // ── 1. scanWorkspace / diffWorkspace 的纯函数行为 ─────────────────────
+//
+// P1-12 的第一条就在这里：缺 fs 注入必须当场抛错。
+//
+// 旧行为是静默返回空快照 —— readdir 是 undefined → TypeError → 被
+// 「目录不存在/没权限」那个 catch 吞掉 → 一路 continue → entries 为空。
+// 调用方拿它当基线，diff 全成删除或全成「什么都没变」，日志无异常、
+// 面板显示正常，实际 L1 已经瞎了。这条用例锁住「不报错就不许装正常」。
+{
+  let threw = ''
+  try {
+    await scanWorkspace('.', {})
+  } catch (error) {
+    threw = String(error?.message ?? error)
+  }
+  check(
+    'L1 扫描器：缺 fs 注入必须抛错，不许静默返回空快照',
+    /缺少 fs 注入/.test(threw),
+    threw.length === 0 ? '没有抛错（静默失明）' : threw.slice(0, 120)
+  )
+}
 {
   const root = dir()
   touch(root, 'a.css', 'x{color:red}')
@@ -105,6 +125,43 @@ const touch = (root, rel, body) => {
   check('L1 扫描：只收普通文件，跳过 node_modules / .git', !keys.some((k) => k.includes('node_modules') || k.includes('.git')), keys.join(','))
   check('L1 扫描：收齐工作区里的源码', keys.includes('a.css') && keys.includes('src/b.js'), keys.join(','))
   check('L1 扫描：未被截断', snap.truncated === false)
+
+  // 隐藏目录两侧必须同一判据（B 类）。
+  //
+  // 旧实现：扫描侧 `if (dirent.name.startsWith('.')) continue` 整棵跳过**所有**点目录，
+  // 而 intent 侧只按 SKIP_DIRS 排除 —— 于是 `.github/workflows/ci.yml`、
+  // `.vscode/settings.json`、`.mindmaps/x.md` 这类**真实项目文件**在 intent 侧照常
+  // 计入盲改，L1 却永远看不见它们。两个后果：
+  //   · 误报：改 CI 配置、改编辑器设置都在推高 blindWrites，却永远等不到 L1 的复核；
+  //   · 漏报（更糟）：`sed -i .github/workflows/ci.yml` 这类**intent 看不见**的写入
+  //     本来就是 L1 存在的理由，点目录一跳过，这类写入彻底静默。
+  //
+  // 新口径：点目录不是一刀切。项目配置类（`.github` / `.vscode` / …）照常扫，
+  // 缓存与工具状态类（`.next` / `.cache` / `.turbo` / `.venv` / `.git` …）两侧都不算。
+  {
+    const root2 = dir()
+    touch(root2, '.github/workflows/ci.yml', 'on: push')
+    touch(root2, '.vscode/settings.json', '{}')
+    touch(root2, '.gitignore', 'node_modules')
+    touch(root2, '.next/cache/x.json', '{}')
+    touch(root2, '.turbo/run.log', 'x')
+    touch(root2, '.pnpm-store/v3/x', 'x')
+    touch(root2, 'src/ok.js', 'x')
+    const io2 = await import('node:fs/promises')
+    const snapDot = await scanWorkspace(root2, { readdir: io2.readdir, stat: io2.stat })
+    const dotKeys = [...snapDot.entries.keys()].map((p) => p.slice(root2.replace(/\\/g, '/').length + 1))
+    check(
+      'L1 扫描：项目配置类点目录照常扫（.github / .vscode）',
+      dotKeys.includes('.github/workflows/ci.yml') && dotKeys.includes('.vscode/settings.json'),
+      dotKeys.join(',')
+    )
+    check(
+      'L1 扫描：缓存与工具状态类点目录仍然跳过（.next / .turbo / .pnpm-store）',
+      !dotKeys.some((k) => k.startsWith('.next/') || k.startsWith('.turbo/') || k.startsWith('.pnpm-store/')),
+      dotKeys.join(',')
+    )
+    check('L1 扫描：根目录下的点文件照常收（.gitignore 不是目录）', dotKeys.includes('.gitignore'), dotKeys.join(','))
+  }
 
   // 改一个字节 → 只有那一处出现在 diff 里
   touch(root, 'a.css', 'x{color:blue}')
@@ -850,6 +907,153 @@ const touch = (root, rel, body) => {
     'L1 turn 间隙：intent 记过账的路径不被 gap 二次计数（a.js 不出现）',
     !/ watch session=s-gap .*a\.js/.test(text),
     (text.match(/ watch session=s-gap .*a\.js.*/) ?? ['a.js 未出现在 watch 行'])[0].slice(0, 140)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7c2. 跨 turn 的清零水位：step 换坐标系，不能拿旧步号比新步号 ──────────
+//
+// §2 H。`lastSettleStep` 是**步号**，而步号每个 turn 从 1 重新开始。它不进 CARRY 时，
+// 新 turn 里恒为 undefined ⇒ 「上轮先写后测、本轮 gap 里又把那笔写入捡回来」这条
+// 抵消路径敞着。
+//
+// 但**原样塞进 CARRY 是错的**，而且错得更狠：本轮第一步的 `atStep` 恒为 0，
+// `0 <= 上轮步号` 永远成立 ⇒ 整个 turn 间隙（P0-1 刚修好的那个窗口）被一刀切掉，
+// 单步 turn 再次全程 L1 失效 —— 用一个更严重的问题换掉一个较轻的问题。
+//
+// 正确口径：水位必须带上它属于哪一轮，只在**同一轮**内比较。
+//   · 同轮：写入发生在清零之前 → 已被那次测量消费 → 跳过（§4 的守卫，不能破）；
+//   · 跨轮：坐标系已换 → 不比较，照常计入（P0-1 的窗口，不能破）。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-water', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (turn, n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  const bash = async (turn, n, command, text) => {
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/call',
+      data: { turn, step: n, callId: `c${turn}-${n}`, name: 'ops_bash', arguments: { command, description: '跑一下' } }
+    })
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/result',
+      data: {
+        turn,
+        step: n,
+        message: {
+          id: `m${turn}-${n}`,
+          role: 'tool',
+          toolCallId: `c${turn}-${n}`,
+          isError: false,
+          source: { kind: 'tool', callId: `c${turn}-${n}` },
+          content: [{ type: 'text', text }]
+        }
+      }
+    })
+  }
+
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1, 1) // 基线
+  await pre(1, 2)
+  // 步 2 内写一处（纯字节，intent 看不见），步 3 的 pre-step 才 diff 到。
+  writeFileSync(join(root, 'a.js'), 'v2', 'utf8')
+  await pre(1, 3)
+  // 步 3 内**先写、再测**：这是最常见的形态，也是 §4 那条守卫存在的理由。
+  // 这笔写入被这次测量清零消费掉；随后 turn 结束。
+  writeFileSync(join(root, 'a.js'), 'v3', 'utf8')
+  await bash(1, 3, 'npm test', '[exit code: 0]')
+  await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 1 } })
+
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 2 } })
+  await pre(2, 1)
+  await flush()
+
+  const text = log.read()
+  // 断言收窄到**第二轮**：turn 1 步 3 那条 watch 行是合法的（v1→v2 是步 2 的写入，
+  // 步 3 的 pre-step 才 diff 到，那时还没测量）。真正要锁的是「turn 2 的 gap 不许
+  // 再把 v1→v3 那笔已被测量消费的写入捡回来」—— 只看 gap 行之后的 watch 行。
+  const gapAt = text.indexOf('watch-gap session=s-water')
+  const afterGap = gapAt < 0 ? '' : text.slice(gapAt)
+  check(
+    'L1 跨轮水位：上轮已由测量消费的写入，本轮 gap 不许把它捡回来',
+    !/ watch session=s-water /.test(afterGap),
+    (text.match(/ watch(-gap)? session=s-water .*/g) ?? ['no watch line（水位跨轮生效）']).join(' || ').slice(0, 200)
+  )
+  check(
+    'L1 跨轮水位：gap 行自己声明按上轮水位跳过（可审计）',
+    /watch-gap session=s-water .*settled=turn1\/step3/.test(text),
+    (text.match(/ watch-gap session=s-water .*/) ?? ['no watch-gap line'])[0].slice(0, 200)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7c3. 同轮内水位仍然生效（7c2 的反向守卫）────────────────────────────
+//
+// 7c2 把「跨轮比较」摘掉了。这条锁住摘的方向：**同一轮内**「先写、后测」那笔写入
+// 已经被那次测量消费，下一步的 diff 不许把它补回来 —— 否则清零被抵消，
+// C 的起跑线永远不是 0（这是 §4 原本就守着的东西，不能因为 7c2 一起松掉）。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-water2', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1)
+  await pre(2)
+  // 步 2 内写 → 步 3 的 pre-step 才看见，回填 atStep=2。
+  writeFileSync(join(root, 'a.js'), 'v2', 'utf8')
+  await pre(3)
+  // 步 3 里测量（atStep=3）→ 水位 = 3。
+  await ctx.emitPlain('session/event', session, {
+    type: 'tool/call',
+    data: { turn: 1, step: 3, callId: 'c3', name: 'ops_bash', arguments: { command: 'npm test', description: '跑一下' } }
+  })
+  await ctx.emitPlain('session/event', session, {
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 3,
+      message: {
+        id: 'm3',
+        role: 'tool',
+        toolCallId: 'c3',
+        isError: false,
+        source: { kind: 'tool', callId: 'c3' },
+        content: [{ type: 'text', text: '[exit code: 0]' }]
+      }
+    }
+  })
+  // 步 3 内再写一处 → 步 4 的 pre-step 回填 atStep=3 ≤ 水位 3 → 必须跳过。
+  writeFileSync(join(root, 'a.js'), 'v3', 'utf8')
+  await pre(4)
+  await flush()
+
+  const text = log.read()
+  check(
+    'L1 同轮水位：测量之前/同一步的写入不被下一步补回来（清零不被抵消）',
+    !/ watch session=s-water2 step=[4-9]/.test(text),
+    (text.match(/ watch session=s-water2 .*/) ?? ['watch 行 0 条（水位生效）'])[0].slice(0, 140)
   )
   log.cleanup()
   rmSync(root, { recursive: true, force: true })

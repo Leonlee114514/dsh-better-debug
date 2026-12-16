@@ -8,6 +8,78 @@
 
 ---
 
+## 0.4.7 — 2026-12-16
+
+> 0.4.6 的 tag 之后，`CODE-REVIEW-2026-12-16.md` §2 的判据缺陷被逐条复验并修复。
+> 那一版明确写着「判据本身没动，属设计层改造，不在本版范围」—— 本版就是动它的那一版。
+> 三条缺陷在真机上的后果比面板缺陷更直接：一次 `eslint --fix` 就能让「改了 N 处没验证」
+> 的提醒静音，而一次 `node --check`（本插件自己的 `npm run check` 就在用）却不被认作验证。
+> **两头都错，且方向相反。**
+
+### 修复（改文件命令不再洗白「测量」）
+
+- **改文件 / 永不退出 / 只装依赖的 flag 一票否决测量身份**（新增 `writeModeReason`）。
+  `npx eslint --fix`、`ruff check --fix`、`cargo clippy --fix`、`npm test -- --watch`、
+  `jest --updateSnapshot`、`mypy --install-types`、`cargo fix --allow-dirty` 过去全部判「测量」，
+  于是把盲改计数清零、把 A 重新上膛 —— 等于给了「改 N 处没验证」一条 `--fix` 的洗白路径。
+  实测：初始 `streakEdits=3条×4`、`blindWrites=12`、`armed=true`，跑一条 `eslint --fix` 之后
+  `cleared=3 blind=0 armed=false`，C 的提醒从此不再出现。
+  否决的是**测量身份**（这些命令仍算一次普通执行），并带自己的 `rule=write-mode`，
+  日志里能区分「压根不是命令」与「是命令但不产出结论」。
+- **多段命令里任一段是测量就算测量**。旧白名单只锚第一条命令，`echo hi && npm test`、
+  `cd src\neslint .`、换行脚本里的 `npm test` 全部判「没测量」—— 真跑过测试闸门仍开口。
+  切段用 `splitSegments`，**引号里的分隔符不算边界**：否则 `echo "a; npm test"` 与
+  `git commit -m "fix: npm test 说明"` 会把「提到」当成「执行」，反向洗白。
+- **`node --check` 计入测量**。0.3.9 把白名单改成命令头锚点后漏了这一条，造成粒度倒挂：
+  `npm run check`（内容就是逐个 `node --check`）算测量，逐个跑不算。只认 `--check` / `--check=`，
+  `--inspect` / `--watch` / `-e` 都不在。
+- **heredoc 正文不再参与判定**。`cat > src/app.js <<'EOF'` 里写一句 `// run: node probe.mjs`
+  过去判成 `rule=probe-script` —— 一次纯写入变成一次测量。正文是数据，不是命令。
+
+### 修复（测量只能清它真的管到的那部分账）
+
+- **`cd 别处 && npm test` 不再清本目录的账**。`measureDirs` 把会话 `cwd` 无条件放进候选集，
+  而匹配是双向 `startsWith`，于是候选里永远有本目录 —— 任何一次测量都能命中它。
+  真机证据：历史日志 `signals=C` 253 条里有 58 条同时记着 `measured=yes`（23%），
+  「改了没测量」与「这一步测过」同时成立。
+  新口径：命令**以 cd 开头**时管辖范围只有 cd 目标；命令不在开头 cd
+  （`npm test && cd sub && npm test`）时 workspace 仍在管辖内 —— 两个方向都有用例钉住。
+- **无候选目录的测量不清账**（`dirs.size === 0`）。旧实现把「不知道这次测量管得到哪里」
+  读成「覆盖全部」，于是越失明洗得越干净。
+- **跨轮回填窗口关闭**：`lastSettleStep` / `lastSettleTurn` / `watchBaseStep` 进 `CARRY`。
+  0.4.0 的 P0-1 只修了 `watchBase` 跨 turn，这一半没修 —— 新 turn 里判据恒 false，
+  「上轮最后一步写 → 本轮第一步测」仍能把已清零的写入补回来。
+- **`excludePaths` 改成并集**：用户给一个值不再整体替换默认名单（此前写
+  `excludePaths:'node_modules'` 会让 `dist/`、`__pycache__/`、`target/` 全部失效）。
+- **扫描器缺 fs 注入时抛错**：过去 TypeError 被「目录不存在」的 catch 吞掉，
+  返回空快照且不告警 —— 调用方拿它当基线，日志干净、面板正常，L1 已经瞎了。
+- **`confidence` 不再硬编码 `high`**（`lib/execution.js`）：`description-intent` 那条路
+  给的 `low` 过去被丢弃，于是 `byConfidence` 恒只有一个桶。
+
+### 回归
+
+`npm run verify` exit 0：`check` 24 条语法检查全过、`lint` ok、`pack-check` ok、
+`test:probe` 三组端到端回路全绿。
+用例基线：`sim 465/465` · `execution 16/16` · `watch 50/50` · `panel 190/190`
+（slow 变体 `191/191`）· `client 16/16`。
+
+新增用例（每条都先写红再改实现）：
+- `sim`：改文件 flag 14 格 + 反向 13 格 + rule 保留；多段命令 6 格 + 反向 3 格 + 纯写入 3 格；
+  引号边界 6 格；`node --check` 6 格 + 反向 5 格；`cd` 归因 2 格 + `measureDirs 认 cd 形式` 16 项。
+- `watch`：跨轮水位 2 格；缺 fs 注入抛错 1 格。
+
+### 仍然开着
+
+- **拆语义**（`measureVerdict` 返回 `{obtains, verifies}` 而非单布尔）：本版用
+  「flag 否决 + `--check` 白名单」压住了症状，但补丁表会继续变长 —— 每出现一种新的
+  `--fix` 形态就要加一条。这是 `CODE-REVIEW-2026-12-16.md` §8 指出的根因，仍未解。
+- `test/sim.mjs` 里 28 处历史 `settler(` 调用仍不传 `cwd`，跑的是生产环境不存在的老语义。
+- 面板 `byConfidence` 数据已正确，但前端仍不消费。
+- `KNOWN-ISSUES.md` 的日志解析层缺口（时间戳只认 `Z`、未知 kind 静默吞、`rotationCount`
+  跨文件不清零、`logKeep=1` 丢 reset 边界等）。
+
+---
+
 ## 0.4.6 — 2026-12-16
 
 > 0.4.5 与 0.4.6 在开发期交织在同一批文件里，从未分别打过 tag，这里合并成一个版本记录。
