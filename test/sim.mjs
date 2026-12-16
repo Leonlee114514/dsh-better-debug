@@ -3443,6 +3443,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 新口径：无法归因就不归因，只记 lastMeasure。方向是 C 多问一次，不是多清。
 {
   const s = settlerState({ streakEdits: new Map([['C:/work/src/a.js', 3]]), blindWrites: 4, measureArmed: true, wroteWhileArmed: true })
+  // args 空 + 不给 cwd 是**故意**的：这条守的就是「两个线索都没有」。
+  // 补 cwd 会把被测分支变成 30a2（有 cwd 那一支），这条用例就再也不测 30a3 了。
   const cleared = settler(s, { tool: 'bash', args: {}, ok: true, exit: 0, atStep: 4, text: 'ok' })
   check('settler 无目录无 cwd：一条都不清（无法归因 ≠ 覆盖全部）', cleared === 0 && s.streakEdits.size === 1, 'cleared=' + cleared + ' size=' + s.streakEdits.size)
   check('settler 无目录无 cwd：不解除上膛', s.measureArmed === true && s.blindWrites === 4, 'armed=' + s.measureArmed + ' blind=' + s.blindWrites)
@@ -3451,6 +3453,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   // 唯一例外：PTC 写入（run_code 里的 tools.write）位置本来就未知，没有任何可匹配的
   // 目录，跑过任何一次测量都是它唯一能拿到的证据。这一支必须留着，否则纯 PTC 会话里
   // C 退化成「每次写入都开口」。
+  // 刻意不给 cwd：这一支的全部意义是「没有目录可匹配，但有位置未知的写入」，
+  // 给了 cwd 就变成 inPlace 那一支，PTC 例外分支再也测不到。
   const ptc = settlerState({ streakEdits: new Map(), blindWrites: 4, ptcWrites: 2, measureArmed: true, wroteWhileArmed: true })
   settler(ptc, { tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0, atStep: 5, text: 'ok' })
   check('settler 无 cwd 但有待归因 PTC 写入：仍然算兑现', ptc.blindWrites === 0 && ptc.measureArmed === false, 'blind=' + ptc.blindWrites + ' armed=' + ptc.measureArmed)
@@ -3772,6 +3776,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   })
 
   // 根下文件的测量不该替 c:/work/** 洗白
+  // 这三条同样**故意**不给 cwd：补上 cwd:'C:/work' 会多一个 `c:/work` 候选，
+  // `C:/work/**` 会被那个候选清掉，就测不到「根下文件剥出的 `c:` 是否当前缀」这一支。
   const s1 = mk()
   const c1 = settler(s1, { tool: 'bash', args: { command: 'npm test -- C:/a.ts' }, ok: true, exit: 0, atStep: 5, text: 'ok' })
   check('settler 盘符根：根下文件的测量不洗白子目录', c1 === 0 && s1.streakEdits.size === 4, 'cleared=' + c1 + ' size=' + s1.streakEdits.size)
@@ -3981,6 +3987,49 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     '30n 两轴：失败的 --fix 既不清账也不解武装',
     fCleared === 0 && f.streakEdits.size === 1 && f.measureArmed === true && f.blindWrites === 4,
     'cleared=' + fCleared + ' size=' + f.streakEdits.size + ' armed=' + f.measureArmed + ' blind=' + f.blindWrites
+  )
+}
+
+// ── 30p：settler() 调用必须带归因来源，否则它测的是生产环境不存在的语义
+//
+// 这条是元测试：扫自己的源码，而不是跑行为。理由是「有没有传 cwd」这件事
+// 在任何一次运行里都看不出来 —— 缺 cwd 的调用照样绿，只是它走的是 30a3
+// 那条「无法归因」分支，而真机上每一次测量都带着 session.header.cwd。
+// 于是「新增一条用例忘了给 cwd」不会红，只会让覆盖面悄悄退回到一个不存在的场景。
+//
+// 允许的四种归因来源（任一即可）：`cwd:` / `workdir:` / 命令里的 `cd ` / 路径参数。
+// 都不给的必须在同一行附近写明理由（`故意` 或 `刻意`），否则算漏。
+{
+  const self = readFileSync(new URL('./sim.mjs', import.meta.url), 'utf8')
+  const bare = []
+  const re = /(?<![\w.])settler\(/g
+  let m
+  while ((m = re.exec(self)) !== null) {
+    const open = self.indexOf('(', m.index)
+    let depth = 0
+    let end = open
+    for (; end < self.length; end += 1) {
+      if (self[end] === '(') depth += 1
+      else if (self[end] === ')') {
+        depth -= 1
+        if (depth === 0) break
+      }
+    }
+    const body = self.slice(open, end + 1)
+    const line = self.slice(0, m.index).split('\n').length
+    if (/\bcwd:/.test(body) || /\bworkdir:/.test(body)) continue
+    if (/command:\s*'[^']*\bcd\s/.test(body)) continue
+    if (/--\s*[A-Za-z]:\//.test(body)) continue
+    // 上下文窗口：前后各 8 行内出现「故意 / 刻意」就算已说明。
+    const lines = self.split('\n')
+    const ctx = lines.slice(Math.max(0, line - 9), line + 8).join('\n')
+    if (/故意|刻意/.test(ctx)) continue
+    bare.push('L' + line)
+  }
+  check(
+    '30p settler() 调用都带归因来源（cwd / workdir / cd / 路径），否则要写明理由',
+    bare.length === 0,
+    bare.length === 0 ? '全部有归因或已说明' : '缺归因且未说明：' + bare.join(', ')
   )
 }
 
