@@ -5809,10 +5809,18 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     // 2026-11-30 的 CI（windows-latest / node 22）出现过一次 change=0 futile=0，即整份账本还没落盘，
     // 而同形状的 ops_glob / grep 在同一次运行里是好的。改成轮询到出现结算行为止（上限 2s），
     // 判据本身不变，只是不再依赖「30ms 够快」。
+    //
+    // 2026-12-17 的 CI（macos-latest / node 24）红在**下一层**：等到 `change` 就退出，
+    // 可下面还有一条断言读 `A=4 B=2 C=4`，那行是 apply() 时写的、同样走 fire-and-forget
+    // appendFile —— 于是出现 `inject=1 apply=[]`：注入与结算都到了，启动行还在队列里。
+    // 判据本身没坏（同一次运行里 ops_glob / grep 两轮都过），是等待条件少写了一半。
+    //
+    // 等两个条件**都**满足再退：结算行（change|futile）与启动行（A=… B=… C=…）。
+    // 少等任何一个，读到的都是一份部分落盘的账本，而断言会把它当成真实结论。
     let text = ''
     for (let wait = 0; wait < 40; wait += 1) {
       text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
-      if (/ (?:change|futile) /.test(text)) break
+      if (/ (?:change|futile) /.test(text) && /A=\d+ B=\d+ C=\d+/.test(text)) break
       await new Promise((resolve) => setTimeout(resolve, 50))
     }
     try { unlinkSync(logFile) } catch {}
