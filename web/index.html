@@ -537,14 +537,20 @@
     var rot = lg.rotation || {}
     // 进程重启后的首次读也会补归档（缺陷 K）：那不算「轮转过」，但同样是
     // 「上面的数字不只来自主文件」，必须分开说，否则读者会以为主文件里就这些记录。
+    var hadBaseline = Number(rot.baselineBytes || 0) > 0
     if (rot.count > 0) {
       var rep = (rot.archives || []).length
       resetBits.push(rep > 0
         ? '日志轮转过 ' + fmt(rot.count) + ' 次，已把 ' + fmt(rep) + ' 份归档（' +
-          (rot.archives || []).map(function (n) { return '.' + n }).join(' / ') + '）补读回来，上面的数字包含它们'
-        : '日志轮转过 ' + fmt(rot.count) + ' 次，但没读到归档（超出 logKeep 的部分已丢弃），上面的数字只含当前主文件')
-    } else if (rot.backfilled > 0) {
-      resetBits.push('本次启动时补读了 ' + fmt(rot.backfilled) + ' 份归档（' +
+          (rot.archives || []).map(function (n) { return '.' + n }).join(' / ') + '）补读回来' +
+          (hadBaseline ? '，更早被丢弃的归档已压进计数底账（只有点重置才会清零）' : '') +
+          '，上面的数字包含它们'
+        : hadBaseline
+          ? '日志轮转过 ' + fmt(rot.count) + ' 次，当前没有归档可补读；更早被丢弃的归档已压进计数底账，上面的数字仍包含它们（只有点重置才会清零）'
+          : '日志轮转过 ' + fmt(rot.count) + ' 次，但没读到归档（超出 logKeep 的部分已丢弃），上面的数字只含当前主文件')
+    } else if (rot.backfilled > 0 || hadBaseline) {
+      resetBits.push('本次启动时补读了 ' + fmt(rot.backfilled || 0) + ' 份归档' +
+        (hadBaseline ? '与计数底账' : '') + '（' +
         (rot.archives || []).map(function (n) { return '.' + n }).join(' / ') +
         '）：上面的数字包含轮转前的历史，不只来自当前主文件')
     }

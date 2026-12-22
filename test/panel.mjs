@@ -1471,6 +1471,90 @@ function check(label, pass, detail) {
 
   rmSync(dir, { recursive: true, force: true })
 }
+// ── 16b. 计数不随日志轮转丢失（0.4.10 · 只有用户点重置才清零）
+//
+// 现场：日志按 2 MiB 轮转、只留 logKeep 份；面板只补读现存的归档。
+// 被挤掉的那份归档里的 inject 就永远从计数里消失 —— 用户没点过重置，
+// 却看到注入总数从几十掉到十几。轮转是存储策略，不是计数边界。
+{
+  const dir = join(tmpdir(), 'better-debug-baseline-' + process.pid + '-' + Date.now())
+  mkdirSync(dir, { recursive: true })
+  const logFile = join(dir, 'keep.log')
+  const warns = []
+  const ctx = { logger: { warn: (m) => warns.push(m) } }
+  const cfg = { logFile, logMaxBytes: 1, logKeep: 2 }
+  const writer = createLogWriter({ cfg, ctx })
+  const th = { logKeep: 2, logMaxBytes: 1, repeatEditThreshold: 4, repeatErrorThreshold: 2, noVerifyWrites: 4, maxInjectsPerTurn: 3, metaAfterFutile: 2 }
+  const payload = 'P'.repeat(400)
+  const injectOf = (i) =>
+    'inject session=s1 turn=1 step=1 signals=C chars=10 tokens=3 files=1 worstEdits=0 worstStreak=0 worstErrors=0 searched=false measured=no inj=b' + i + ' sample="' + payload + '"'
+  const executionOf = (i) =>
+    'execution session=s1 turn=1 step=2 callId=call_b' + i + ' ptcParent=- tool=ops_bash inj=- args=' +
+    JSON.stringify({ command: payload }) + ' isError=false exit=0 cwd="C:\\work" status=obtained rule=write-mode confidence=high ok=true text=' + JSON.stringify(payload)
+
+  let allPreserved = true
+  let droppedAt = -1
+  for (let i = 0; i < 12; i += 1) {
+    await writer.record(injectOf(i))
+    await writer.record(executionOf(i))
+    const snap = readAggregate(logFile, { thresholds: th })
+    if (snap.injects.total !== i + 1) {
+      allPreserved = false
+      droppedAt = i
+      break
+    }
+  }
+  const baselinePath = logFile + '.baseline'
+  const snapshot = readAggregate(logFile, { thresholds: th })
+  check(
+    '计数不随轮转丢失：12 轮写入跨多次轮转（丢弃最老归档）后注入总数仍是 12',
+    allPreserved && snapshot.injects.total === 12 && droppedAt === -1,
+    'total=' + snapshot.injects.total + ' droppedAt=' + droppedAt + ' warns=' + warns.length
+  )
+  check(
+    '计数不随轮转丢失：被丢弃的 execution 也保留计数（obtained 累计 12），且大载荷 args/text 不进 baseline',
+    snapshot.measures?.obtained === 12 &&
+      existsSync(baselinePath) &&
+      !/\bargs=|\btext=/.test(readFileSync(baselinePath, 'utf8')),
+    'obtained=' + snapshot.measures?.obtained + ' baseline=' + (existsSync(baselinePath) ? statSync(baselinePath).size + 'B' : 'missing')
+  )
+
+  // 用户点重置：仍然只有 reset 行能清零。
+  await writer.record('reset by=panel')
+  const afterReset = readAggregate(logFile, { thresholds: th })
+  check(
+    '计数不随轮转丢失：reset 仍然清零（count=1，total=0）',
+    afterReset.injects.total === 0 && afterReset.log.reset.count === 1,
+    'total=' + afterReset.injects.total + ' reset=' + JSON.stringify(afterReset.log.reset)
+  )
+
+  // 重置记录本身也被轮转压进 baseline 后，语义不变：只数 reset 之后的。
+  await writer.record(injectOf(100))
+  for (let i = 0; i < 6; i += 1) await writer.record(executionOf(100 + i))
+  await writer.record(injectOf(101))
+  for (let i = 0; i < 6; i += 1) await writer.record(executionOf(200 + i))
+  const afterRotations = readAggregate(logFile, { thresholds: th })
+  check(
+    '计数不随轮转丢失：reset 行被压进 baseline 后仍只数重置之后的注入（2 条）',
+    afterRotations.injects.total === 2 &&
+      afterRotations.log.reset.count === 1 &&
+      afterRotations.measures?.obtained === 12,
+    'total=' + afterRotations.injects.total + ' reset=' + JSON.stringify(afterRotations.log.reset) +
+      ' obtained=' + afterRotations.measures?.obtained
+  )
+
+  // 新进程（模块缓存清空等价于首次读）：baseline + 现存归档 + 主文件一起重放，结果不变。
+  const fresh = await import('../lib/panel.js?baseline-fresh=' + Date.now())
+  const reread = fresh.readAggregate(logFile, { thresholds: th })
+  check(
+    '计数不随轮转丢失：新进程冷读（只有 baseline + 归档 + 主文件）结果一致',
+    reread.injects.total === 2 && reread.log.reset.count === 1 && reread.measures?.obtained === 12,
+    'total=' + reread.injects.total + ' reset=' + JSON.stringify(reread.log.reset) + ' obtained=' + reread.measures?.obtained
+  )
+
+  rmSync(dir, { recursive: true, force: true })
+}
+
 // ── 17. cite 行：模型自己写的话有没有复现那条注入的具体观察
 //
 // 这一节守的是「因果不能靠猜」这条线。面板过去的观测量只有「提示后第一个动作」，

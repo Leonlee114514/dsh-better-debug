@@ -8,6 +8,37 @@
 
 ---
 
+## 0.4.10 — 2026-12-22
+
+> 用户没点「重置」，面板上的注入总数却自己从几十掉到十几。根因不在面板前端，
+> 在「读哪些日志」的口径：**日志轮转把最老归档挤掉时，那份归档里的计数一起被扔了**。
+
+### 修复（计数不再随日志轮转丢失）
+
+- 现场复现：拿当前三份日志（主文件 + `.1` + `.2`，`logKeep=2`）在临时目录做两次写端同样顺序的轮转，
+  `readAggregate` 的 `injects.total`：`22 → 轮转 1 次 22 → 轮转 2 次 12`。
+  `.2` 被 `.1` 覆盖的瞬间，旧 `.2` 里的计数就消失了；更早的
+  `better-debug.log.bak-before-clean-20261203`（138 次 inject）与 `better-debug.log.pre-0.3.6`
+  （260 次 inject）也早已不在保留窗口里。用户没点过重置（三份日志里 `reset` 行数为 0）。
+- 修复（写端 `lib/index.js` `createLogWriter().rotateLog`）：丢弃最老归档之前先把它读进内存；
+  轮转 rename 完成后，用 `compactLogLine` 把它压成**计数底账**追加到 `<logFile>.baseline`。
+  - 非 `execution` 行原样保留（`inject` / `outcome` / `measure` / `reset` / `apply` …本来就短）。
+  - `execution` 行只保留 `session/turn/step/callId/ptcParent/tool/inj/isError/exit/status/rule/confidence/ok`，
+    丢掉动辄几十 KB 的 `args` / `cwd` / `text` 载荷。真机 750 条 execution 实测：15 个字段逐一
+    round-trip 零差异，节省 1,548,027 字节（主文件 1.6 MB 的绝大部分）。
+  - 顺序固定为「先读最老归档 → 再 rename → 最后写 baseline」：若在 rename 与写 baseline 之间
+    崩溃，最坏是少计一份归档；反过来先写 baseline 再 rename，一旦 rename 重试就会把同一份归档
+    压两遍 —— 多计比少计更难纠正。
+- 修复（读端 `lib/panel.js` `readAggregate`）：`resetCache` 之后先 `replayBaseline(logFile)`（`<log>.baseline`），
+  再按 `.{keep} → … → .1 → 主文件` 补归档。首次读（进程重启 / 热重载）与轮转后都走这条路径。
+  baseline 不受 `logKeep` 限制：只有 `reset` 行能清零。`reset` 行本身也会随归档被压进 baseline，
+  重放时先累加再被 reset 清掉，之后只数 reset 之后的记录 —— 语义与从未轮转一致。
+  `log.rotation.baselineBytes` 回报底账字节数，页面轮转提示同步区分「底账保留」与旧日志真的丢失。
+- 回归测试（`test/panel.mjs` §16b，5 条）：12 轮写入跨多次轮转注入总数保持 12；被丢归档的
+  execution 计数保留且大载荷不进 baseline；`reset` 仍清零且 `count=1`；`reset` 行被压进 baseline
+  后仍只数重置之后的 2 条；新进程冷读（baseline + 归档 + 主文件）结果一致。
+  全部：`npm run verify` exit 0（2418 PASS），`test/panel.mjs` 195/195。
+
 ## 0.4.9 — 2026-12-17
 
 > 本版只有一条测试改动，没有任何产品行为变化。发它的原因在最后一节。
