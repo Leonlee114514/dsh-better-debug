@@ -14,11 +14,19 @@ const stdin = stdinScriptOf(command)
 check('真实 WSL heredoc 识别解释器 stdin', stdin?.runner === 'python', JSON.stringify(stdin))
 check('heredoc 保留完整脚本', stdin?.code.includes("assert Path('/tmp/example').exists()") === true)
 
+// 语法上出现 assert/raise 不能证明断言真的执行、覆盖改动、不是恒真式或被捕获。
+// 所有内联 stdin 一律只算「取得输出」，最高 medium/obtained，永不给高置信验证。
 const confirmed = classifyExecution({
   call: { callId: 'c1', tool: 'ops_bash', args: { command }, measure: false },
   result: { isError: false, exitCode: 0, text: '[exit code: 0]' }
 })
-check('带断言的 stdin 探针可确认', confirmed.status === 'confirmed' && confirmed.ok === true, JSON.stringify(confirmed))
+check(
+  '带 assert 的 stdin 也只算 obtained/medium，不确认验证',
+  confirmed.status === 'obtained' && confirmed.ok === true &&
+    confirmed.obtains === true && confirmed.verifies === false &&
+    confirmed.confidence === 'medium' && confirmed.rule === 'python-stdin-script',
+  JSON.stringify(confirmed)
+)
 
 const candidate = classifyExecution({
   call: { callId: 'c2', tool: 'ops_bash', args: { command: `python - <<'PY'
@@ -26,7 +34,29 @@ print('inspect')
 PY` }, measure: false },
   result: { isError: false, exitCode: 0, text: 'inspect' }
 })
-check('无断言 stdin 探针仅待确认', candidate.status === 'candidate', candidate.status)
+check(
+  '只打印的 stdin 同样 obtained/medium，不升为确认',
+  candidate.status === 'obtained' && candidate.obtains === true && candidate.verifies === false &&
+    candidate.confidence === 'medium',
+  JSON.stringify(candidate)
+)
+
+const nonExecution = [
+  ["echo python - <<'PY'\nprint(1)\nPY", 'echo 打印文本不是启动 Python'],
+  ["printf '%s\\n' python - <<'PY'\nprint(1)\nPY", 'printf 参数里的 python 不是执行'],
+  ["# python - <<'PY'\nprint(1)\nPY", '注释里的 python 不算'],
+  ["git commit -m \"python - <<'PY'\"", '提交信息里的 python 不算'],
+  ["rg 'python - <<' + 'PY' src/", '搜索模式里的 python 不算']
+]
+const mispositioned = nonExecution.filter(([cmd]) => stdinScriptOf(cmd) !== void 0).map(([, label]) => label)
+check('stdin：只有处于命令执行位置的 Python 才可能被识别', mispositioned.length === 0, mispositioned.join(' | '))
+
+const chained = stdinScriptOf("cd /tmp && python3.12 -u - <<'PY'\nprint('ok')\nPY")
+check(
+  'stdin：shell 连接符之后真实执行的 Python 仍识别（带安全选项 -u）',
+  chained?.runner === 'python' && chained.code.includes("print('ok')") === true,
+  JSON.stringify(chained)
+)
 
 const ordinary = classifyExecution({
   call: { callId: 'c3', tool: 'ops_bash', args: { command: 'ls -la' }, measure: false },

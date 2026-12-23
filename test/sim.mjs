@@ -25,6 +25,8 @@ import {
   measureKey,
   createMeasureSettler,
   createDeliverer,
+  arbitrateSignals,
+  markDelivered,
   exitCodeOf,
   isAbsPath,
   resolveLogFile,
@@ -34,6 +36,7 @@ import {
   EDIT_TOOLS
 } from '../lib/index.js'
 import { messageText, injectionQuoteRatio } from '../lib/text.js'
+import { trialArmFor, readTrialRecords } from '../lib/trial.js'
 
 // 大小写折叠是平台语义的一部分，不是巧合：win32 与 darwin 的文件系统不区分大小写，
 // 所以 errorTargetOf / measureDirs 会把路径折成小写；Linux 上路径区分大小写，原样保留。
@@ -690,7 +693,11 @@ const injections = (injected) =>
   check('done-state: present 成功后不注入', injected.length === 0, `injections=${injected.length}`)
 }
 
-// ── 19. 幂等：同一局面不会每步念一次
+// ── 19. 幂等：同一局面不会每步念一次；但投递 A 之后的新写入不是「同一局面」
+//
+// F4 之前 A 投递时顺手把 fired.C 加满，所以这里只有 A 一条。那等于用 A 的投递
+// 预先买断 C 的额度：随后又写了一次、仍没有任何测量，C 也永远说不出话。
+// 现在第 4 步 A 投递（C 同现场让位），第 5 步新写入后 C 独立开口；再往后两步都不重复。
 {
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
@@ -705,7 +712,12 @@ const injections = (injected) =>
     []
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
-  check('幂等：连续盲改只说一次', injected.length === 1, `injections=${injected.length}`)
+  check(
+    '幂等：A 投递一次；新写入后 C 投递一次，之后不再重复',
+    injected.length === 2 && injected[0]?.step === 4 && injected[1]?.step === 5 &&
+      has(injected, '同一个文件累计改了')?.step === 4 && has(injected, '自上次测量以来已经变更了')?.step === 5,
+    `injections=${injections(injected)}`
+  )
 }
 
 // ── 20. D 段例外：用户说「直接改」
@@ -744,9 +756,10 @@ const injections = (injected) =>
 }
 
 // ── 20c. 反过来也要成立：描述性提到搜索不得静音（误静音比漏静音更贵）。
+// noVerifyWrites 放宽，只看 A 是否照常开口；C 的时机由 F4 组单独验证。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 20 })
   const agent = { session: makeSession() }
   const P = 'C:/work/src/quiet-neg.js'
   const steps = [
@@ -918,7 +931,7 @@ const injections = (injected) =>
     [classifyTool('ops_bash', false) === 'shell', 'ops_bash 非测量 → shell'],
     [classifyTool('skill') === 'method', 'skill → method（加载方法论是有效转向）'],
     [classifyTool('web_search') === 'search', 'web_search → search'],
-    [classifyTool('run_code', true) === 'verify', 'run_code + 测量 → verify'],
+    [classifyTool('run_code', true) === 'other', 'run_code 永不直接算 verify（父源码不是执行事实）'],
     [classifyTool('run_code', false) === 'other', 'run_code 非测量 → other（不冒充 shell / edit）'],
     // read 曾经落进 other：READ_TOOLS 只用来判 change 行要不要记，归类没跟上，
     // 于是面板 turned.byClass.search 恒 0、other 桶被读动作灌满。
@@ -928,7 +941,7 @@ const injections = (injected) =>
     [classifyTool('ops_read_files') === 'read', 'ops_read_files → read'],
     // 顺序守卫：测量类工具即使也在 READ_TOOLS 之外，也必须是 verify 优先。
     [classifyTool('run_tests') === 'verify', 'run_tests → verify（测量优先于一切）'],
-    [isMeasurement('run_code', { code: 'npm test' }, cfgLike) === true, 'run_code 里跑白名单命令是测量'],
+    [isMeasurement('run_code', { code: 'npm test' }, cfgLike) === false, '根 run_code 的源码文本不是执行事实'],
     [
       isMeasurement('run_code', { code: '// 测试\nconst x = 1', description: '测试' }, cfgLike) === false,
       'run_code 只提到测试不算测量（measureIntent 不参与）'
@@ -994,8 +1007,8 @@ const injections = (injected) =>
         'run_code',
         { code: 'await tools.bash({ command: "python _probe_body.py" })' },
         cfgLike
-      ) === true,
-      'run_code 里调 bash 跑探针脚本是测量'
+      ) === false,
+      'run_code 源码提到探针不算测量；实际派发 ops_bash 才由子调用判定'
     ],
     [
       isMeasurement(
@@ -1003,11 +1016,15 @@ const injections = (injected) =>
         { code: 'const s = "python _probe_body.py"; // python _probe_body.py' },
         cfgLike
       ) === false,
-      'run_code 里字符串/注释提到探针不算测量（必须真的调工具）'
+      'run_code 里字符串/注释提到探针不算测量（父代码一律不判）'
     ],
     [exitCodeOf('[exit code: 2]') === 2, 'exit code 解析'],
-    [exitCodeOf('exited with status 1') === 1, 'exit status 解析'],
+    [exitCodeOf('exited with status 1') === 1, 'exit status 1'],
     [exitCodeOf('no code here') === void 0, '无退出码返回 undefined'],
+    [exitCodeOf('self-test printed [exit code: 0]\n[exit code: 1]') === 1, '末尾真实退出码覆盖早先假标记'],
+    [exitCodeOf('[exit code: 1] retry succeeded\n[exit code: 0]') === 0, '末尾成功退出码覆盖早先失败记录'],
+    [exitCodeOf('[exit code: 2]\nexited with status 0') === 2, '方括号标记优先于正文里的 alternate 文本'],
+    [exitCodeOf('first exited with code 1, finally exited with status 0') === 0, 'alternate 退出码取最后一条'],
     [
       errorTargetOf("ENOENT: open 'C:/work/a.js'") !== errorTargetOf("ENOENT: open 'C:/work/b.js'"),
       '不同路径不同目标'
@@ -1045,13 +1062,14 @@ const injections = (injected) =>
     [v('ops_bash', { command: 'npm test' }).rule === 'command-whitelist', 'npm test → command-whitelist'],
     [v('ops_bash', { script_path: 'npm test' }).rule === 'script-whitelist', 'script_path 命中 → script-whitelist'],
     [v('ops_bash', { command: 'node probe.mjs' }).rule === 'probe-script', 'node probe.mjs → probe-script'],
+    [v('ops_bash', { command: 'node x.mjs' }).rule === 'not-measurement', '没有测量证据 → not-measurement'],
     [
-      v('run_code', { code: 'await tools.bash({ command: "npm test" })' }).rule === 'ptc-command',
-      'run_code 里跑白名单命令 → ptc-command'
-    ],
-    [
-      v('run_code', { code: 'await tools.bash({ command: "node probe.mjs" })' }).rule === 'ptc-probe-script',
-      'run_code 里跑探针 → ptc-probe-script'
+      ['await tools.bash({ command: "npm test" })', 'await tools.bash({ command: "node probe.mjs" })', 'await tools.bash({ command: "npm test || true" })']
+        .every((code) => {
+          const out = v('run_code', { code })
+          return out.rule === 'ptc-root' && out.confidence === 'none' && out.measure === false && out.obtains === false && out.verifies === false
+        }),
+      'run_code 父源码无论写什么命令都不是测量；等真实子派发事件再判'
     ],
     // 弱判据 → low：只有一句 description 作证，它开口时 C 会被洗白
     [
@@ -1793,9 +1811,13 @@ check(
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
   check(
-    'metaGate:false → 没有元闸门，A/B 照旧',
-    injected.every((entry) => entry.texts.every((t) => !t.includes('元观察'))) && injected.length === 2,
-    `injections=${injected.length}`
+    'metaGate:false → 没有元闸门，A→C→B 照旧独立开口',
+    injected.every((entry) => entry.texts.every((t) => !t.includes('元观察'))) &&
+      injected.length === 3 &&
+      has(injected, '同一个文件累计改了')?.step === 4 &&
+      has(injected, '自上次测量以来已经变更了')?.step === 5 &&
+      has(injected, '同一个操作重复报错')?.step === 6,
+    `injections=${injections(injected)}`
   )
 }
 
@@ -2680,13 +2702,12 @@ check(
     measureCommands: /(npm|pnpm)\s+(run\s+)?(test|verify)/i,
     measureIntent: /验证|测试/i
   }
-  // 根 run_code 的参数是 code 而不是 command。0.3.5 之前这里一律 false，
-  // 于是「在 run_code 里跑测试」既不算测量也解不开 C —— PTC 整层失明。
-  // 现在读 code 文本里的命令白名单（只认 measureCommands），命中即算测量；
-  // measureDirs 同步从 code 里抽目录，避免一次「顺手跑了个测试」把所有路径的盲改一起清零。
+  // 父 run_code 的参数是 code，不是实际执行过的命令。代码文本里写什么都不能直接判测量：
+  // 真正发生的是 tool/ptc-dispatch* 子事件，由子调用自己的工具名与参数走同一判据。
   check(
-    'run_code 里的 npm test 算测量（code 命中命令白名单）',
-    isMeasurement('run_code', { code: 'await tools.bash({command:"npm test"})', description: '跑测试' }, cfgLike) === true,
+    'run_code 父源码不产生测量：源码写了 npm test 也只算 other',
+    isMeasurement('run_code', { code: 'await tools.bash({command:"npm test"})' }, cfgLike) === false &&
+      classifyTool('run_code', true) === 'other' && classifyTool('run_code', false) === 'other',
     'isMeasurement(run_code)=' + isMeasurement('run_code', { code: 'await tools.bash({command:"npm test"})' }, cfgLike)
   )
   check(
@@ -2694,18 +2715,11 @@ check(
     isMeasurement('run_code', { code: 'const x = 1 + 1' }, cfgLike) === false,
     'isMeasurement(plain run_code)=' + isMeasurement('run_code', { code: 'const x = 1 + 1' }, cfgLike)
   )
-  // 只认白名单的核心理由：measureIntent 含裸 test / measure / diagnos，
-  // 对整段 code 测等于「注释里提到测试就算测过了」，反而把 C 洗白。
   check(
-    'run_code 里只是提到测试（注释 / description）不算测量',
-    isMeasurement('run_code', { code: '// 记得测试一下移位的逻辑\nconst x = 1 + 1', description: '跑测试' }, cfgLike) === false,
+    'run_code 里只是提到测试（注释 / 字符串 / description）不算测量',
+    isMeasurement('run_code', { code: 'const note = "command: npm test"; // 测试', description: '跑测试' }, cfgLike) === false,
     'isMeasurement(intent-only run_code)=' +
-      isMeasurement('run_code', { code: '// 记得测试一下移位的逻辑\nconst x = 1 + 1', description: '跑测试' }, cfgLike)
-  )
-  check(
-    'run_code 归类跟着测量判定走：测量 → verify，否则 other',
-    classifyTool('run_code', true) === 'verify' && classifyTool('run_code', false) === 'other',
-    'true=' + classifyTool('run_code', true) + ' false=' + classifyTool('run_code', false)
+      isMeasurement('run_code', { code: 'const note = "command: npm test"; // 测试', description: '跑测试' }, cfgLike)
   )
 
   // 56a. PTC 子调用里的测量算转向：A 提醒之后在 run_code 里跑测试，
@@ -3990,6 +4004,160 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   )
 }
 
+// ── 30n2：obtains-only 成功不是验证通过 —— 不得清零验证语义的计数器
+//
+// `eslint --fix` / `prettier --write` 的成功只满足 ok=true，checked=false。
+// 修复前两处 `if (ok)` 会把 futile、fired.F/P、repairChain、lastFailSet 全清掉：
+// 模型被提醒后正常格式化一次，就抹掉了 M 的无效提醒账和 P 的补丁链。
+{
+  const one = failureSetOf(tscA)
+  const mk = () => settlerState({
+    streakEdits: new Map([['C:/work/src/a.js', 4]]),
+    blindWrites: 4,
+    measureArmed: true,
+    wroteWhileArmed: true,
+    writeSeq: 2,
+    lastFailWriteSeq: 1,
+    repairChain: 2,
+    lastFailSet: one,
+    seenFailTargets: failureTargetsOf(one),
+    futile: 2,
+    fired: { A: 1, B: 1, C: 1, F: 1, P: 1, M: 0 }
+  })
+  const fixCall = {
+    tool: 'bash',
+    args: { command: 'npx eslint --fix src/' },
+    ok: true,
+    exit: 0,
+    atStep: 12,
+    text: 'fixed 3 problems',
+    cwd: 'C:/work',
+    obtains: true,
+    verifies: false
+  }
+
+  const fixed = mk()
+  settler(fixed, { ...fixCall, cwd: 'C:/work' })
+  check('30n2：obtains-only 成功不清 futile', fixed.futile === 2, 'futile=' + fixed.futile)
+  check(
+    '30n2：obtains-only 成功不重新武装 F/P',
+    fixed.fired.F === 1 && fixed.fired.P === 1,
+    JSON.stringify(fixed.fired)
+  )
+  check(
+    '30n2：obtains-only 成功不清补丁链、失败基线与写入基线',
+    fixed.repairChain === 2 && fixed.lastFailSet.size === one.size && fixed.lastFailWriteSeq === 1,
+    'chain=' + fixed.repairChain + ' failSet=' + fixed.lastFailSet.size + ' lastFailWriteSeq=' + fixed.lastFailWriteSeq
+  )
+  check(
+    '30n2：obtains-only 成功不动 A/C 账本与已提醒状态',
+    fixed.streakEdits.get('C:/work/src/a.js') === 4 && fixed.blindWrites === 4 &&
+      fixed.measureArmed === true && fixed.fired.A === 1 && fixed.fired.C === 1,
+    'streak=' + fixed.streakEdits.get('C:/work/src/a.js') + ' blind=' + fixed.blindWrites +
+      ' armed=' + fixed.measureArmed + ' fired=' + JSON.stringify(fixed.fired)
+  )
+  check(
+    '30n2：审计仍记下这次只取得、不验证',
+    fixed.lastMeasure?.ok === true && fixed.lastMeasure?.obtains === true && fixed.lastMeasure?.verifies === false,
+    JSON.stringify(fixed.lastMeasure)
+  )
+
+  // 格式化之后来一次真正的失败验证：链条必须从 2 接着走到 3，而不是被格式化洗成 0 或 1。
+  const red = mk()
+  settler(red, { ...fixCall, cwd: 'C:/work' })
+  settler(red, {
+    tool: 'bash',
+    args: { command: 'npx tsc --noEmit' },
+    ok: false,
+    exit: 1,
+    atStep: 13,
+    text: tscA + '\n' + tscB,
+    cwd: 'C:/work',
+    obtains: true,
+    verifies: true
+  })
+  check('30n2：格式化后真正的失败验证仍把补丁链 2 → 3', red.repairChain === 3, 'chain=' + red.repairChain)
+  check(
+    '30n2：失败验证不清 futile / fired.F / fired.P',
+    red.futile === 2 && red.fired.F === 1 && red.fired.P === 1,
+    'futile=' + red.futile + ' fired=' + JSON.stringify(red.fired)
+  )
+
+  // 失败的 obtains-only 也不能掉进 P 的 else-if：空失败集会被误读成「失败面收缩」。
+  const brokenFix = mk()
+  settler(brokenFix, {
+    tool: 'bash',
+    args: { command: 'npx eslint --fix src/' },
+    ok: false,
+    exit: 1,
+    atStep: 12,
+    text: 'error: unfixable',
+    cwd: 'C:/work',
+    obtains: true,
+    verifies: false
+  })
+  check(
+    '30n2：失败的 obtains-only 不推补丁链、不清验证计数器',
+    brokenFix.repairChain === 2 && brokenFix.lastFailSet.size === one.size &&
+      brokenFix.futile === 2 && brokenFix.fired.F === 1 && brokenFix.fired.P === 1,
+    'chain=' + brokenFix.repairChain + ' failSet=' + brokenFix.lastFailSet.size +
+      ' futile=' + brokenFix.futile + ' fired=' + JSON.stringify(brokenFix.fired)
+  )
+
+  // 阳性对照：真正的验证成功照旧全部清零、重新武装。
+  const green = mk()
+  settler(green, {
+    tool: 'bash',
+    args: { command: 'npm test' },
+    ok: true,
+    exit: 0,
+    atStep: 14,
+    text: '12 passed',
+    cwd: 'C:/work',
+    obtains: true,
+    verifies: true
+  })
+  check(
+    '30n2 对照：真正的验证成功照旧清 futile / F/P / 补丁链 / 失败基线',
+    green.futile === 0 && green.fired.F === 0 && green.fired.P === 0 &&
+      green.repairChain === 0 && green.lastFailSet.size === 0,
+    'futile=' + green.futile + ' fired=' + JSON.stringify(green.fired) +
+      ' chain=' + green.repairChain + ' failSet=' + green.lastFailSet.size
+  )
+  check(
+    '30n2 对照：真正的验证成功照旧清 A/C 账本并重新武装',
+    green.streakEdits.size === 0 && green.blindWrites === 0 && green.measureArmed === false &&
+      green.fired.A === 0 && green.fired.C === 0,
+    'streak=' + green.streakEdits.size + ' blind=' + green.blindWrites + ' armed=' + green.measureArmed +
+      ' fired=' + JSON.stringify(green.fired)
+  )
+
+  // 文件名像探针只说明「可能交回了输出」，不证明断言覆盖改动。成功退出也不得洗账。
+  const probe = measureVerdict('ops_bash', { command: 'node probe.mjs' }, {
+    measureCommands: DEFAULT_MEASURE_COMMANDS, measureIntent: /验证|测试/i
+  })
+  check(
+    '30n3：探针脚本只算 obtained/medium，不算高置信验证',
+    probe.obtains === true && probe.verifies === false && probe.confidence === 'medium' && probe.rule === 'probe-script',
+    JSON.stringify(probe)
+  )
+  const observed = mk()
+  settler(observed, {
+    tool: 'bash', args: { command: 'node probe.mjs' }, ok: true, exit: 0, atStep: 12,
+    text: 'probe finished', cwd: 'C:/work', obtains: probe.obtains, verifies: probe.verifies
+  })
+  check(
+    '30n3：成功的探针脚本不清验证计数器 / 补丁链 / A/C 账本',
+    observed.futile === 2 && observed.fired.F === 1 && observed.fired.P === 1 &&
+      observed.repairChain === 2 && observed.lastFailSet.size === one.size &&
+      observed.streakEdits.get('C:/work/src/a.js') === 4 && observed.blindWrites === 4 &&
+      observed.fired.A === 1 && observed.fired.C === 1 &&
+      observed.lastMeasure?.obtains === true && observed.lastMeasure?.verifies === false,
+    JSON.stringify({ futile: observed.futile, fired: observed.fired, chain: observed.repairChain,
+      streak: observed.streakEdits.get('C:/work/src/a.js'), blind: observed.blindWrites, last: observed.lastMeasure })
+  )
+}
+
 // ── 30p：settler() 调用必须带归因来源，否则它测的是生产环境不存在的语义
 //
 // 这条是元测试：扫自己的源码，而不是跑行为。理由是「有没有传 cwd」这件事
@@ -4363,12 +4531,14 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 
 // ── 63. 配置：metaAfterFutile 参与 M 的判据（默认 2）
 //
-// 剧本同组 33：两条注入各自在窗口内没等到转向 → futile=2。
-// 阈值抬到 3 之后必须不落 M（其余 A/B 照旧）。
+// 剧本同组 33：两条普通注入各自在窗口内没等到转向 → futile=2。
+// 阈值抬到 3 之后必须不落 M（A/B 照旧）。
+// 放宽 C：F4 后 A 不再预扣 C，默认阈值下这里会有第三条普通提醒；
+// 那会让 metaAfterFutile:3 合理地响，测的就不再是这个阈值。限制成 A/B 两条普通提醒。
 {
   const run = async (extra) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3, ...extra })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 20, ...extra })
     const agent = { session: makeSession() }
     const file = 'C:/work/src/a.js'
     const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
@@ -4495,29 +4665,30 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('只漂行号：前两次仍合成一条 episode（n=2）', has(base, '同一个操作重复报错 2 次') !== void 0, 'signals=' + injections(base))
 }
 
-// ── 67. PTC 根调用里的测量
+// ── 67. PTC 根源码不能再冒充测量
 //
-// 根 run_code 的参数是 { code }，没有 command / script_path —— 0.3.5 之前一律
-// 判成非测量，于是 PTC 里跑 npm test 也不算测过，C 永远解不开上膛。
-// 这里让**子调用**故意是非测量（ls -la），唯一的测量来源就是根 code 文本。
+// 父 code 写着 npm test，但真实派发记录是子 ops_bash 执行 ls -la。
+// 旧实现静态解析父 code，把整个 run_code 判成 verify 并清掉盲改账本；
+// 新实现父调用恒为 other，只认实际子派发事件里的 ls → 非测量，C 必须照常响。
 {
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
-  const file = 'C:/work/src/a.js'
   const steps = [
-    [(s, c) => edit(file)(s, c)],
-    [(s, c) => edit(file)(s, c)],
-    [(s, c) => edit(file)(s, c)],
+    [(s, c) => edit('C:/work/src/a.js')(s, c)],
+    [(s, c) => edit('C:/work/src/b.js')(s, c)],
     [(s, c, st) => ptc('rc1', 'ops_bash', 'sc1', {
       code: 'await tools.bash({command:"npm test"})',
       args: { command: 'ls -la', description: '看看目录' },
-      text: 'ok'
+      text: '[exit code: 0]'
     })(s, c, st)],
+    [(s, c) => edit('C:/work/src/c.js')(s, c)],
     []
   ]
   const base = await runTurn(ctx, agent, { turn: 1, steps })
-  check('PTC：run_code 里的 npm test 算测量，C 不上膛', has(base, '自上次测量以来') === void 0, 'signals=' + injections(base))
+  const blind = base.find((entry) => entry.texts.some((t) => t.includes('自上次测量以来')))
+  check('PTC 反例：父源码写 npm test、实际子调用是 ls → 不算测量，前两次盲改不被清账，C 仍响',
+    blind !== void 0 && blind.step === 5, 'signals=' + injections(base) + ' blindStep=' + (blind?.step ?? '-'))
 }
 
 // ── 68. PTC 根调用里的写入
@@ -4539,17 +4710,17 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('PTC：run_code 里的 write 计入盲改，C 开口', has(base, '自上次测量以来') !== void 0, 'signals=' + injections(base))
 }
 
-// ── 69. 读文件算转向：不再计入「无效注入」
+// ── 69. 读文件仍归 read，但不算「转向」（F4）
 //
-// M 的文案是「写完之前不要发起任何修改类工具调用」，而读文件是在收集信息，
-// 不是带病继续改。把它算成「没转向」会让 M 在正常的读—改循环里误报。
-// 对照组用 ops_write（编辑类、非读）证明这条判据真的在起作用。
+// 旧口径把任何 READ_TOOLS 调用都当转向，理由是「读文件也在收集信息」。
+// 但面板的 read 桶只描述动作；M 问的是提醒后有没有拿到新的验证结果、外部事实
+// 或方法论。读本地文件两者都不是：提醒之后只反复 grep 自己的源码仍是同一回路。
+// 这里连**失败**的读工具调用也放进窗口；成功读的版本由 F4·M 组与只读同族组覆盖。
+// noVerifyWrites 放宽 + 普通预算 2，只留 A、B 两条普通提醒，futile=2 后 M 仍独立开口。
 {
-  // 剧本同组 63：A 在第 4 步上膛开口、B 在第 6 步开口，两条 pending 分别在
-  // 第 12 / 13 步过期，futile 攒到 2 —— 只有「读文件算不算转向」这一个变量不同。
   const run = async (actionName) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 20, maxInjectsPerTurn: 2 })
     const agent = { session: makeSession() }
     const file = 'C:/work/src/a.js'
     const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
@@ -4566,16 +4737,21 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       [(s, c) => edit(file)(s, c)],
       [(s, c) => edit(file)(s, c)],
       [(s, c) => edit(file)(s, c)],
-      [(s, c, st) => shell('k4')(s, c, st)], // 12 > 4+6 → 第一条作废
-      [(s, c, st) => shell('k5')(s, c, st)], // 13 > 6+6 → 第二条作废，futile=2
+      [(s, c, st) => shell('k4')(s, c, st)], // 12 > 4+6 → A 的 pending 过期，futile=1
+      [(s, c, st) => shell('k5')(s, c, st)], // 13 > 6+6 → B 的 pending 过期，futile=2
       []
     ]
     return await runTurn(ctx, agent, { turn: 1, steps })
   }
   const reads = await run('ops_read_files')
   const writes = await run('ops_write')
-  check('读文件算转向 → 无效计数不涨，不落 M', has(reads, '元观察') === void 0, 'signals=' + injections(reads))
-  check('对照组：ops_write 不算转向 → 落 M', has(writes, '元观察') !== void 0, 'signals=' + injections(writes))
+  check('读文件仍归类 read（不是把面板桶一起删掉）', classifyTool('ops_read_files', false) === 'read', classifyTool('ops_read_files', false))
+  check(
+    'F4·读文件不算转向：失败的只读调用不清 futile → 两条普通提醒后落 M',
+    has(reads, '元观察')?.step === 14 && has(reads, '同一个文件累计改了')?.step === 4 && has(reads, '同一个操作重复报错')?.step === 6,
+    'signals=' + injections(reads)
+  )
+  check('F4·对照 ops_write：同样不是转向 → 也落 M', has(writes, '元观察')?.step === 14, 'signals=' + injections(writes))
 }
 
 // ── 70. fired 表与 O 的关系（D10）
@@ -4590,9 +4766,14 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 最后用组 61 的剧本跑一次真实 O 正例，确认 O 照常开口。
 {
   const src = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+  const markBody = src.slice(src.indexOf('export function markDelivered'), src.indexOf('export function createDeliverer'))
   check('fired 表不再放 O 键（D10：O 由 announced 守）', !/fired:\s*\{[^}]*\bO:\s*0\b/.test(src), 'lib/index.js')
-  check('fired 累加显式跳过 O', src.includes("if (signal.kind === 'O') continue"), 'lib/index.js')
-  check('fired 累加仍兜住动态键', src.includes('(s.fired[signal.kind] ?? 0) + 1'), 'lib/index.js')
+  check(
+    'markDelivered：O 不进 fired，只把候选的 series.announced 记为 true',
+    markBody.includes("if (signal.kind === 'O')") && markBody.includes('signal.series.announced = true'),
+    'lib/index.js'
+  )
+  check('fired 累加仍兜住动态键', markBody.includes('(s.fired[signal.kind] ?? 0) + 1'), 'lib/index.js')
   const red = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
@@ -4621,7 +4802,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const locB = 'TypeError: x\n    at C:/work/src/a.js:11:5'
   check('指纹：换用例名要分开', errorFingerprint(caseA) !== errorFingerprint(caseB), errorFingerprint(caseA))
   check('指纹：只漂行号要合并', errorFingerprint(locA) === errorFingerprint(locB), errorFingerprint(locA))
-  check('run_code 里的 npm test 算测量', isMeasurement('run_code', { code: 'await tools.bash({command:"npm test"})' }, cfgLike) === true, 'run_code')
+  check('run_code 父源码即使写 npm test 也不是测量', isMeasurement('run_code', { code: 'await tools.bash({command:"npm test"})' }, cfgLike) === false, 'run_code')
 }
 // ── 30m：measureKey 必须认 run_code 的 code（P0）
 //
@@ -4917,6 +5098,49 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     .map(([, label]) => label)
   check('C：heredoc 正文里的命令不算执行', wrong.length === 0, wrong.join(' | '))
 
+  // 探针只认命令头处真实启动的解释器；认识的安全启动选项才可跳过。
+  // `echo/printf` 的文本参数、解释器自己的 --version/--help/-c/-e 都不是执行探针脚本。
+  const probeNegatives = [
+    'echo python _probe_body.py',
+    "printf '%s\\n' 'node probe.mjs'",
+    'grep -n "python _probe_body.py" notes.txt',
+    'node --version check.mjs',
+    'node --help check.mjs',
+    'node -e "console.log(1)" check.mjs',
+    'python --version _probe.py',
+    'python -V _probe.py',
+    'python --help _probe.py',
+    'python -c "print(1)" _probe.py',
+    'python -m pip _probe.py',
+    'node --unknown-launch-flag probe.mjs',
+    'pwsh --version verify.ps1',
+    'pwsh -Command "python probe.py"',
+    'bash --version verify.sh',
+    'bash -c "python probe.py"',
+    'echo start && echo python _probe.py',
+    'git show HEAD:notes.md | grep python _probe.py'
+  ]
+  const probeWrong = probeNegatives
+    .filter((cmd) => measureVerdict('ops_bash', { command: cmd }, cfg).rule === 'probe-script')
+    .map((cmd) => cmd + '=' + JSON.stringify(measureVerdict('ops_bash', { command: cmd }, cfg)))
+  check('探针：文本参数、帮助/版本、内联代码或不认识的选项都不算 probe-script',
+    probeWrong.length === 0, probeWrong.join(' | '))
+
+  const probePositives = [
+    'python _probe.py',
+    'python3.12 -u -B _probe.py',
+    'python -W ignore _probe.py',
+    'cd /tmp && python _probe.py',
+    'node probe.mjs',
+    'node --enable-source-maps --require ./setup.cjs probe.mjs',
+    'pwsh -NoProfile -File .\\verify.ps1',
+    'bash -e verify.sh'
+  ]
+  const probeMissed = probePositives
+    .filter((cmd) => measureVerdict('ops_bash', { command: cmd }, cfg).rule !== 'probe-script')
+    .map((cmd) => cmd + '=' + JSON.stringify(measureVerdict('ops_bash', { command: cmd }, cfg)))
+  check('探针：命令头的解释器 + 已知安全启动选项仍能识别', probeMissed.length === 0, probeMissed.join(' | '))
+
   // 反向守卫：剥离只吞正文，不吞终止行之后的骨架。
   //
   // 注意这里断言的是**剥离本身**，不是 measureVerdict 的结论：白名单只锚第一条
@@ -4933,30 +5157,270 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   )
 }
 
-// ── 70c. run_code 只认「真的调了工具」，注释与字符串里的命令名不算（F6）
+// ── 70c3. 可信绿：要看退出码真的属于验证，且验证范围没有被缩小 ───────────────
 //
-// 旧实现对**整段 code 原文**跑 measureCommands，于是
-// `// 下一步要跑 npm test，先把函数补完` 与 `const hint = "run npm test to verify"`
-// 都判成测量 —— 一行注释就能清零盲改计数。修法是先 stripCodeTrivia 再匹配，
-// 真调用走 codeCallArgs 的结构化取参（`await tools.bash({command:"npm test"})`）。
+// 只把命令认成测量不够。`npm test || true` 里测试真的跑过（仍取得事实），但整条命令的
+// 绿色退出码可以来自 true；`pytest -k one` 也只证明了一个用例。两者都不能清零 A/C。
+// 新口径：obtains=true / measure=true / verifies=false / confidence=medium。
+// 反向守卫同样重要：普通全量命令、合理的 timeout/maxfail、`&&` 串联必须保持 high。
+{
+  const cfg = { measureCommands: DEFAULT_MEASURE_COMMANDS, measureIntent: /验证|测试/i }
+  const verdicts = (cmd) => measureVerdict('ops_bash', { command: cmd }, cfg)
+  const masked = [
+    'npm test || true',
+    'npm test || :',
+    'npm test || exit 0',
+    'npm test; true',
+    'npm test\ntrue',
+    'npm test | cat',
+    'npm test |& cat',
+    'npm test &',
+    'true || npm test',
+    'npx vitest run || echo FAILED',
+    'pytest -q 2>&1 | Select-Object -Last 5',
+    'go test ./...; echo done'
+  ]
+  const falseGreen = masked.filter((cmd) => {
+    const v = verdicts(cmd)
+    return !(v.obtains === true && v.measure === true && v.verifies === false &&
+      v.confidence === 'medium' && v.rule === 'masked-exit')
+  })
+  check('可信绿：|| true / 覆盖退出码 / 管道 / 后台 只算取得事实，不算已证明', falseGreen.length === 0,
+    falseGreen.map((cmd) => `${cmd}=${JSON.stringify(verdicts(cmd))}`).join(' | '))
+
+  const partial = [
+    ['pytest -k foo', 'pytest -k'],
+    ['pytest -q -m "not slow"', 'pytest marker'],
+    ['pytest --lf', 'pytest last failed'],
+    ['pytest --ignore tests/broken', 'pytest ignore'],
+    ['pytest --collect-only', 'pytest collect only'],
+    ['pytest -q tests/test_a.py', 'pytest 指定文件'],
+    ['pytest -n auto tests/', 'pytest 值 auto 不是文件，但 tests/ 是'],
+    ['python -m pytest -k one', 'python -m pytest 子集'],
+    ['go test -run TestFoo ./...', 'go -run'],
+    ['go test -short ./...', 'go -short'],
+    ['go test ./pkg/a', '只测指定 Go 包'],
+    ['cargo test --lib', 'cargo 只测 lib'],
+    ['cargo test --test integration', 'cargo 只跑一个目标'],
+    ['cargo test --no-run', 'cargo 只编译测试'],
+    ['cargo test foo', 'cargo 只跑名字匹配的测试'],
+    ['dotnet test --filter FullyQualifiedName~Foo', 'dotnet filter'],
+    ['dotnet test --no-build', 'dotnet 不重建当前源码'],
+    ['node --test --test-name-pattern=foo', 'node 名称过滤'],
+    ['node --test tests/a.test.mjs', 'node 指定测试文件'],
+    ['jest -t foo', 'jest -t'],
+    ['jest --runTestsByPath a.test.js', 'jest 指定路径'],
+    ['jest --passWithNoTests', 'jest 允许零测试'],
+    ['vitest run --passWithNoTests', 'vitest 允许零测试'],
+    ['vitest run tests/a.test.ts', 'vitest 指定文件'],
+    ['mocha --grep foo', 'mocha grep'],
+    ['mocha tests/a.test.js', 'mocha 指定文件'],
+    ['npx jest --shard=1/4', 'npx jest shard'],
+    ['npm test -- --grep foo', '转发的 grep'],
+    ['npm test -- --shard 1/2', '转发的 shard'],
+    ['npm test --if-present -- --run', 'npm if-present 可静默跳过缺失脚本'],
+    ['npm run build -- --filter core', '转发的包过滤']
+  ]
+  const partialWrong = partial.filter(([cmd]) => {
+    const v = verdicts(cmd)
+    return !(v.obtains === true && v.measure === true && v.verifies === false &&
+      v.confidence === 'medium' && v.rule === 'partial-scope')
+  })
+  check('可信绿：名称/文件/目标/标签/框架子集只算取得事实', partialWrong.length === 0,
+    partialWrong.map(([cmd]) => `${cmd}=${JSON.stringify(verdicts(cmd))}`).join(' | '))
+
+  const recoveredOrOverwritten = [
+    ['npm test && true || true', '整个 && 链被后面的 || true 兜底'],
+    ['npm test && echo ok || exit 0', '|| 后自己 exit 0'],
+    ['npm test && echo ok; true', '分号后另一条命令覆盖退出码'],
+    ['npm test && echo ok\ntrue', '换行后的命令覆盖退出码'],
+    ['npm test && true & echo ok', '&& 链后台化后另一条命令给绿色'],
+    ['npm test && echo ok &', '整个 && 链后台化，提交即返回 0'],
+    ['npm test && echo ok | cat; echo done', '管道之后的命令覆盖整个列表退出码']
+  ]
+  const recoveredWrong = recoveredOrOverwritten.filter(([cmd]) => {
+    const v = verdicts(cmd)
+    return !(v.obtains === true && v.measure === true && v.verifies === false &&
+      v.confidence === 'medium' && v.rule === 'masked-exit')
+  })
+  check('可信绿：&& 之后还能被兜底、覆盖或后台化时不算验证通过', recoveredWrong.length === 0,
+    recoveredWrong.map(([cmd]) => `${cmd}=${JSON.stringify(verdicts(cmd))}`).join(' | '))
+
+  const trusted = [
+    'npm test', 'npm run verify', 'npm test && echo done', 'echo start && npm test', 'cd src && npm test',
+    'npm test && echo ok | tee test.log', 'npm test &&\necho done', 'npm test; npm run verify',
+    'echo start | npm test',
+    'npm test -- --run', 'npm test -- --maxWorkers=2', 'pytest -q --maxfail=1', 'pytest -q --maxfail 1',
+    'pytest -ra -x', 'pytest --maxfail 1 -q',
+    'go test', 'go test .', 'go test ./...', 'go test -count=1 ./...', 'go test -timeout 30s ./...',
+    'cargo test', 'cargo test --release', 'cargo test --all-features', 'cargo test --tests',
+    'dotnet test', 'dotnet test -c Release', 'dotnet test --no-restore',
+    'node --test', 'node --check lib/index.js', 'node --test --test-reporter spec',
+    'jest', 'jest --config jest.config.js', 'jest --runInBand', 'vitest run', 'vitest --run',
+    'mocha', 'mocha -t 5000', 'mocha --reporter dot', 'mocha --config .mocharc.json',
+    'python -m unittest discover'
+  ]
+  const lostTrust = trusted.filter((cmd) => {
+    const v = verdicts(cmd)
+    return !(v.obtains === true && v.measure === true && v.verifies === true && v.confidence === 'high')
+  })
+  check('可信绿 反向：全量无遮蔽的验证命令保持 high，不误杀 timeout/config/cd', lostTrust.length === 0,
+    lostTrust.map((cmd) => `${cmd}=${JSON.stringify(verdicts(cmd))}`).join(' | '))
+
+  const quotedWrapped = verdicts('echo "npm test || true"')
+  check('可信绿 反向：引号里的 || 与非命令不产生测量，更不降级真命令',
+    quotedWrapped.measure === false && verdicts('echo "npm test" && npm test').verifies === true,
+    JSON.stringify(quotedWrapped))
+  const redir = verdicts('npm test > test.log 2>&1')
+  check('可信绿：2>&1 是重定向不是后台符', redir.verifies === true && redir.confidence === 'high', JSON.stringify(redir))
+  const pytestRedir = verdicts('pytest -q > test.log 2>&1')
+  check('可信绿：直接 runner 的重定向目标不算测试子集', pytestRedir.verifies === true && pytestRedir.confidence === 'high',
+    JSON.stringify(pytestRedir))
+  const goRedir = verdicts('go test . > out.log 2>&1')
+  check('可信绿：go test 单个当前包加重定向仍是全量验证', goRedir.verifies === true && goRedir.confidence === 'high',
+    JSON.stringify(goRedir))
+  const writeFirst = verdicts('npm test -- --watch')
+  check('可信绿：--watch 仍被写模式先否决，不误记成子集', writeFirst.measure === false && writeFirst.rule === 'write-mode',
+    JSON.stringify(writeFirst))
+
+  const ptcRows = [
+    "await tools.bash({command:'npm test || true'})",
+    "await tools.bash({command:'pytest -k foo'})",
+    "await tools.bash({command:'npm test -- --watch'})",
+    "await tools.write({path:'a.js', content:\"command:'npm test'\"})"
+  ]
+  const ptcWrong = ptcRows.filter((code) => {
+    const v = measureVerdict('run_code', { code }, cfg)
+    return !(v.measure === false && v.obtains === false && v.verifies === false && v.confidence === 'none' && v.rule === 'ptc-root')
+  })
+  check('PTC 根调用不解析源码：遮蔽/子集/写模式由实际派发的子命令自己判', ptcWrong.length === 0, ptcWrong.join(' | '))
+
+  const fresh = () => settlerState({
+    streakEdits: new Map([['C:/work/src/a.js', 4]]),
+    blindWrites: 4,
+    measureArmed: true,
+    wroteWhileArmed: true,
+    fired: { A: 2, B: 0, C: 1, F: 0, O: 0, P: 0, M: 0 }
+  })
+  const limited = fresh()
+  const limitedCall = { command: 'npm test || true' }
+  const limitedV = measureVerdict('ops_bash', { command: limitedCall.command }, cfg)
+  const limitedCleared = settler(limited, {
+    tool: 'bash', args: limitedCall, ok: true, exit: 0, atStep: 12, text: '12 passed\n[exit code: 0]', cwd: 'C:/work',
+    obtains: limitedV.obtains, verifies: limitedV.verifies
+  })
+  check('可信绿 下游：npm test || true 不解除武装、不清 A/C 账、不重新武装已报信号',
+    limitedCleared === 0 && limited.blindWrites === 4 && limited.measureArmed === true &&
+      limited.streakEdits.get('C:/work/src/a.js') === 4 && limited.fired.A === 2 && limited.fired.C === 1,
+    `cleared=${limitedCleared} blind=${limited.blindWrites} armed=${limited.measureArmed} A=${limited.fired.A}`)
+
+  const full = fresh()
+  const fullCall = { command: 'npm test' }
+  const fullV = measureVerdict('ops_bash', fullCall, cfg)
+  const fullCleared = settler(full, {
+    tool: 'bash', args: fullCall, ok: true, exit: 0, atStep: 12, text: '12 passed\n[exit code: 0]', cwd: 'C:/work',
+    obtains: fullV.obtains, verifies: fullV.verifies
+  })
+  check('可信绿 下游 反向：无遮蔽全量 npm test 照旧清账/解武装', fullCleared === 1 && full.blindWrites === 0 &&
+    full.measureArmed === false && full.fired.A === 0 && full.fired.C === 0,
+    `cleared=${fullCleared} blind=${full.blindWrites} armed=${full.measureArmed} A=${full.fired.A}`)
+}
+
+// ── 70c4. 默认白名单按 argv 语义分类（P0-4）──────────────────────────────────
 //
-// 第三格是**关键对照**：抹掉字符串后 `"npm test"` 只剩 `""`，如果只靠原文匹配，
-// 这条真调用会被判成非测量 —— 修 F6 时最容易踩的坑，必须有测试钉住。
+// 正则只看见前缀；真正的含义在 argv：`pytest --version` 一条测试都没跑，
+// `jest --runInBand --unknown` 的未知旗标不能冒充受信全量验证。help/version
+// 连测量事实都不产生；已知的范围/规则过滤与未知选项最多算 obtained/medium。
+{
+  const cfg = { measureCommands: DEFAULT_MEASURE_COMMANDS, measureIntent: /验证|测试/i }
+  const verdicts = (cmd) => measureVerdict('ops_bash', { command: cmd }, cfg)
+  const infoOnly = [
+    'pytest --help', 'pytest -h', 'pytest --version', 'pytest -V', 'python -m pytest --help',
+    'npx jest --help', 'jest --version', 'npx jest -v', 'npx vitest --version', 'vitest -v',
+    'mocha --version', 'mocha -V', 'npx tsc --help', 'npx tsc --version', 'tsc -v', 'tsc --showConfig',
+    'npx eslint --help', 'eslint -v', 'ruff --help', 'ruff check --version', 'mypy --version', 'mypy -V',
+    'go test --help', 'cargo test --help', 'cargo test --version', 'cargo test -V',
+    'dotnet test --help', 'node --test --help', 'node --check --help', 'python -m unittest -h',
+    'npm test --version', 'npm test -- --help', 'npm test -- --version', 'pnpm test -- -h'
+  ]
+  const infoWrong = infoOnly.filter((cmd) => {
+    const v = verdicts(cmd)
+    return !(v.measure === false && v.obtains === false && v.verifies === false &&
+      v.confidence === 'none' && v.rule === 'help-version' && typeof v.reason === 'string')
+  })
+  check('P0-4：help/version 只打印信息，不算测量也不取得验证事实', infoWrong.length === 0,
+    infoWrong.map((cmd) => `${cmd}=${JSON.stringify(verdicts(cmd))}`).join(' | '))
+
+  const unknownOption = [
+    'pytest --totally-unknown-option', 'npx jest --unknown-flag', 'npx vitest run --mystery-switch',
+    'npx tsc --noEmit --mystery-flag', 'eslint . --mystery-rule', 'ruff check . --mystery-option',
+    'mypy . --mystery-flag', 'go test -mysteryflag ./...', 'cargo test --mystery-flag',
+    'dotnet test --mystery-flag', 'npm test -- --unknown-runner-option', 'npm test --mystery-npm-option',
+    'node --test --unknown-test-flag'
+  ]
+  const unknownWrong = unknownOption.filter((cmd) => {
+    const v = verdicts(cmd)
+    return !(v.measure === true && v.obtains === true && v.verifies === false &&
+      v.confidence === 'medium' && v.rule === 'unknown-option')
+  })
+  check('P0-4：未知选项保守降为 obtained/medium，不冒充受信验证', unknownWrong.length === 0,
+    unknownWrong.map((cmd) => `${cmd}=${JSON.stringify(verdicts(cmd))}`).join(' | '))
+
+  const partialNew = [
+    'eslint src/a.js', 'tsc --noEmit src/a.ts', 'ruff check src/a.py', 'mypy src/a.py',
+    'go vet ./pkg/a', 'go test -c ./...', 'dotnet build src/App.csproj', 'cargo clippy --lib',
+    'mypy . --exclude generated', 'eslint . --ignore-pattern dist', 'ruff check . --exit-zero',
+    'python -m unittest tests.test_a', 'python -m unittest discover -s tests',
+    'node --check', 'node --check a.js b.js', 'npm test foo'
+  ]
+  const partialNewWrong = partialNew.filter((cmd) => {
+    const v = verdicts(cmd)
+    return !(v.measure === true && v.obtains === true && v.verifies === false &&
+      v.confidence === 'medium' && v.rule === 'partial-scope')
+  })
+  check('P0-4：已知范围/规则过滤与文件子集降为 partial-scope', partialNewWrong.length === 0,
+    partialNewWrong.map((cmd) => `${cmd}=${JSON.stringify(verdicts(cmd))}`).join(' | '))
+
+  const trustedNew = [
+    'eslint .', 'npx eslint .', 'eslint . --max-warnings=0', 'ruff check .',
+    'ruff check . --output-format concise', 'mypy .', 'mypy . --strict --ignore-missing-imports',
+    'tsc --noEmit', 'npx tsc --noEmit -p tsconfig.json', 'jest --runInBand', 'npx vitest --run',
+    'mocha --reporter dot', 'pytest -qra -x', 'pytest -r a', 'go vet ./...', 'go test ./... -count=1',
+    'cargo clippy -- -D warnings', 'cargo check --release', 'dotnet build --no-restore',
+    'python -m unittest discover -v', 'npm test -- --runInBand', 'npm test -- --run', 'echo start && eslint .'
+  ]
+  const trustedNewWrong = trustedNew.filter((cmd) => {
+    const v = verdicts(cmd)
+    return !(v.measure === true && v.obtains === true && v.verifies === true &&
+      v.confidence === 'high' && v.rule === 'command-whitelist')
+  })
+  check('P0-4：受信 runner 的已知安全选项/全量目标保持 high', trustedNewWrong.length === 0,
+    trustedNewWrong.map((cmd) => `${cmd}=${JSON.stringify(verdicts(cmd))}`).join(' | '))
+
+  const forwardedUpdate = verdicts('npm test -- -u')
+  check('P0-4：转发给测试 runner 的 -u 更新快照仍被写模式否决',
+    forwardedUpdate.measure === false && forwardedUpdate.rule === 'write-mode',
+    JSON.stringify(forwardedUpdate))
+}
+
+// ── 70c. run_code 父源码一律不判测量（真正的子派发由 56 组验证）
+//
+// 旧实现对 code 做去注释/结构化取参，但注释、字符串、动态变量与未执行分支永远
+// 无法靠静态正则穷尽；写 `npm test` 到任何参数里都可能被当成已执行。
+// 现在父调用只保留原始归档与可见的写入形状，测量完全由真实子派发决定。
 {
   const cfg = { measureCommands: DEFAULT_MEASURE_COMMANDS }
   const rows = [
-    ['// 下一步要跑 npm test，先把函数补完\nconst x = 1', false, '行注释里的命令名'],
-    ['// 用 pytest 跑一下\nconst x = 1', false, '行注释里的 pytest'],
-    ['/* npm test */ const x = 1', false, '块注释里的命令名'],
-    ['const hint = "run npm test to verify"', false, '字符串里的命令名'],
-    ['const hint = `pytest -q`', false, '模板字符串里的命令名'],
-    ['await tools.bash({command:"npm test"})', true, '真调用 tools.bash（骨架里只剩 ""，必须走结构化取参）'],
-    ['await tools.ops_bash({command:"npm run build"})', true, '真调用 ops_bash'],
-    ['await tools.bash({ command: "pytest -q" })', true, '带空格的参数对象'],
-    ['const x = 1 + 1', false, '纯代码']
+    ['// 下一步要跑 npm test，先把函数补完\nconst x = 1', '行注释里的命令名'],
+    ['/* npm test */ const x = 1', '块注释里的命令名'],
+    ['const hint = "run npm test to verify"', '字符串里的命令名'],
+    ['await tools.bash({command:"npm test"})', '源码写成真调用也不行：未观察其派发前不是事实'],
+    ['await tools.bash({command:"npm run build"})', '源码里的 build 同样不预判'],
+    ['await tools.write({path:"a.js", content:"command: npm test"})', '写入载荷不是测量'],
+    ['const x = 1 + 1', '纯代码']
   ]
-  const wrong = rows.filter(([code, want]) => isMeasurement('run_code', { code }, cfg) !== want).map(([, , label]) => label)
-  check('run_code：注释/字符串里的命令名不算测量，真调用算', wrong.length === 0, wrong.join(' | '))
+  const wrong = rows.filter(([code]) => isMeasurement('run_code', { code }, cfg) !== false).map(([, label]) => label)
+  check('run_code：父源码无论内容/写法都不是测量', wrong.length === 0, wrong.join(' | '))
 }
 
 // ── 70b4. `node --check` 是语法验证，粒度不该倒挂（B 类 P0）
@@ -5529,47 +5993,29 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('β：一次成功测量照常清链', okState.repairChain === 0 && okState.lastFailSet.size === 0, 'chain=' + okState.repairChain)
 }
 
-// ── 76. γ：run_code 的测量管辖范围只看 tools.<name>({...}) 的参数字面量
+// ── 76. γ：PTC 的测量管辖范围只来自实际子调用的参数，不解析父 code
 //
-// 旧实现把整段 code 当命令文本扫路径，于是 import 的 `./src/a.ts`、注释里的 URL、
-// 甚至 `node_modules/jest/bin/jest.js` 这种字符串字面量都成了「测试覆盖的目录」。
-// 后果不是误报而是**洗白**：一次跟被测目录无关的 run_code 会把那个目录的盲改计数清零，
-// C 与 A 从此对这个现场闭嘴。
+// 旧实现把整段 code 的 tools.<name>({...}) 字面量当管辖目录；注释、字符串、动态参数、
+// 未执行分支都可能伪造归属。父 run_code 本身不再产生测量，管辖范围只能由真实子派发
+// 自己的 workdir / command / script_path 计算（真实子派发见 56f 及 81 组）。
 {
   const codeCases = [
-    [
-      [...measureDirs({ code: "await tools.bash({ command: 'npm test', workdir: 'C:/work' })" })],
-      ['C:/work'],
-      'tools.bash 的 workdir 是管辖目录'
-    ],
-    [
-      [...measureDirs({ code: "await tools.bash({ command: 'npx tsc --noEmit', workdir: 'C:/repo/src' })" })],
-      ['C:/repo/src'],
-      'tools.bash 带 workdir 的 typecheck'
-    ],
-    [
-      [...measureDirs({ code: "await tools.read({ file_path: 'src/a.ts', workdir: 'C:/w' })" })].sort(),
-      ['C:/w', 'C:/w/src'].sort(),
-      '相对 file_path 按 workdir 落地'
-    ],
-    [[...measureDirs({ code: "import x from './src/a.ts'" })], [], 'import 路径不是管辖目录'],
-    [
-      [...measureDirs({ code: '// see https://mypy.readthedocs.io/en/stable/errors.html' })],
-      [],
-      '注释里的 URL 不是管辖目录'
-    ],
-    [
-      [...measureDirs({ code: "const p = 'node_modules/jest/bin/jest.js'" })],
-      [],
-      '字符串字面量不是管辖目录'
-    ],
-    [[...measureDirs({ code: 'await tools.bash()' })], [], '无参调用不猜'],
-    [[...measureDirs({ code: 'await write(C:/work/src/a.ts)' })], [], '非 tools.* 调用不猜']
+    [ "await tools.bash({ command: 'npm test', workdir: 'C:/work' })", '父源码里的 workdir 不是执行事实'],
+    [ "await tools.bash({ command: 'npx tsc --noEmit', workdir: 'C:/repo/src' })", '父源码里的 typecheck 不是执行事实'],
+    [ "await tools.read({ file_path: 'src/a.ts', workdir: 'C:/w' })", '父源码里的读取参数不是测量管辖'],
+    [ "import x from './src/a.ts'", 'import 路径不是管辖目录'],
+    [ '// see https://mypy.readthedocs.io/en/stable/errors.html', '注释里的 URL 不是管辖目录'],
+    [ "const p = 'node_modules/jest/bin/jest.js'", '字符串字面量不是管辖目录'],
+    [ 'await tools.bash()', '无参调用不猜'],
+    [ 'await write(C:/work/src/a.ts)', '非 tools.* 调用不猜']
   ]
   const badCode = codeCases
+    .map(([body, label]) => [[...measureDirs({ code: body })], [], label])
     .filter(([actual, expected]) => !sameDirs(actual, expected))
     .map(([actual, , label]) => `${label} → [${actual.join(',')}]`)
-  check('γ：run_code 管辖范围只认 tools.* 参数字面量', badCode.length === 0, badCode.length === 0 ? `${codeCases.length} 项` : badCode.join(' | '))
+  check('γ：run_code 父源码不产生任何测量管辖目录', badCode.length === 0, badCode.length === 0 ? `${codeCases.length} 项` : badCode.join(' | '))
+  const childDirs = [...measureDirs({ command: 'npm test -- src/a.test.ts', workdir: 'C:/repo' }, 'C:/ignored')]
+  check('γ 对照：真实子命令的 workdir 正常进入管辖范围', childDirs.some((d) => samePath(d, 'C:/repo')), `[${childDirs.join(',')}]`)
 }
 
 // ── 77. δ：没有退出码时不能默认成功
@@ -5771,11 +6217,11 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('变更意图：excludePaths 对 edit-intent 同样生效（生成物不算盲改）', byExcluded.c === false, '开口 = ' + injections(byExcluded.injected))
 }
 
-// ── 81. 只读工具的 `ops_` 前缀同族必须与裸名同判
+// ── 81. 只读工具的归类与「转向」是两件事
 //
-// 真机普查（294 session / 90 441 次 tool/call）：`ops_grep` 1 263 次、`ops_glob` 155 次
-// 全部落进 `class=other`，因为它们不在 READ_TOOLS 里，而 `grep`/`glob` 在。
-// 后果是同一个动作「直接调不算转向、包进 run_code 里反而算」—— 不能靠包一层才认账。
+// `ops_grep` / `ops_glob` / `grep` 必须归 `read`（面板的动作分布要如实），
+// 但读文件只取得本地现状，不是验证、搜索或方法论这类新的外部事实：
+// F4 起它不再清 `futile`、也不再记 `change` —— 否则 M 的账本会被普通阅读洗白。
 //
 // 用 M 的输入当探针：注入后窗口内的动作若被认成转向，`s.futile` 会归零；
 // 连续两次不归零才落元闸门。changedWindow=0 让「同一个 step 之后立刻结算」，
@@ -5838,17 +6284,22 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   }
 
   check(
-    '只读同族：ops_grep / ops_glob 都在 READ_TOOLS 里',
+    '只读同族：ops_grep / ops_glob 仍在 READ_TOOLS 里（归类仍是 read）',
     READ_TOOLS.has('ops_grep') && READ_TOOLS.has('ops_glob'),
     'ops_grep=' + READ_TOOLS.has('ops_grep') + ' ops_glob=' + READ_TOOLS.has('ops_glob')
+  )
+  check(
+    '只读同族：ops_grep / ops_glob / grep / ops_read_files 的 class 都是 read',
+    ['ops_grep', 'ops_glob', 'grep', 'ops_read_files'].every((name) => classifyTool(name, false) === 'read'),
+    ['ops_grep', 'ops_glob', 'grep', 'ops_read_files'].map((name) => name + '=' + classifyTool(name, false)).join(' ')
   )
   check('变更工具：delete 在 EDIT_TOOLS 里（面板不再把它显示成 other）', EDIT_TOOLS.has('delete'), 'delete=' + EDIT_TOOLS.has('delete'))
 
   for (const toolName of ['ops_grep', 'ops_glob', 'grep']) {
     const r = await runWindow(toolName, 'rw-' + toolName)
     check(
-      '只读同族：注入后的 ' + toolName + ' 判成转向（change 有、futile 无）',
-      r.change === 1 && r.futile === 0,
+      '只读同族：注入后的 ' + toolName + ' 仍归 read，但不算转向（futile 有、change 无）',
+      r.change === 0 && r.futile === 1,
       'change=' + r.change + ' futile=' + r.futile + ' inject=' + r.inject
     )
     // 同一条回路顺带证明默认阈值：A 开口了 ⇒ 4 次盲改就够，缺口径会在这里先红。
@@ -6279,6 +6730,335 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     sequential.injectedCount >= 2 && sequential.lines.length === 2,
     `注入 ${sequential.injectedCount} 条 · self 行 ${sequential.lines.length} 条`
   )
+}
+
+// ── 84. F4：投递账本、候选独立评估、M 的转向口径
+//
+// fired 过去兼任两件事：「这个信号真的说过」与「这个信号已被别的信号代表」。
+// 结果 A/B 一开口就把 C 的额度记满，P 一开口就把 F 的额度记满，F 再顺手把 B 记满。
+// 那些信号从未到达模型，却再也不能开口。下面用真实剧本证明被压的信号之后仍能投递。
+// 结果先到模型，账本后更新：M 与普通路径都必须是 await deliver → markDelivered。
+{
+  const src = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+  const mBranch = src.slice(src.indexOf('// ── M：元闸门'), src.indexOf('// quiet：用户说了'))
+  const normalTail = src.slice(src.indexOf('const next = await deliver(session, { turn, step, decision, s, text, tag, inj, extra: \'\' })'))
+  check(
+    'F4·投递顺序：M 成功返回后才 markDelivered（不提前扣唯一额度）',
+    /const next = await deliver\([\s\S]*?\)\s*\/\/[^\n]*\n\s*markDelivered\(s, \[\{ kind: 'M' \}\]\)\s*\n\s*s\.metaFiredThisTurn = true/.test(mBranch),
+    'lib/index.js M branch'
+  )
+  check(
+    'F4·投递顺序：普通信号 await deliver 返回后才 markDelivered/预算/commitSeen',
+    /const next = await deliver\([\s\S]*?\n\s*markDelivered\(s, deliverable\)[\s\S]*?s\.injectionsThisTurn = seq[\s\S]*?commitSeen\(session\.id, deliverable\)\s*\n\s*return next/.test(normalTail) &&
+      !normalTail.slice(0, normalTail.indexOf('markDelivered(s, deliverable)')).includes('s.fired['),
+    'lib/index.js normal tail'
+  )
+}
+
+// 纯矩阵：赢家顺序、让位对象、同现场与更具体两套规则互不串线。
+{
+  const A = { kind: 'A', n: 3, detail: '（a.js）' }
+  const B = { kind: 'B', n: 2, detail: '报错：boom' }
+  const C = { kind: 'C', n: 4 }
+  const F = { kind: 'F', n: 3, m: 4, detail: '报错：x' }
+  const P = { kind: 'P', n: 3 }
+  const O = { kind: 'O', n: 3, series: { announced: false } }
+  const kinds = (list) => list.map((item) => item.kind).join('+') || '∅'
+  const matrix = [
+    { name: '空输入', input: [], want: '∅', defer: '∅' },
+    { name: 'A 单独', input: [A], want: 'A', defer: '∅' },
+    { name: 'B 单独', input: [B], want: 'B', defer: '∅' },
+    { name: 'C 单独', input: [C], want: 'C', defer: '∅' },
+    { name: 'F 单独', input: [F], want: 'F', defer: '∅' },
+    { name: 'P 单独', input: [P], want: 'P', defer: '∅' },
+    { name: 'O 独立', input: [O], want: 'O', defer: '∅' },
+    { name: 'A+B 同现场都送，C 让 A', input: [A, B, C], want: 'A+B', defer: 'C<A:same-scene' },
+    { name: 'A+C，C 让 A', input: [C, A], want: 'A', defer: 'C<A:same-scene' },
+    { name: 'B+C，C 让 B', input: [B, C], want: 'B', defer: 'C<B:same-scene' },
+    { name: 'F+B，F 压更弱的 B', input: [F, B], want: 'F', defer: 'B<F:more-specific' },
+    { name: 'P+B，P 压更弱的 B', input: [B, P], want: 'P', defer: 'B<P:more-specific' },
+    { name: 'P+F，P 只在本步压 F', input: [F, P], want: 'P', defer: 'F<P:patch-chain' },
+    { name: 'F+C（无 A/B 候选），两件事都送（C 保持原顺序在前）', input: [C, F], want: 'C+F', defer: '∅' },
+    { name: 'P+F+C（无 A/B），C 不因 P/F 让位', input: [C, P, F], want: 'C+P', defer: 'F<P:patch-chain' },
+    { name: 'F+B+C，B 候选仍让 C 同现场让位', input: [C, B, F], want: 'F', defer: 'C<B:same-scene,B<F:more-specific' },
+    { name: 'A+F，各管各的现场都送', input: [A, F], want: 'A+F', defer: '∅' },
+    { name: '全候选：A+P+O 送，B/C/F 各按规则让位', input: [C, B, A, F, P, O], want: 'A+P+O', defer: 'C<A:same-scene,F<P:patch-chain,B<P:more-specific' },
+    { name: 'P+F+B+C，只有 P 是普通赢家', input: [C, B, F, P], want: 'P', defer: 'C<B:same-scene,F<P:patch-chain,B<P:more-specific' },
+    { name: '同 kind 重复只取第一项', input: [{ ...A, n: 3 }, { ...A, n: 99 }], want: 'A', defer: '∅' }
+  ]
+  for (const row of matrix) {
+    const before = JSON.stringify(row.input)
+    const frozen = row.input.map((item) => Object.freeze(item))
+    const result = arbitrateSignals(Object.freeze(frozen))
+    const gotDefer = result.deferred.map((item) => `${item.signal.kind}<${item.by}:${item.reason}`).join(',') || '∅'
+    check(
+      `F4·仲裁矩阵：${row.name}`,
+      kinds(result.signals) === row.want && gotDefer === row.defer && JSON.stringify(row.input) === before,
+      `signals=${kinds(result.signals)} deferred=${gotDefer}`
+    )
+  }
+}
+
+// 账本只记赢家：被压者零增量，O 只改 series，重复标记幂等。
+{
+  const series = { flips: 3, announced: false }
+  const A = { kind: 'A', n: 3 }
+  const B = { kind: 'B', n: 2 }
+  const C = { kind: 'C', n: 4 }
+  const F = { kind: 'F', n: 3, m: 4 }
+  const P = { kind: 'P', n: 3 }
+  const O = { kind: 'O', n: 3, series }
+  const s = { fired: { A: 0, B: 0, C: 0, F: 0, P: 0, M: 0 } }
+  const result = arbitrateSignals([A, B, C, F, P, O])
+  const kinds = (list) => list.map((item) => item.kind).join('+') || '∅'
+  check('F4·账本前提：全候选只送 A+P+O（B/C/F 是 deferred）', kinds(result.signals) === 'A+P+O' && result.deferred.length === 3, kinds(result.signals))
+  markDelivered(s, result.signals)
+  check(
+    'F4·账本：只给真正送达的 A/P 加 fired，不提前记 B/C/F',
+    s.fired.A === 1 && s.fired.P === 1 && s.fired.B === 0 && s.fired.C === 0 && s.fired.F === 0 && s.fired.M === 0,
+    JSON.stringify(s.fired)
+  )
+  check('F4·账本：O 不进 fired，送达才把这条 series.announced 置 true', !('O' in s.fired) && series.announced === true, JSON.stringify(s.fired))
+  markDelivered(s, [{ kind: 'O', series }])
+  check('F4·账本：O 再记一次不改 fired、announced 保持 true', s.fired.A === 1 && s.fired.P === 1 && !('O' in s.fired) && series.announced === true, JSON.stringify(s.fired))
+  markDelivered(s, [{ kind: 'M' }])
+  check('F4·账本：M 走同一条 markDelivered 累加，只加 M 自己', s.fired.M === 1 && s.fired.A === 1, JSON.stringify(s.fired))
+  check('F4·账本：函数返回信号与候选是同一批对象引用（不复制、不改写）', result.signals.includes(A) && result.signals.includes(P) && result.signals.includes(O), 'identity')
+}
+
+{
+  // 84a. A 先投递，不预扣 C：继续出现新写入后，C 仍能独立开口。
+  const ctx = makeCtx()
+  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
+  const agent = { session: makeSession() }
+  const file = 'C:/work/src/a.js'
+  const steps = [
+    [(s, c) => edit(file)(s, c)],
+    [(s, c) => edit(file)(s, c)],
+    [(s, c) => edit(file)(s, c)],
+    [(s, c) => edit(file)(s, c)], // 第 4 步 pre-step 投递 A；随后再写一次提供新事实
+    []
+  ]
+  const injected = await runTurn(ctx, agent, { turn: 1, steps })
+  const a = has(injected, '同一个文件累计改了')
+  const c = has(injected, '自上次测量以来已经变更了')
+  check(
+    'F4·A→C：A 投递后不再预扣 C，下一次写入后 C 真正送到模型',
+    injected.length === 2 && a?.step === 4 && c?.step === 5,
+    `injections=${injections(injected)} a=${a?.step ?? '-'} c=${c?.step ?? '-'}`
+  )
+  check(
+    'F4·A→C：两条都独立成条（C 不与 A 同发，也不被 A 的 fired 吞掉）',
+    Boolean(a && c) && !a.texts.some((t) => t.includes('自上次测量以来已经变更了')) &&
+      !c.texts.some((t) => t.includes('同一个文件累计改了')),
+    injected.map((entry) => `step${entry.step}`).join(',')
+  )
+}
+
+{
+  // 84b. P 与 F 同时命中、B 也够阈值：先投 P；F 与 B 没有被记成「说过」。
+  // 之后每一步各有一个新写入提供新事实，F 与 B 按顺序各自开口，三条共用一个 turn。
+  const ctx = makeCtx()
+  apply(ctx, { logFile: '', repeatEditThreshold: 20, noVerifyWrites: 20 })
+  const agent = { session: makeSession() }
+  const file = 'C:/work/src/a.js'
+  const red = (n) => `AssertionError: case-${n} failed\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]`
+  const at = (msg) => `${msg}\n    at parse (file:///C:/work/src/a.mjs:12:29)`
+  const steps = [
+    [
+      (s, c) => edit(file)(s, c),
+      (s, c) => runFail('pf1', red('one'))(s, c),
+      (s, c) => fail('pf-err-a', at('TypeError: alpha is not a function'))(s, c),
+      (s, c) => fail('pf-err-b', at('RangeError: beta out of bounds'))(s, c)
+    ],
+    [
+      (s, c) => edit(file)(s, c),
+      (s, c) => runFail('pf2', red('two'))(s, c),
+      (s, c) => fail('pf-err-c', at('SyntaxError: gamma unexpected token'))(s, c)
+    ],
+    [
+      (s, c) => edit(file)(s, c),
+      (s, c) => runFail('pf3', red('three'))(s, c),
+      (s, c) => fail('pf-err-d', at('TypeError: alpha is not a function'))(s, c)
+    ],
+    [(s, c) => edit(file)(s, c)], // 第 4 步 pre-step：P；这次写入是下一轮的新事实
+    [(s, c) => edit(file)(s, c)], // 第 5 步 pre-step：F 仍在；这次写入是再下一轮的新事实
+    []
+  ]
+  const injected = await runTurn(ctx, agent, { turn: 1, steps })
+  const p = has(injected, '轮「验证失败')
+  const f = has(injected, '种不同报错')
+  const b = has(injected, '同一个操作重复报错')
+  check(
+    'F4·P→F→B：P 压 F/B 只压本次，不扣它们的投递额度',
+    injected.length === 3 && p?.step === 4 && f?.step === 5 && b?.step === 6,
+    `injections=${injections(injected)} P=${p?.step ?? '-'} F=${f?.step ?? '-'} B=${b?.step ?? '-'}`
+  )
+  check(
+    'F4·P→F→B：同一步只发更具体的那条（P 不夹带 F/B，F 不夹带 B）',
+    Boolean(p && f && b) &&
+      !p.texts.some((t) => t.includes('种不同报错') || t.includes('同一个操作重复报错')) &&
+      !f.texts.some((t) => t.includes('轮「验证失败') || t.includes('同一个操作重复报错')) &&
+      !b.texts.some((t) => t.includes('轮「验证失败') || t.includes('种不同报错')),
+    [p, f, b].map((entry) => entry?.texts[0].slice(0, 28) ?? 'missing').join(' | ')
+  )
+}
+
+{
+  // 84c. M：提醒之后的动作全是 read（含失败的读工具），既没验证也没搜索/读方法论。
+  // read 仍归类 read，但不再清零 futile，也不记 change；两条普通提醒把普通预算用满，
+  // M 依然独立送达 —— 且 M 不占 injectionsThisTurn 的普通预算。
+  const ctx = makeCtx()
+  apply(ctx, {
+    logFile: '',
+    repeatEditThreshold: 2,
+    noVerifyWrites: 20,
+    changedWindow: 1,
+    maxInjectsPerTurn: 2,
+    metaAfterFutile: 2
+  })
+  const agent = { session: makeSession() }
+  const file = 'C:/work/src/a.js'
+  const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
+  const read = (id, name = 'ops_grep') => (s, c, st) => tool(id, name, { args: { query: 'x' }, text: 'ok' })(s, c, st)
+  const steps = [
+    [(s, c) => edit(file)(s, c)],
+    [(s, c) => edit(file)(s, c)],
+    [(s, c, st) => fail('mr1', stack, 'ops_read_files')(s, c, st)], // 第 3 步 pre-step：A
+    [read('mr-g1', 'ops_grep')],
+    [(s, c, st) => fail('mr2', stack, 'ops_read_files')(s, c, st)], // 第 5 步：A 的窗口过期 → futile=1；本身是第 2 次错
+    [read('mr-g2', 'ops_glob')], // 第 6 步 pre-step：B
+    [read('mr-g3', 'ops_grep')],
+    [read('mr-g4', 'ops_glob')], // 第 8 步：B 的窗口过期 → futile=2
+    [] // 第 9 步 pre-step：M（普通预算已被 A/B 用满，M 不走普通预算）
+  ]
+  const injected = await runTurn(ctx, agent, { turn: 1, steps })
+  const a = has(injected, '同一个文件累计改了')
+  const b = has(injected, '同一个操作重复报错')
+  const meta = has(injected, '元观察')
+  check(
+    'F4·M：普通 read 不清 futile，A/B 两条无效提醒后仍落元观察',
+    injected.length === 3 && a?.step === 3 && b?.step === 6 && meta?.step === 9,
+    `injections=${injections(injected)} A=${a?.step ?? '-'} B=${b?.step ?? '-'} M=${meta?.step ?? '-'}`
+  )
+  check(
+    'F4·M：元观察独立成条，不夹带普通提醒的观察模板',
+    Boolean(meta) && meta.texts.every((t) => t.startsWith('[better-debug] 元观察') && !t.includes('观察到的重复动作')) &&
+      injected.filter((entry) => entry !== meta).every((entry) => entry.texts.every((t) => !t.includes('元观察'))),
+    `signals=${injected.map((entry) => entry.step).join(',')}`
+  )
+}
+
+// ── 29b. F5：会话级随机试验接线。默认关闭零改动；开启后同一会话固定留臂/对照组。
+{
+  const salt = 'sim-trial-v1'
+  const idFor = (wanted) => {
+    for (let i = 0; i < 500; i += 1) {
+      const id = `trial-${wanted}-${i}`
+      if (trialArmFor(id, salt, 50) === wanted) return id
+    }
+    throw new Error(`no session id mapped to ${wanted}`)
+  }
+  const treatmentId = idFor('treatment')
+  const shadowId = idFor('shadow')
+  const logFile = join(tmpdir(), `bd-sim-trial-${process.pid}.log`)
+  // 不能只等第一条 execution：编辑调用的执行行更早落盘，此时最后一次验证的结果行
+  // 可能还在写队列里，读快了会把「结局还没落盘」误判成「没有结局」（右删失假绿）。
+  // 等到 treatment 已记录事件且 shadow 的随访调用已出现，再冻结全文做全部断言。
+  const readLog = async (ready) => {
+    let text = ''
+    for (let wait = 0; wait < 40; wait += 1) {
+      text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+      const snapshot = Object.fromEntries(readTrialRecords(text).records.map((record) => [record.session, record]))
+      if (ready(snapshot)) break
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return text
+  }
+  try { unlinkSync(logFile) } catch {}
+  const ctx = makeCtx()
+  apply(ctx, {
+    logFile,
+    trialShadowPercent: 50,
+    trialSalt: salt,
+    repeatEditThreshold: 2,
+    noVerifyWrites: 20,
+    maxInjectsPerTurn: 3
+  })
+  // treatment 臂：照常投递，A 提醒照旧；随后一次真绿验证才记为结局。
+  const tAgent = { session: makeSession({ id: treatmentId }) }
+  const tSteps = [
+    [(s, c) => edit('C:/work/src/t1.js')(s, c)],
+    [(s, c) => edit('C:/work/src/t1.js')(s, c)],
+    [(s, c, st) => measure('tr-ok')(s, c, st)]
+  ]
+  const tInjected = await runTurn(ctx, tAgent, { turn: 1, steps: tSteps })
+  // shadow 臂：首次候选即静默；之后第二个 turn 仍静默，且不再写第二条分配。
+  const cAgent = { session: makeSession({ id: shadowId }) }
+  const cSteps = [
+    [(s, c) => edit('C:/work/src/c1.js')(s, c)],
+    [(s, c) => edit('C:/work/src/c1.js')(s, c)],
+    [(s, c, st) => tool('c-list', 'ops_bash', { args: { command: 'ls -la', description: '看目录' }, text: 'ok' })(s, c, st)]
+  ]
+  const cInjected1 = await runTurn(ctx, cAgent, { turn: 1, steps: cSteps })
+  const cInjected2 = await runTurn(ctx, cAgent, { turn: 2, steps: [[], []] })
+  const text = await readLog(
+    (snapshot) => snapshot[treatmentId]?.eventTime === 1 && snapshot[shadowId]?.calls === 1
+  )
+  // 日志名沿用本用例临时文件；等待条件只认可回读的结局，不靠固定 sleep。
+  const lines = text.split('\n')
+  const trialLines = lines.filter((line) => line.includes(' trial '))
+  const firstInject = lines.find((line) => line.includes(' inject ') && line.includes(`session=${treatmentId} `))
+  const firstTrial = lines.find((line) => line.includes(' trial ') && line.includes(`session=${treatmentId} `))
+  const shadowTrial = lines.find((line) => line.includes(' trial ') && line.includes(`session=${shadowId} `))
+  const parsed = readTrialRecords(text)
+  const byId = Object.fromEntries(parsed.records.map((record) => [record.session, record]))
+  check(
+    'F5·试验：treatment 照常得到 A，且 trial 行先于 inject 落盘',
+    Boolean(has(tInjected, '同一个文件')) &&
+      Boolean(firstTrial && firstInject && lines.indexOf(firstTrial) < lines.indexOf(firstInject)) &&
+      / arm=treatment /.test(firstTrial) && / candidate=A\b/.test(firstTrial),
+    `injected=${injections(tInjected)} trial=${firstTrial?.split(' trial ')[1]?.slice(0, 120) ?? 'missing'}`
+  )
+  check(
+    'F5·试验：shadow 整段静默（首个候选与后续 turn 都不投递）',
+    cInjected1.length === 0 && cInjected2.length === 0 &&
+      !new RegExp(` inject session=${shadowId} `).test(text),
+    `injections=${injections(cInjected1)} / ${injections(cInjected2)}`
+  )
+  check(
+    'F5·试验：每会话只分配一次，shadow 保留在对照臂',
+    trialLines.length === 2 &&
+      parsed.malformed === 0 && parsed.records.length === 2 &&
+      byId[treatmentId]?.arm === 'treatment' && byId[shadowId]?.arm === 'shadow' &&
+      / arm=shadow /.test(shadowTrial) && / candidate=A\b/.test(shadowTrial),
+    `trial 行=${trialLines.length} arms=${parsed.records.map((r) => `${r.arm}`).join(',')}`
+  )
+  check(
+    'F5·试验：日志里的结局能回读——treatment 首次可信绿计事件，未绿的 shadow 作删失',
+    byId[treatmentId]?.eventTime === 1 && byId[treatmentId]?.calls === 1 &&
+      byId[shadowId]?.eventTime === null && byId[shadowId]?.calls === 1,
+    `treatment=${JSON.stringify(byId[treatmentId] && { t: byId[treatmentId].eventTime, n: byId[treatmentId].calls })} shadow=${JSON.stringify(byId[shadowId] && { t: byId[shadowId].eventTime, n: byId[shadowId].calls })}`
+  )
+
+  // 默认关闭：不分配、不写 trial 行，提醒保持原行为。
+  const offLog = join(tmpdir(), `bd-sim-trial-off-${process.pid}.log`)
+  try { unlinkSync(offLog) } catch {}
+  const offCtx = makeCtx()
+  apply(offCtx, { logFile: offLog, trialShadowPercent: 0, repeatEditThreshold: 2, noVerifyWrites: 20 })
+  const offAgent = { session: makeSession({ id: shadowId }) }
+  const offInjected = await runTurn(offCtx, offAgent, {
+    turn: 1,
+    steps: [[(s, c) => edit('C:/work/src/o1.js')(s, c)], [(s, c) => edit('C:/work/src/o1.js')(s, c)], []]
+  })
+  const offText = existsSync(offLog) ? readFileSync(offLog, 'utf8') : ''
+  check(
+    'F5·试验：默认 trialShadowPercent=0 不写 trial、不改变提醒',
+    Boolean(has(offInjected, '同一个文件')) && !/ trial session=/.test(offText) && / inject session=/.test(offText),
+    `injections=${injections(offInjected)} trialLines=${(offText.match(/ trial session=/g) ?? []).length}`
+  )
+  try { unlinkSync(logFile) } catch {}
+  try { unlinkSync(offLog) } catch {}
 }
 
 // ── 29. 导出形状

@@ -1890,15 +1890,16 @@ function check(label, pass, detail) {
   const measured = records.filter((r) => r.kind === 'measure')
   const confirmed = executions.find((r) => r.callId === 'ledger-confirmed')
   const candidate = executions.find((r) => r.callId === 'ledger-candidate')
-  check('真实 Python stdin 断言恢复为 confirmed 测量',
-    confirmed?.status === 'confirmed' && confirmed.ok === true &&
-      measured.length === 1 && measured[0].callId === 'ledger-confirmed' &&
+  check('真实 Python stdin 即使带 assert 也只记 obtained/medium，不算确认测量',
+    confirmed?.status === 'obtained' && confirmed.ok === true && confirmed.obtains === true &&
+      confirmed.verifies === false && confirmed.confidence === 'medium' &&
+      measured.length === 0 &&
       // 生产序列化 args/cwd/text 都带空格与引号；scanFields 必须完整往返。
       confirmed.args.command === command && confirmed.cwd === 'C:/work' &&
-      confirmed.text.includes('status ok') && measured[0].cleared === 1,
-    `execution=${confirmed?.status} measures=${measured.length} cleared=${measured[0]?.cleared}`)
-  check('普通 stdin 探针仅 candidate，且不产生确认测量',
-    candidate?.status === 'candidate' && candidate.ok === true && measured.length === 1,
+      confirmed.text.includes('status ok'),
+    `execution=${confirmed?.status} confidence=${confirmed?.confidence} measures=${measured.length}`)
+  check('只打印的 stdin 同样只算 obtained，不产生 measure 行',
+    candidate?.status === 'obtained' && candidate.ok === true && candidate.verifies === false && measured.length === 0,
     `candidate=${candidate?.status} measures=${measured.length}`)
   check('普通 ls 保留执行事实但明确不是测量',
     executions.find((r) => r.callId === 'ledger-ordinary')?.status === 'not-measurement' &&

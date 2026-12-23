@@ -8,6 +8,160 @@
 
 ---
 
+## 0.5.0 — 2026-12-23 — 观测、验证、投递与探索性对照
+
+> 四处彼此独立的缺陷，一起改掉了「看到什么算数、验证结果能不能信、该发言时有没有真的说到」。
+> 下面每条都保留各自的根因与边界，不把测试通过写成对所有实现的证明。
+> 本版同时重写中英文 README，将安装、信号、验证口径、配置与边界压缩到一页速查；详细论证仍留在本文件与 KNOWN-ISSUES。
+
+### 修复（P0 复审：统计风险集与测量分类口径）
+
+- **探索性对照的风险集算错（KM / log-rank）。** 已经发生事件的会话在事件后仍会继续增加工具调用数，
+  旧实现拿最终 `calls` 判断 `>= time`，让已退出风险集的会话继续留在分母里：同臂病例的 KM 累计事件率
+  被算成 5/9 而正确值是 2/3，混合臂的 log-rank 观察数也会漏计。现在事件者取 `eventTime`、删失者取
+  最后观察调用数，分别用于 KM 乘积限估计和 logrank 的 O−E 与方差；零事件、零随访仍返回不可估计。
+  回归在 `test/trial.mjs`（15/15）。这只是离线描述性报告的算术修正，不改变「分桶不是因果证据」的边界。
+- **PTC 根调用不再凭源码里的字符串冒充测量。** `run_code` 的根参数只有编排源码，旧判据在其上做
+  正则 / 探针扫描，注释、字符串、未执行分支里的 `npm test` 或 `tools.write({content:'…'})` 都可能
+  被认成验证或写入。现在 `run_code` 根恒为 `measure=false`、`rule=ptc-root`；真正执行的
+  `tool/ptc-dispatch` 子调用逐个按自己的工具名与参数走同一套 `measureVerdict`，不因父亲被看好而沾光。
+- **探针脚本与 Python stdin 只取得事实，不再当验证通过。** `python _probe.py`、`node probe.mjs`、
+  `pwsh -File .\verify.ps1` 这类解释器调用仅记 `obtains=true`、`verifies=false`、`confidence=medium`、
+  `rule=probe-script`。解释器的启动参数改为逐个白名单：遇到未知 flag、`-c`/`-m`/`--version`/`--help`
+  或裸 `-` 不猜；只有紧跟在解释器后的真实脚本才按词干判探针。`python - <<'PY' … PY`、
+  `echo … | python -` 等内联 stdin 同样降为 `obtains=true`、`verifies=false`、`medium`、
+  `rule=python-stdin-script`，正文里的 `assert` / `raise` 不证明断言执行过；`echo`、`grep`、注释或
+  `git commit -m` 文本里的 `python -` 不命中；`python -m pytest` 等模块调用仍由正常白名单判定。
+- **默认测量白名单改为 argv 语义，不再用整条命令的正则命中当全量成功。**
+  - 仅当 `cfg.measureCommands === DEFAULT_MEASURE_COMMANDS` 时走新分类器；显式自定义正则的用户保留
+    原白名单 + 遮蔽/范围降级的兼容路径，不会被悄悄改写。
+  - 解析跳过外层包装、赋值和 `npx` 等转发；包管理器的自有参数与 `--` 后转发参数分开扫描。选项按
+    `safe`（无害布尔）、带值、`scope`（缩小范围/改变含义）、短选项簇逐项判定，位置参数也必须满足
+    该 runner 的全量条件（例如 `eslint .`、`go test ./...`、`mypy .`、`node --check file`）。
+  - 结果分四档：显式全量且无遮蔽为 `verifies=true/high/command-whitelist`；子集、范围变更或缺取值参数为
+    `obtains=true/verifies=false/medium/partial-scope`；无法确认语义的未知选项为
+    `obtains=true/verifies=false/medium/unknown-option`；只打印帮助或版本的
+    `--help/--version/-V/-v` 等为 `measure=false/confidence=none/rule=help-version`，不参与任何测量结算。
+  - 写模式否决保持最前：`--fix`、`--watch`、`--add-noqa`、`--fix-only`、`fmt` 等不因白名单沾光；
+    `-u` / `--updateSnapshot` 在直接或经转发参数到达 runner 时也判 `write-mode`，不再当可信绿。
+  - `pytest -r a` 这类型选项补入值参数，不再误判位置测试名；短选项簇只在每个字符都是安全布尔时放行。
+- **回归与文档：** `test/sim.mjs` 549/549（新增 70c4 四组与快照守卫）、`test/execution.mjs` 21 PASS、
+  `test/trial.mjs` 15/15、`test/watch.mjs` 67/67、`test/panel.mjs` 195/195（slow 196/196）、
+  `test/client.mjs` 16/16；README 更新测量表、PTC 根、argv 白名单、探针/stdin 降级与残余边界。
+  `npm run verify` exit 0（含语法检查、lint、pack-check、posix/linux/slow 与探针）。
+
+### 文档与报告口径（撤回「因果证据」声称，只保留探索性描述）
+
+- **撤回旧说法：** 「引用判定是带因果含义的读数」和「可选会话级随机试验能留下因果证据」都不成立。
+  文本重合不能区分采纳、复述与巧合；随机化试验的统计实现正确也只是方法，不是现实效应证据。
+  README、试验文档、`lib/trial.js` 注释和 `trial-report` 输出已统一改成「文本重合」「探索性对照
+  分桶 / 描述性报告」，不把 p 值、KM 或风险差当作提醒有效的证明。
+- **明示当前对照分桶的缺口：** 默认公开固定 salt 的哈希分组是确定性、可预测的，不是隐藏随机化；
+  只记录分到哪臂，未完整记录提醒送达/采纳；删失可能由分组改变，工具调用序号是分桶后的变量；
+  会话可能通过共享工作区、记忆、用户或缓存互相干扰；首次可信绿只是行为代理，不等于修好问题。
+- **范围：** 本轮只收紧文档、注释与报告措辞，不改判定、阈值、配置或统计计算公式；默认关闭与
+  行为不变。以后若真要评估效果，需独立设计并满足隐藏随机分配、依从性记录、删失与干扰处理等条件，
+  也不能把有限的平均分配效应外推成「提醒让模型更会修 bug」。
+
+### 修复（被压下的信号不再丢发言机会）
+
+- 根因：普通信号在候选阶段就互相改写 `fired` 计数。B 被 F 压掉、C 被 A 压掉时也记一次「已发」，
+  但文本根本没送达；之后新事实出现，它们仍卡在无额度状态。F 被 P 压掉也一样。
+- 修法：每种信号只按实时证据报候选，纯函数 `arbitrateSignals` 决定本次真正送谁；只有 `deliver()`
+  成功后，`markDelivered` 才递增送达者的 `fired`。让位只影响本 step，不排队、不预扣。M 仍独立且每 turn
+  至多一次；O 仍可与赢家同发，只在送达后标记 `series.announced`。
+- 诊断：被压候选记一条 `defer … signal=F by=P reason=patch-chain`（另有 `more-specific`、`same-scene`），
+  不进 `inject`，不扣预算和额度。`defer` 说明这一步为什么没说，不承诺下一步补发。
+- 回归：红测 497/506，落地后 `test/sim.mjs` 535/535；覆盖独立候选、A→C / P→F→B 分步开口、
+  M 在只读工具之后按真实无效结算再次开口，以及冻结的仲裁矩阵与送达账本。`npm run verify` exit 0。
+
+### 修复（绿色退出码不再一律当作验证通过）
+
+> 以前只要命令里出现 `npm test` / `pytest`，再加上 `[exit code: 0]` 就记 high：`npm test || true`、
+> `pytest -k one`、只编译不运行的 `cargo test --no-run` 都被当成「验证通过」。退出码可能来自 `true`，
+> 测试可能只跑了一个子集 —— 失败是有效测量，但假绿不是。
+
+#### 两轴结算与静态范围
+
+- 测量判定保持两轴：明确的遮蔽或子集仍记 `obtains=true`、`measure=true`，但 `verifies=false`、
+  `confidence=medium`，不再沿用可信绿的下游效果。`write-mode` 否决仍然优先。
+- 结算只把 `verifiedOk = ok && checked` 当作验证通过：取得事实的成功（如 `--fix`、只打印的脚本）
+  仍记两轴 `lastMeasure`，但不清 A/C/F/P 的重新武装、不清 `futile`、不把补丁链归零；
+  A 仍要求确实清掉了编辑计数，C 仍要求兑现了上膛。验证失败时只有 `checked` 的结果才可推进
+  失败指纹与补丁链。
+- 退出码遮蔽按顶层 shell 阶段分析：`|| true`、后接 `|` / `&`、`;` / 换行后另一条命令都降级；
+  `&&` 会继续检查整条链，后面的 `||` 兜底、`;` / 换行覆盖、末尾 `&` 后台化同样降级。
+  引号中的运算符不算；只影响退出码的重定向（`2>&1`、`> log`）不算后台化，也不把重定向目标当成测试路径。
+- 子集范围覆盖 `npm/pnpm/yarn/bun` 转发给 runner 的参数，以及直接调用的 `pytest` / `jest` / `vitest` /
+  `mocha` / `node --test` / `go test` / `cargo test` / `dotnet test`：位置文件或包、测试名/标签/文件过滤、
+  shard/workspace、`--if-present`、`--collect-only`、`--no-run`、`--version/--help` 等只取得事实；
+  全量 `npm test`、`pytest -q --maxfail=1`、`go test ./...`、`cargo test --tests` 等保持可信。
+  值选项（如 `mocha -t 5000`、`go test -timeout 30s`）不误当测试名。`--fix` / `--watch` 仍先被写模式否决。
+- 仍保持 high 的边界写进 README：直接给 `tsc` / `eslint` / `ruff check` / `mypy` 的定向路径，
+  `package.json` 脚本或 runner 配置内部的自带过滤/吞错，以及未展开的 shell 分组、函数、`eval`、嵌套壳；
+  判据是静态且保守的，不声称理解测试框架配置或任意 shell 程序。
+- 回归：`test/sim.mjs` 新增可信绿正反矩阵（遮蔽、子集、全量、引号、重定向、PTC 与下游清账），
+  这一步 499/499；`npm run verify` exit 0。
+
+### 修复（内容指纹不再在冷却后失明）
+
+- 根因：`lib/watch.js` 只在 mtime 落进 3 秒热窗口时读内容算哈希；diff 又要求两代都有指纹。
+  文件被读出基线后只需等它冷却，再以相同长度和原 mtime 改写，就能穿过「热时哈希、冷时只看元数据」，
+  被当成没变；曾正常改过的冷文件也可能两代都没指纹。
+- 修法：每路径记住上一代内容指纹。上一代已有指纹的，这一代不论冷热都重读比对；新出现或元数据变过
+  的冷文件先补指纹，供下一步比较；删除路径时丢掉旧指纹。超过 8 MB 仍只取首尾各 256 KB，
+  扫描仍受 `deadlineMs` 与结构性降级约束。
+- 边界：基线时已冷且从未动过元数据的文件，其第一次改写若同时保持 size 与 mtime，仍可能漏；
+  已被跟踪的路径以后每步都读盘，大改之后扫描成本随集合增长。
+- 回归：`test/watch.mjs` 59/59；覆盖热哈希源稳定后冷却再同长度同 mtime 改写、冷文件正常改一次后
+  再次偷时间戳、新路径旧时间戳，以及无变化不误报 changed。
+
+### 新增（可选会话级探索性对照分桶与离线报告，默认关闭；不是因果证据）
+
+- 动机：提示后的首个动作与转向率都是描述性读数，没有对照就无法把「后来验证了」归因给提醒。
+  新增 `trialShadowPercent`（0–100，默认 0）与 `trialSalt`：只有**首次走到原本要投递的候选点**的
+  会话才按 `SHA-256(salt\0sessionId)` 随机固定整段会话的臂。`shadow` 不投递、不扣预算、不写
+  `inject`；`treatment` 完全走原逻辑。分配行先落盘再放行后续调用；并发候选共享同一个写入 Promise。
+  默认 0 不变行为。分配隐藏、跨会话串扰、删失依赖、重复观察等解释边界写在
+  [docs/randomized-trial.md](docs/randomized-trial.md)，不声称随机化自动带来因果结论。
+- 结局单一且只读账本：分配后首次 `status=confirmed && verifies=true && ok=true` 的工具完成调用序号；
+  失败绿、未确认、obtains-only、仅子集都不算事件，随访结束未发生按最后观察调用右删失。`lib/trial.js`
+  给两臂人数/事件/删失/零随访/方案违背/重分配诊断，以及双侧 log-rank（不可估计返回 `null`）和
+  预设视界内的 KM 累计事件率/风险差。新命令 `npm run trial-report -- [日志] [--horizon N] [--json]`
+  零额外依赖，读 `baseline → 最老数字归档 → … → 主文件`。
+- 同时修补该能力依赖的持久化：`compactLogLine` 保留 `verifies`/`obtains`，否则被轮转压进 baseline
+  的可信绿会退化成不可判定；解析执行行复用面板的 JSON 载荷遮罩，`args`/`cwd`/`text` 里的假
+  `status=/verifies=/session=` 不污染结局。旧日志缺 `verifies` 不当成 true。
+- 回归：`test/trial.mjs` 13/13（含手算 log-rank 病例、KM 截断、载荷隔离、紧凑行与真实 CLI 的
+  baseline/归档顺序）；`test/sim.mjs` 540/540（含真实落盘接线：treatment 首次可信绿记事件、
+  shadow 跨轮仍静默且不重复分配、默认关闭零 `trial` 行）；`test/panel.mjs` 195/195。
+
+### 修复（L1 写入观测：自身日志隔离、静默降级、路径大小写与水线可审计性）
+
+- 自污染（L1-5）：`logFile` 位于会话 `cwd` 内时，插件自己的 `watch` / `execution` 日志或轮转归档
+  会被下一次指纹扫描当成模型写入，零动作也会累出 `blind` 并触发 C。现在按同一套路径规范化
+  排除日志主文件、`.baseline` 与 `.1`…`.logKeep` 归档；日志照常落盘，真实源码写入仍计数。
+  使用原始绝对路径归一化，故 POSIX 风格路径和 Windows 原生路径都能与扫描键一致。
+- 失明说出口（L1-8）：`header.cwd` 缺失或为空、根目录 `readdir` 失败（如 ENOENT/EACCES）不再
+  被当成「观测了 0 处写入」。前者落一次 `watch-degraded … reason=no-cwd` 并告警，后者落
+  `reason=scan-failed error=<code>`；会话标记降级后不重复刷行，也不伪造 `watch` 行。
+  子目录不可读仍只跳过那一支，不把局部权限缺口升级为整棵树失明。
+- 大小写（L1-12）：指纹路径在 Windows/macOS 折大小写，与 `measureDirs`、`noteWrite` 的 intent
+  一侧及平台文件系统语义一致；Linux 保留大小写。修复 `C:/Work/a.js` 经 intent 记一次、
+  readdir 小写路径又被指纹记一次的双计。macOS 区分大小写卷仍按平台默认保守处理。
+- 可审计而非假装覆盖（L1-4 缓解）：跨轮 gap 已被上轮测量消费时，`watch-gap` 仍不捡回，但补
+  `consumed=N` 保留被水位压下的真实差异数；同轮 `atStep <= lastSettleStep` 的保守丢弃若确有
+  非默认排除、非 intent 已记账的差异，落 `watch-settled … suppressed=N reason=same-step-boundary`。
+  同一步内「先写后测」与「先测后写」的 pre-step 快照同形，仍不能安全归属给测量后还是前；
+  本轮只让吞掉的次数可见，**不声称关闭 L1-4**。`prettier --write` 批量修改（L1-3）、外部 IDE
+  保存与构建产物（L1-6/L1-11）、每步扫描成本（L1-13）也仍是已知边界。
+- 回归：`test/watch.mjs` 67/67，新增跨轮 `consumed`、同轮 `watch-settled`、自日志/归档隔离、
+  无 cwd / 不存在根目录显式降级；`npm run verify` exit 0（sim 540/540、trial 13/13、watch 67/67、
+  panel 195/195，posix/linux/slow 及探针全过）。
+- 测试稳定性：F5 试验真实落盘用例原先只等第一条 `execution` 行，编辑调用会先落盘，慢机上
+  可能在最后一次验证结果写出前就冻结日志，误报结局缺失。改为等可回读的 treatment 事件与
+  shadow 随访调用都出现再断言；这是等待条件修正，不改变任何生产判定。
+
 ## 0.4.10 — 2026-12-22
 
 > 用户没点「重置」，面板上的注入总数却自己从几十掉到十几。根因不在面板前端，

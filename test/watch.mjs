@@ -994,6 +994,11 @@ const touch = (root, rel, body) => {
     /watch-gap session=s-water .*settled=turn1\/step3/.test(text),
     (text.match(/ watch-gap session=s-water .*/) ?? ['no watch-gap line'])[0].slice(0, 200)
   )
+  check(
+    'L1 跨轮水位：gap 行记下被水位吞掉的差异数，不只是 kept=0',
+    /watch-gap session=s-water .*settled=turn1\/step3 consumed=1(?:\s|$)/.test(text),
+    (text.match(/ watch-gap session=s-water .*/) ?? ['no watch-gap line'])[0].slice(0, 200)
+  )
   log.cleanup()
   rmSync(root, { recursive: true, force: true })
 }
@@ -1054,6 +1059,11 @@ const touch = (root, rel, body) => {
     'L1 同轮水位：测量之前/同一步的写入不被下一步补回来（清零不被抵消）',
     !/ watch session=s-water2 step=[4-9]/.test(text),
     (text.match(/ watch session=s-water2 .*/) ?? ['watch 行 0 条（水位生效）'])[0].slice(0, 140)
+  )
+  check(
+    'L1 同轮水位：被水位压下的迟到差异落 watch-settled，能区分「没写」与「看见但没计」',
+    / watch-settled session=s-water2 step=4 at3 suppressed=1 reason=same-step-boundary/.test(text),
+    (text.match(/ watch-settled session=s-water2 .*/) ?? ['no watch-settled line'])[0].slice(0, 180)
   )
   log.cleanup()
   rmSync(root, { recursive: true, force: true })
@@ -1145,26 +1155,331 @@ const touch = (root, rel, body) => {
   rmSync(root, { recursive: true, force: true })
 }
 
-// ── 8. 路径口径：指纹与 intent 用同一套 posix 分隔符 ───────────────────
+// ── 7f. 冷文件的内容指纹必须跨代保留（不是只在热窗口里活三秒）─────────────
+//
+// 旧实现每一步独立按 Date.now() - hotWindowMs 决定算不算哈希：
+//   · 第一代在热窗口里算了 hash；三秒后下一代不算 → diff 要求两代都有 hash，直接放过；
+//   · 第一代是冷基线、第二代正常写入 → 第二代可能已经冷了、拿不到 hash，
+//     下一次「同长度、保持 mtime」的写入就没有上一代指纹可比。
+// 指纹是状态，不是一次性的时间采样：上一代有就继续算；上一代之后变过/新出现的文件，
+// 这一代补算，供下一代比较。
+{
+  const root = dir()
+  const abs = touch(root, 'watched.js', 'aaaa')
+  const key = normWatchPath(abs)
+  const io = await import('node:fs/promises')
+  const fixed = 1700000000
+  await io.utimes(abs, fixed, fixed)
+  const first = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    open: io.open,
+    // 只是让第一个基线拿到 hash，模拟「创建时还热」；后两代都明确用冷窗口。
+    hotWindowMs: 3650 * 24 * 60 * 60 * 1000
+  })
+  const born = first.entries.get(key)
+  check('L1 冷文件指纹：基线有 hash', typeof born?.hash === 'string', `hash=${born?.hash?.slice(0, 12)}`)
+
+  await io.writeFile(abs, 'bbbb', 'utf8')
+  await io.utimes(abs, fixed, fixed)
+  const second = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    open: io.open,
+    hotWindowMs: 0,
+    previous: first.entries
+  })
+  const moved = second.entries.get(key)
+  check(
+    'L1 冷文件指纹：同长度、同 mtime 的改写，冷却后仍保留 hash 并判为 changed',
+    typeof moved?.hash === 'string' &&
+      moved.hash !== born.hash &&
+      moved.size === born.size &&
+      moved.mtimeNs === born.mtimeNs &&
+      diffWorkspace(first.entries, second.entries).changed.includes(key),
+    `sameMeta=${moved?.size === born.size && moved?.mtimeNs === born.mtimeNs} hash=${moved?.hash?.slice(0, 12)}`
+  )
+
+  const third = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    open: io.open,
+    hotWindowMs: 0,
+    previous: second.entries
+  })
+  check(
+    'L1 冷文件指纹：没有改动的一代仍把 hash 交给下一代（不是一次命中就丢）',
+    typeof third.entries.get(key)?.hash === 'string' &&
+      diffWorkspace(second.entries, third.entries).changed.length === 0
+  )
+
+  await io.writeFile(abs, 'cccc', 'utf8')
+  await io.utimes(abs, fixed, fixed)
+  const fourth = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    open: io.open,
+    hotWindowMs: 0,
+    previous: third.entries
+  })
+  check(
+    'L1 冷文件指纹：第三代冷扫描仍能看见同 mtime 的第二次改写',
+    fourth.entries.get(key)?.hash !== third.entries.get(key)?.hash &&
+      diffWorkspace(third.entries, fourth.entries).changed.includes(key)
+  )
+  rmSync(root, { recursive: true, force: true })
+}
+
+{
+  // 冷基线本身没有 hash（成本边界）：之后正常写入改了 mtime → 这次能靠元数据判变，
+  // 并且必须顺手补 hash。下一次改写即使保持新 mtime，也已经有人口可比。
+  const root = dir()
+  const abs = touch(root, 'seeded.js', 'aaaa')
+  const key = normWatchPath(abs)
+  const io = await import('node:fs/promises')
+  const fixed = 1700000000
+  await io.utimes(abs, fixed, fixed)
+  const cold = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    open: io.open,
+    hotWindowMs: 0
+  })
+  await io.writeFile(abs, 'warm', 'utf8')
+  await io.utimes(abs, fixed + 100, fixed + 100)
+  const changed = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    open: io.open,
+    hotWindowMs: 0,
+    previous: cold.entries
+  })
+  const seeded = changed.entries.get(key)
+  check(
+    'L1 冷文件指纹：已经冷了才发生的正常写入，也在这一代补上 hash',
+    cold.entries.get(key)?.hash === undefined &&
+      typeof seeded?.hash === 'string' &&
+      diffWorkspace(cold.entries, changed.entries).changed.includes(key),
+    `coldHash=${cold.entries.get(key)?.hash} seeded=${seeded?.hash?.slice(0, 12)}`
+  )
+
+  await io.writeFile(abs, 'lazy', 'utf8')
+  await io.utimes(abs, fixed + 100, fixed + 100)
+  const lazy = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    open: io.open,
+    hotWindowMs: 0,
+    previous: changed.entries
+  })
+  check(
+    'L1 冷文件指纹：补上的 hash 让下一次同 mtime 改写可见',
+    lazy.entries.get(key)?.hash !== seeded?.hash &&
+      diffWorkspace(changed.entries, lazy.entries).changed.includes(key)
+  )
+  rmSync(root, { recursive: true, force: true })
+}
+
+{
+  // 上一代之后新出现的文件同样要补 hash，哪怕它出现时 mtime 就已经很旧
+  // （mv 一个旧文件进来、解压保留时间戳、工具写回旧 mtime）。
+  const root = dir()
+  const io = await import('node:fs/promises')
+  const empty = await scanWorkspace(root, { readdir: io.readdir, stat: io.stat, open: io.open })
+  const abs = touch(root, 'arrived.js', 'aaaa')
+  const key = normWatchPath(abs)
+  const fixed = 1700000000
+  await io.utimes(abs, fixed, fixed)
+  const arrived = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    open: io.open,
+    hotWindowMs: 0,
+    previous: empty.entries
+  })
+  check(
+    'L1 冷文件指纹：新路径即使 mtime 很旧也补 hash',
+    typeof arrived.entries.get(key)?.hash === 'string' &&
+      diffWorkspace(empty.entries, arrived.entries).changed.includes(key)
+  )
+  await io.writeFile(abs, 'bbbb', 'utf8')
+  await io.utimes(abs, fixed, fixed)
+  const rewritten = await scanWorkspace(root, {
+    readdir: io.readdir,
+    stat: io.stat,
+    open: io.open,
+    hotWindowMs: 0,
+    previous: arrived.entries
+  })
+  check(
+    'L1 冷文件指纹：新路径落基后的同 mtime 改写可见',
+    rewritten.entries.get(key)?.hash !== arrived.entries.get(key)?.hash &&
+      diffWorkspace(arrived.entries, rewritten.entries).changed.includes(key)
+  )
+  rmSync(root, { recursive: true, force: true })
+}
+
+{
+  // 生产接线：scanForWrites 必须真的把上一代 entries 交给 scanWorkspace。
+  // 只测纯函数会漏掉「算法会算，调用方没传上一代」这一类假绿。
+  const root = dir()
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-coldhash', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1) // 空基线
+  const fixed = 1700000000
+  const abs = join(root, 'late.js')
+  writeFileSync(abs, 'aaaa', 'utf8')
+  await io.utimes(abs, fixed, fixed) // 新文件出现时就是旧的
+  await pre(2)
+  await io.writeFile(abs, 'bbbb', 'utf8')
+  await io.utimes(abs, fixed, fixed) // 相同长度、相同 mtime
+  await pre(3)
+  await flush()
+  const lines = (log.read().match(/ watch session=s-coldhash .*/g) ?? []).map((line) => line.trim())
+  check(
+    'L1 冷文件指纹：跨步 cold 文件的新增与同 mtime 改写都记进盲写',
+    lines.some((line) => /^watch .*step=2 writes=1 .*blind=1 /.test(line)) &&
+      lines.some((line) => /^watch .*step=3 writes=1 .*blind=2 /.test(line)),
+    lines.join(' | ') || 'watch 行 0 条'
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7f. 内部日志及其归档不得被 L1 当成工作区写入 ───────────────────────────
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const logPath = join(root, 'audit.jsonl')
+  apply(ctx, { logFile: logPath, logKeep: 2, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-selflog', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  await flush()
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1)
+  // 模拟轮转留下的归档：它们原本也在工作区里，不是模型写的。
+  writeFileSync(`${logPath}.1`, 'archived\n', 'utf8')
+  writeFileSync(`${logPath}.baseline`, 'baseline\n', 'utf8')
+  writeFileSync(join(root, 'a.js'), 'v2', 'utf8')
+  await pre(2) // 只有 a.js 是真实写入；本次 record 又会追加 audit.jsonl
+  await flush()
+  await pre(3) // 日志已增长，若没排除就会在这里被算成盲写
+  await flush()
+  const text = require$read(logPath)
+  const watches = text.match(/ watch session=s-selflog .*/g) ?? []
+  check(
+    'L1 自观测隔离：日志、轮转归档与 baseline 的变化不记盲写，只有真实源码写入计一次',
+    watches.length === 1 &&
+      /step=2 writes=1 paths=1 total=1 blind=1/.test(watches[0]) &&
+      !/watch session=s-selflog step=3/.test(text),
+    watches.join(' | ') || 'watch 行 0 条'
+  )
+  check(
+    'L1 自观测隔离：审计日志仍正常落盘（不是靠关闭日志来避免自计数）',
+    text.includes('watch session=s-selflog') && text.includes('source=fs-fingerprint'),
+    `日志 ${text.length} B`
+  )
+  rmSync(root, { recursive: true, force: true })
+}
+
+// ── 7g. 拿不到或读不了工作区必须显式降级，不能静默当作 0 写入 ───────────────
+{
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  const missing = join(dir(), 'gone')
+  rmSync(missing, { recursive: true, force: true })
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io })
+  const noCwd = { id: 's-no-cwd', header: { origin: 'user', delegationDepth: 0 } }
+  const badRoot = { id: 's-bad-root', header: { cwd: missing, origin: 'user', delegationDepth: 0 } }
+  const pre = async (session, n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent: { session }, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  for (const session of [noCwd, badRoot]) {
+    await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+    await pre(session, 1)
+    await pre(session, 2) // 已降级的会话不重复刷同一行
+    await flush()
+  }
+  const text = log.read()
+  const degraded = (id) => (text.match(new RegExp(` watch-degraded session=${id} `, 'g')) ?? []).length
+  check(
+    'L1 cwd 缺失：没有 header.cwd 时落 reason=no-cwd，不伪装成观测了 0 处写入',
+    / watch-degraded session=s-no-cwd step=1 reason=no-cwd(?:\s|$)/.test(text) && degraded('s-no-cwd') === 1,
+    (text.match(/ watch-degraded session=s-no-cwd .*/) ?? ['no line'])[0].slice(0, 150)
+  )
+  check(
+    'L1 cwd 不存在：根目录 readdir 失败走 reason=scan-failed error=ENOENT，且只报一次',
+    / watch-degraded session=s-bad-root step=1 reason=scan-failed error=ENOENT(?:\s|$)/.test(text) &&
+      degraded('s-bad-root') === 1,
+    (text.match(/ watch-degraded session=s-bad-root .*/) ?? ['no line'])[0].slice(0, 150)
+  )
+  check(
+    'L1 降级诚实：两条降级路径都没有伪造 watch 写入行',
+    !/ watch session=s-no-cwd /.test(text) && !/ watch session=s-bad-root /.test(text),
+    text.slice(0, 220)
+  )
+  log.cleanup()
+  rmSync(missing, { recursive: true, force: true })
+}
+
+// ── 8. 路径口径：指纹与 intent 用同一套 posix 分隔符，大小写跟平台语义 ───────
+const watchCaseInsensitive = process.platform === 'win32' || process.platform === 'darwin'
+const caseKey = (path) => (watchCaseInsensitive ? path.toLowerCase() : path)
 check(
   'L1 路径：反斜杠一律折成正斜杠',
-  normWatchPath('C:\\work\\src\\a.js') === 'C:/work/src/a.js',
+  normWatchPath('C:\\work\\src\\a.js') === caseKey('C:/work/src/a.js'),
   normWatchPath('C:\\work\\src\\a.js')
 )
 check(
   'L1 路径：尾斜杠削平（C:/work/ 与 C:/work 同键）',
-  normWatchPath('C:/work/') === 'C:/work' && normWatchPath('C:/work') === 'C:/work',
+  normWatchPath('C:/work/') === caseKey('C:/work') && normWatchPath('C:/work') === caseKey('C:/work'),
   `${normWatchPath('C:/work/')} / ${normWatchPath('C:/work')}`
 )
 check(
   'L1 路径：拼接产生的重复斜杠压掉（C:/work//a.js → C:/work/a.js）',
-  normWatchPath('C:/work//a.js') === 'C:/work/a.js',
+  normWatchPath('C:/work//a.js') === caseKey('C:/work/a.js'),
   normWatchPath('C:/work//a.js')
 )
+const upperDrive = normWatchPath('C:/Work/Src/A.js')
+const lowerDrive = normWatchPath('c:\\work\\src\\a.js')
+const upperUnc = normWatchPath('//SERVER/Share/a.js')
+const lowerUnc = normWatchPath('//server/share/A.js')
 check(
-  'L1 路径：UNC 前缀与根不折坏',
-  normWatchPath('//server/share/a.js') === '//server/share/a.js' && normWatchPath('/') === '/',
-  `${normWatchPath('//server/share/a.js')} / ${normWatchPath('/')}`
+  watchCaseInsensitive
+    ? 'L1 路径：Windows/macOS 折大小写（intent 与指纹才会去重）'
+    : 'L1 路径：区分大小写平台不折（C:Work 与 c:work 保留原样）',
+  watchCaseInsensitive
+    ? upperDrive === lowerDrive && upperUnc === lowerUnc
+    : upperDrive !== lowerDrive && upperUnc !== lowerUnc,
+  `${upperDrive} | ${lowerDrive} || ${upperUnc} | ${lowerUnc}`
+)
+check(
+  'L1 路径：POSIX 大小写按平台语义保留或折叠；根不折坏',
+  normWatchPath('/Work/Repo/A.js') === caseKey('/Work/Repo/A.js') && normWatchPath('/') === '/',
+  `${normWatchPath('/Work/Repo/A.js')} / ${normWatchPath('/')}`
 )
 
 const failed = results.filter((r) => !r.pass)
