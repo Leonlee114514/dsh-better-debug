@@ -8,6 +8,38 @@
 
 ---
 
+## 0.5.1 — 2026-12-25 — 判据换血：M 看轨迹、F 取得到目标、A/C 合成一笔账
+
+> 四条改动都换「判据拿什么当输入」，一个阈值都没调。每条保留根因与被排除的那一面。
+
+### 修复
+
+- **M：输入从 `futile` 换成行为轨迹（per-series 无进展轮数）。** 旧判据数的是「提醒之后窗口内有没有转向」，那是**投递管道自己的指标**：拿它冒充「模型卡在同一层」，等于用一个信号数自己有没有被听见。真机 29 条 `futile` 里 15 条来自同一场 29 次注入的会话，M 于是既漏又吵。现在一轮 = 同一 `measureKey` 上 `writeSeq` 增长后紧跟一次 `verifies` 失败；没有进展 = 失败集合相对上一轮既不严格收缩、也没换到滑动窗口（`NO_PROGRESS_WINDOW = 5`）之外的全新目标；连续 `metaNoProgressRounds`（默认 3）轮触发。`unchanged` 计为无进展 —— P 在 `unchanged` 时清零（它的语义是「修出下一个失败」），所以 M 用**独立计数器**，不复用 `repairChain`。
+- **M 默认只观测不注入（`metaGate: 'shadow'`）。** 先攒真机到达点，再决定开不开口；旧键 `metaAfterFutile` 已无读取点，`apply` 对它单独告警（否则用户把 2 改成 3 会以为生效，实际跑的是另一个量纲的默认 3）。
+- **F：正文抽不出目标时回落到调用参数（SIG-2）。** `errorTargetOf` 抽不到 target ⇒ `familyKey` 为空 ⇒ 整族不进 `errorFamilies`，F 只剩 B 的复读。两个高频形态（`old_string was not found in file`、`npm ERR! code ELIFECYCLE`）都不带路径。新增 `errorTargetFromArgs()`：按 `path` / `file_path` / `notebook_path` / `script_path` / `target_file` 取，再退到 `command`；**刻意不认 `workdir`** —— 目录级目标会把同一项目里互不相关的报错塌成一族（组 45 反例）。
+- **A/C 合一：一个检测器、一个槽、两种措辞。** A 与 C 说的本来就是同一件事（「自上次测量以来改了 N 处、中间没有验证」），拆成两个信号带来两套阈值、两套重置、两个额度：同一批改动能被两种话术各说一遍，而仲裁里的 `same-scene` 让位让 C 在 A/B 命中后彻底说不出话。真机回放：同一个 turn 内先后各说一遍 **6/9** 个 turn，同一条消息里同时出现 0 次。现在只有 `fired.AC` 一个槽：集中（单路径 ≥ `repeatEditThreshold`）优先，否则铺开（`blindWrites ≥ noVerifyWrites` 且摊在 ≥2 个文件，或出现过 PTC 写入 —— PTC 的写入身份不是真实路径，不算它就是让整条通道失明）；重新武装只有一条规则（`verifiedOk && settled`），搜索同级；`same-scene` 让位删除。
+- **观测层：PowerShell 方言不再被当成遮蔽。** 管道后段全是纯输出整形 cmdlet（`Select-Object` / `Format-Table` / `Out-String` / `Tee-Object` …）时 `$LASTEXITCODE` 仍由上游原生命令决定，不再一律判 `masked-exit`；`; "exit=$LASTEXITCODE"` / `; Write-Output $LASTEXITCODE` / `; exit $LASTEXITCODE` 这类回声放行。`; echo done`、`|| true`、`| cat` 与 bash 侧全部保持严格降级。`*> $null` / `*>> log` 先剥重定向再判，不再留下裸 `*` 被读成「只跑指定文件」。
+- **`settled` 补上 `checked`。** `obtains` 的成功（`eslint --fix`、`prettier --write`、只打印的探针）既不清账也不解武装：它改了文件，没有回答「改动对不对」。
+
+### 变更
+
+- **`selfReport` 默认关。** `[判定=属实|部分属实|误报]` 会出现在用户可见的回复里，观察效应大于收益；要自述得显式 `selfReport: true`。
+- **`metaGate` 变三档**（`off` / `shadow` / `inject`），`metaAfterFutile` → `metaNoProgressRounds`；`true` 仍映射 `inject`，`false` 映射 `off`，其余按 `shadow`。
+
+### 测试
+
+- sim 550/550：新增组 86（SIG-2 目标回落，含「不带任何目标不得塌进同一族」反例）、组 33/63/69/84c 按轨迹语义重写、16 条 A/C 双账本断言改成单账本（含仲裁矩阵：C 不再让 A/B，P 压 F 压 B 不变）。
+- `npm run verify` exit 0（check / lint / pack-check / sim / trial / execution / watch / panel / client / posix / linux / slow / probe）。
+
+### 边界
+
+- **A/C 的批次边界（条件二）暂缓**：设计原意是「改到下一个非写入动作才判定」，实测纯 C 场景 64.4% 是「改完直接收尾」（turn 结束不再有 pre-step），等闭合等于永远等不到开口。合并的收益是降复杂度（`same-scene` 真机只压了 2/34），不依赖这条边界；先按现状发，边界留给后续实验（见 KNOWN-ISSUES 的 A/C-1）。
+- M 在 `shadow` 档不产生注入，`meta-shadow` 行只进日志与面板指标，不影响任何普通信号。
+- F 的族键对同一文件的不同写法敏感，命中率要用真机一周数据看 —— 本版只证明「抽得到目标」这件事，不证明 F 值得保留。
+- **L1-4 结论修正**：0.5.0 记的「同一步先写后测洗不白」只覆盖了**非就地**测量的想象。就地跑（`dirs` 只有会话 cwd）时 `inPlace` 让 `settled=true`、`blindWrites=0`，7c4 实测步 3 只有 `watch-settled`、没有盲改 —— 这一形态本来就不误报。仍保守丢弃的是「同一步测量**之后**又改」那一次写入（`lastSettleStep` 闸，方向安全：C 只晚一步响）。反方向的漏报才要守：`cd sub && npm test` 这类没覆盖那批写入的测量不得借绿洗白，新增 7c5 钉住。
+
+---
+
 ## 0.5.0 — 2026-12-23 — 观测、验证、投递与探索性对照
 
 > 四处彼此独立的缺陷，一起改掉了「看到什么算数、验证结果能不能信、该发言时有没有真的说到」。

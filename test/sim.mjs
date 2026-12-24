@@ -566,7 +566,7 @@ const injections = (injected) =>
 
 // ── 14e. A 与 C 互斥：同一步两边都够条件时只发 A（P0-2）
 //
-// 守卫过去写的是 `s.fired.A < 1`，但 fired 的累加在整轮信号收集完之后 ——
+// 守卫过去写的是 `s.fired.AC < 1`，但 fired 的累加在整轮信号收集完之后 ——
 // 同一步里 A 刚 push 时 fired.A 仍是 0，守卫恒放行，A + C 一起发出去，
 // 而两句话说的是同一个现场（「改了 N 次」与「改了 N 处」）。
 //
@@ -693,11 +693,10 @@ const injections = (injected) =>
   check('done-state: present 成功后不注入', injected.length === 0, `injections=${injected.length}`)
 }
 
-// ── 19. 幂等：同一局面不会每步念一次；但投递 A 之后的新写入不是「同一局面」
+// ── 19. 幂等：同一局面不会每步念一次
 //
-// F4 之前 A 投递时顺手把 fired.C 加满，所以这里只有 A 一条。那等于用 A 的投递
-// 预先买断 C 的额度：随后又写了一次、仍没有任何测量，C 也永远说不出话。
-// 现在第 4 步 A 投递（C 同现场让位），第 5 步新写入后 C 独立开口；再往后两步都不重复。
+// A 与 C 合一后共用 fired.AC：A 第 4 步开口，之后继续写（同一批改动、仍没测量）
+// 不换一句话再说一遍 —— 这正是合一消掉的重复（旧版第 5 步会换个说法再喊一次）。
 {
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
@@ -713,9 +712,9 @@ const injections = (injected) =>
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
   check(
-    '幂等：A 投递一次；新写入后 C 投递一次，之后不再重复',
-    injected.length === 2 && injected[0]?.step === 4 && injected[1]?.step === 5 &&
-      has(injected, '同一个文件累计改了')?.step === 4 && has(injected, '自上次测量以来已经变更了')?.step === 5,
+    '幂等：A 投递一次；继续写同一批改动不再换话术重复',
+    injected.length === 1 && injected[0]?.step === 4 &&
+      has(injected, '同一个文件累计改了')?.step === 4 && has(injected, '自上次测量以来已经变更了') === void 0,
     `injections=${injections(injected)}`
   )
 }
@@ -1807,11 +1806,11 @@ check(
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
   check(
-    'metaGate:false → 没有元闸门，A→C→B 照旧独立开口',
+    'metaGate:false → 没有元闸门，A→B 照旧独立开口（A/C 合一后 C 不再换话术重复）',
     injected.every((entry) => entry.texts.every((t) => !t.includes('元观察'))) &&
-      injected.length === 3 &&
+      injected.length === 2 &&
       has(injected, '同一个文件累计改了')?.step === 4 &&
-      has(injected, '自上次测量以来已经变更了')?.step === 5 &&
+      has(injected, '自上次测量以来已经变更了') === void 0 &&
       has(injected, '同一个操作重复报错')?.step === 6,
     `injections=${injections(injected)}`
   )
@@ -3426,7 +3425,7 @@ const settlerState = (over = {}) => ({
   measureArmed: false,
   wroteWhileArmed: false,
   lastMeasure: void 0,
-  fired: { A: 0, B: 0, C: 0, F: 0, P: 0, M: 0 },
+  fired: { AC: 0, B: 0, F: 0, P: 0, M: 0 },
   measureSeries: new Map(),
   writeSeq: 0,
   failEpisodes: new Map(),
@@ -3542,15 +3541,15 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 30d：ok 测量重新武装 A / C / F / P，并把 futile 清零；B 不在此重新武装。
 // 必须带 cwd：无候选目录的测量现在无法归因（30a），既不清账也不算兑现。
 {
-  const s = settlerState({ streakEdits: new Map([['C:/work/src/a.js', 3]]), fired: { A: 2, B: 1, C: 2, F: 1, P: 2, M: 0 }, futile: 3 })
+  const s = settlerState({ streakEdits: new Map([['C:/work/src/a.js', 3]]), fired: { AC: 2, B: 1, F: 1, P: 2, M: 0 }, futile: 3 })
   settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0, atStep: 7, text: 'ok', cwd: 'C:/work' })
-  check('settler ok：A/C/F/P 重新武装、B 保持', s.fired.A === 0 && s.fired.C === 0 && s.fired.F === 0 && s.fired.P === 0 && s.fired.B === 1, JSON.stringify(s.fired))
+  check('settler ok：A/C/F/P 重新武装、B 保持', s.fired.AC === 0 && s.fired.AC === 0 && s.fired.F === 0 && s.fired.P === 0 && s.fired.B === 1, JSON.stringify(s.fired))
   check('settler ok：futile 清零', s.futile === 0, 'futile=' + s.futile)
 }
 
 // ── 30d2：C 的重新武装只认「兑现了上膛」的成功测量
 //
-// 旧版无条件 `if (ok) s.fired.C = 0`：真机 340 条 ok 测量里只有 38 条 cleared > 0
+// 旧版无条件 `if (ok) s.fired.AC = 0`：真机 340 条 ok 测量里只有 38 条 cleared > 0
 // （88.8% 清不掉），等于每跑一次命令就洗白一次 —— 盲改计数一路累加，同一个 turn
 // 里 C 连响三次（blind 4 → 8 → 12），全量 18 条同 turn 重复开口都出自这里。
 // A 在 30 号用例里早已改成有条件，C 是遗留的不一致。
@@ -3559,19 +3558,19 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const miss = settlerState({
     streakEdits: new Map([['C:/work/src/a.js', 3]]),
     blindWrites: 4,
-    fired: { A: 0, B: 0, C: 1, F: 0, P: 0, M: 0 }
+    fired: { AC: 1, B: 0, F: 0, P: 0, M: 0 }
   })
   const missCleared = settler(miss, { tool: 'bash', args: { command: 'cd C:/other && npm test' }, ok: true, exit: 0, atStep: 4, text: 'ok' })
-  check('settler C：ok 但 cleared=0 → 不重新武装', missCleared === 0 && miss.fired.C === 1, 'cleared=' + missCleared + ' firedC=' + miss.fired.C)
+  check('settler C：ok 但 cleared=0 → 不重新武装', missCleared === 0 && miss.fired.AC === 1, 'cleared=' + missCleared + ' firedC=' + miss.fired.AC)
 
   // 同一现场在有目录限定的测量里被清掉 → 重新武装。
   const hit = settlerState({
     streakEdits: new Map([['C:/work/src/a.js', 3]]),
     blindWrites: 4,
-    fired: { A: 0, B: 0, C: 1, F: 0, P: 0, M: 0 }
+    fired: { AC: 1, B: 0, F: 0, P: 0, M: 0 }
   })
   const hitCleared = settler(hit, { tool: 'bash', args: { command: 'cd C:/work && npm test' }, ok: true, exit: 0, atStep: 4, text: 'ok' })
-  check('settler C：cleared>0 的 ok → 重新武装', hitCleared === 1 && hit.fired.C === 0, 'cleared=' + hitCleared + ' firedC=' + hit.fired.C)
+  check('settler C：cleared>0 的 ok → 重新武装', hitCleared === 1 && hit.fired.AC === 0, 'cleared=' + hitCleared + ' firedC=' + hit.fired.AC)
 }
 
 // 30e：失败测量无条件推进 failSeq —— 哪怕一条条目都解析不出来（P1-11 的直接断言）。
@@ -3686,10 +3685,10 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 
 // ── 30i：失败的测量既不给 C 也不给 A 新的开口额度（没带来新事实，现场还在）
 {
-  const s = settlerState({ fired: { A: 1, B: 0, C: 1, F: 0, P: 0, M: 0 } })
+  const s = settlerState({ fired: { AC: 1, B: 0, F: 0, P: 0, M: 0 } })
   settler(s, { tool: 'bash', args: { command: 'npm test' }, ok: false, exit: 1, atStep: 6, text: '[exit code: 1]' , cwd: 'C:/work' })
-  check('settler 失败测量：fired.C 保持 1（不重新武装）', s.fired.C === 1, 'C=' + s.fired.C)
-  check('settler 失败测量：fired.A 保持 1（D5：失败的测量不算「测过了」）', s.fired.A === 1, 'A=' + s.fired.A)
+  check('settler 失败测量：fired.C 保持 1（不重新武装）', s.fired.AC === 1, 'C=' + s.fired.AC)
+  check('settler 失败测量：fired.A 保持 1（D5：失败的测量不算「测过了」）', s.fired.AC === 1, 'A=' + s.fired.AC)
 }
 
 // ── 30j：Git Bash 的 /c/… 方言必须与写入侧的 C:/… 对上（0.3.6 实测 bug）
@@ -3849,8 +3848,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   )
   check(
     'settler 就地测量：C 重新武装（否则同一现场再也开不了口）',
-    s.fired.C === 0,
-    'fired.C=' + s.fired.C
+    s.fired.AC === 0,
+    'fired.C=' + s.fired.AC
   )
 
   // 反例一：cd 到别的目录 → 两个候选 → 不算就地，武装保留
@@ -3916,7 +3915,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     blindWrites: 4,
     measureArmed: true,
     wroteWhileArmed: true,
-    fired: { A: 2, B: 0, C: 1, F: 0, O: 0, P: 0, M: 0 }
+    fired: { AC: 2, B: 0, F: 0, P: 0, M: 0 }
   })
   const cleared = settler(s, {
     tool: 'bash',
@@ -3945,8 +3944,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   )
   check(
     '30n 两轴：--fix 不重新武装 A（证据没变，同一句话不该再说一遍）',
-    s.fired.A === 2,
-    'fired.A=' + s.fired.A
+    s.fired.AC === 2,
+    'fired.A=' + s.fired.AC
   )
 
   // 反向：真测量两轴都为真 → 照旧清账、解武装、重新武装 A。拆轴不能把正常路径搞坏。
@@ -3955,7 +3954,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     blindWrites: 4,
     measureArmed: true,
     wroteWhileArmed: true,
-    fired: { A: 2, B: 0, C: 1, F: 0, O: 0, P: 0, M: 0 }
+    fired: { AC: 2, B: 0, F: 0, P: 0, M: 0 }
   })
   const tCleared = settler(t, {
     tool: 'bash',
@@ -3971,9 +3970,9 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check(
     '30n 两轴：真测量照旧清账 + 解武装 + 重新武装 A',
     tCleared === 1 && t.streakEdits.size === 0 && t.measureArmed === false &&
-      t.blindWrites === 0 && t.fired.A === 0,
+      t.blindWrites === 0 && t.fired.AC === 0,
     'cleared=' + tCleared + ' size=' + t.streakEdits.size + ' armed=' + t.measureArmed +
-      ' blind=' + t.blindWrites + ' firedA=' + t.fired.A
+      ' blind=' + t.blindWrites + ' firedA=' + t.fired.AC
   )
 
   // 失败时两轴一律不动（D5）：红的 --fix 连视野都算不上 —— 它没跑完。
@@ -4019,7 +4018,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     lastFailSet: one,
     seenFailTargets: failureTargetsOf(one),
     futile: 2,
-    fired: { A: 1, B: 1, C: 1, F: 1, P: 1, M: 0 }
+    fired: { AC: 1, B: 1, F: 1, P: 1, M: 0 }
   })
   const fixCall = {
     tool: 'bash',
@@ -4049,7 +4048,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check(
     '30n2：obtains-only 成功不动 A/C 账本与已提醒状态',
     fixed.streakEdits.get('C:/work/src/a.js') === 4 && fixed.blindWrites === 4 &&
-      fixed.measureArmed === true && fixed.fired.A === 1 && fixed.fired.C === 1,
+      fixed.measureArmed === true && fixed.fired.AC === 1 && fixed.fired.AC === 1,
     'streak=' + fixed.streakEdits.get('C:/work/src/a.js') + ' blind=' + fixed.blindWrites +
       ' armed=' + fixed.measureArmed + ' fired=' + JSON.stringify(fixed.fired)
   )
@@ -4124,7 +4123,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check(
     '30n2 对照：真正的验证成功照旧清 A/C 账本并重新武装',
     green.streakEdits.size === 0 && green.blindWrites === 0 && green.measureArmed === false &&
-      green.fired.A === 0 && green.fired.C === 0,
+      green.fired.AC === 0 && green.fired.AC === 0,
     'streak=' + green.streakEdits.size + ' blind=' + green.blindWrites + ' armed=' + green.measureArmed +
       ' fired=' + JSON.stringify(green.fired)
   )
@@ -4148,7 +4147,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     observed.futile === 2 && observed.fired.F === 1 && observed.fired.P === 1 &&
       observed.repairChain === 2 && observed.lastFailSet.size === one.size &&
       observed.streakEdits.get('C:/work/src/a.js') === 4 && observed.blindWrites === 4 &&
-      observed.fired.A === 1 && observed.fired.C === 1 &&
+      observed.fired.AC === 1 && observed.fired.AC === 1 &&
       observed.lastMeasure?.obtains === true && observed.lastMeasure?.verifies === false,
     JSON.stringify({ futile: observed.futile, fired: observed.fired, chain: observed.repairChain,
       streak: observed.streakEdits.get('C:/work/src/a.js'), blind: observed.blindWrites, last: observed.lastMeasure })
@@ -4769,7 +4768,12 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     markBody.includes("if (signal.kind === 'O')") && markBody.includes('signal.series.announced = true'),
     'lib/index.js'
   )
-  check('fired 累加仍兜住动态键', markBody.includes('(s.fired[signal.kind] ?? 0) + 1'), 'lib/index.js')
+  check(
+    'fired 累加仍兜住动态键，而 A/C 归一到同一个槽位',
+    markBody.includes('(s.fired[slot] ?? 0) + 1') &&
+      markBody.includes("const slot = signal.kind === 'A' || signal.kind === 'C' ? 'AC' : signal.kind"),
+    'lib/index.js'
+  )
   const red = 'AssertionError: expected 3 to be 4\n    at C:/work/test/a.test.mjs:12:29\n[exit code: 1]'
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
@@ -5296,7 +5300,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     blindWrites: 4,
     measureArmed: true,
     wroteWhileArmed: true,
-    fired: { A: 2, B: 0, C: 1, F: 0, O: 0, P: 0, M: 0 }
+    fired: { AC: 2, B: 0, F: 0, P: 0, M: 0 }
   })
   const limited = fresh()
   const limitedCall = { command: 'npm test || true' }
@@ -5307,8 +5311,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   })
   check('可信绿 下游：npm test || true 不解除武装、不清 A/C 账、不重新武装已报信号',
     limitedCleared === 0 && limited.blindWrites === 4 && limited.measureArmed === true &&
-      limited.streakEdits.get('C:/work/src/a.js') === 4 && limited.fired.A === 2 && limited.fired.C === 1,
-    `cleared=${limitedCleared} blind=${limited.blindWrites} armed=${limited.measureArmed} A=${limited.fired.A}`)
+      limited.streakEdits.get('C:/work/src/a.js') === 4 && limited.fired.AC === 2,
+    `cleared=${limitedCleared} blind=${limited.blindWrites} armed=${limited.measureArmed} AC=${limited.fired.AC}`)
 
   const full = fresh()
   const fullCall = { command: 'npm test' }
@@ -5318,8 +5322,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     obtains: fullV.obtains, verifies: fullV.verifies
   })
   check('可信绿 下游 反向：无遮蔽全量 npm test 照旧清账/解武装', fullCleared === 1 && full.blindWrites === 0 &&
-    full.measureArmed === false && full.fired.A === 0 && full.fired.C === 0,
-    `cleared=${fullCleared} blind=${full.blindWrites} armed=${full.measureArmed} A=${full.fired.A}`)
+    full.measureArmed === false && full.fired.AC === 0,
+    `cleared=${fullCleared} blind=${full.blindWrites} armed=${full.measureArmed} AC=${full.fired.AC}`)
 }
 
 // ── 70c4. 默认白名单按 argv 语义分类（P0-4）──────────────────────────────────
@@ -5476,7 +5480,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     settlerState({
       streakEdits: new Map([['C:/work/src/a.js', 3]]),
       blindWrites: 4,
-      fired: { A: 0, B: 0, C: 1, F: 0, P: 0, M: 0 }
+      fired: { AC: 1, B: 0, F: 0, P: 0, M: 0 }
     })
 
   // 裸 npm test 在 cwd 跑：候选就是 cwd，清账正确（这条一直是绿的）。
@@ -5498,8 +5502,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   })
   check(
     'E：cd 到别的目录跑测试，不得清本目录的账',
-    elsewhereCleared === 0 && elsewhere.fired.C === 1,
-    'cleared=' + elsewhereCleared + ' firedC=' + elsewhere.fired.C
+    elsewhereCleared === 0 && elsewhere.fired.AC === 1,
+    'cleared=' + elsewhereCleared + ' firedC=' + elsewhere.fired.AC
   )
 }
 
@@ -5629,10 +5633,10 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     blindWrites: 5,
     measureArmed: true,
     wroteWhileArmed: true,
-    fired: { A: 1, B: 0, C: 1, F: 0, P: 0, M: 0 }
+    fired: { AC: 1, B: 0, F: 0, P: 0, M: 0 }
   })
   settler(s, { tool: 'bash', args: { command: 'npm test', workdir: 'D:/elsewhere' }, ok: false, exit: 1, atStep: 9, text: '[exit code: 1]' })
-  check('settler A：管不到现场的失败测量不重新武装', s.fired.A === 1, 'fired.A=' + s.fired.A)
+  check('settler A：管不到现场的失败测量不重新武装', s.fired.AC === 1, 'fired.A=' + s.fired.AC)
   check(
     'settler A：管不到现场的测量既不清也不加',
     s.streakEdits.size === 1 && s.blindWrites === 5,
@@ -5641,8 +5645,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   settler(s, { tool: 'bash', args: { command: 'npm test', workdir: 'C:/work' }, ok: false, exit: 1, atStep: 10, text: '[exit code: 1]' })
   check(
     'settler A：失败测量即使清掉了现场也不重新武装（D5）',
-    s.streakEdits.size === 0 && s.fired.A === 1,
-    'size=' + s.streakEdits.size + ' fired.A=' + s.fired.A
+    s.streakEdits.size === 0 && s.fired.AC === 1,
+    'size=' + s.streakEdits.size + ' fired.A=' + s.fired.AC
   )
 }
 
@@ -6018,7 +6022,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 //
 // 宿主不一定给退出码（`ops_bash` 之外的通道、被截断的输出、pwsh 的某些错误形态）。
 // 旧实现在 exit 缺失时一律 `ok = true`，于是一条红输出被记成「有效测量」：
-// C 被重新武装（`if (ok && settled) s.fired.C = 0`），同一个现场立刻能再喊一遍。
+// C 被重新武装（`if (ok && settled) s.fired.AC = 0`），同一个现场立刻能再喊一遍。
 // 新口径：有退出码就以退出码为准；没有时才看尾部三行有没有失败证据。
 //
 // 形状必须是「攒够 3 次盲改 → 测量 → 再攒 3 次」，缺一段都测不到差异：
@@ -6715,11 +6719,13 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   // 反向：**顺序作答**必须两条都落。
   //
   // 修「被取代的不许继任」时最省事的写法是「本 turn 有一条判完就整 turn 收口」，
-  // 那会把这条现场一起误杀：#1 在第 4 步被回答 → #2 第 8 步才注入 → 模型第 9 步
-  // 又回了一句。两次独立作答、两条都该有判定，按 turn 收口会让 #2 永远拿不到。
+  // 那会把这条现场一起误杀：两批改动各自被回答，按 turn 收口会让后一条永远拿不到。
   // 所以判据只能是「被取代」（投递时打标），不能是「本 turn 已经判过」。
+  //
+  // A/C 合一后同一个 turn 里要有第二条注入，中间**必须**有一次验证把额度重置：
+  // 两个额度变一个槽位，继续写同一批改动只是同一句话的续集。
   const sequential = await runSelf(() => '这条提醒属实。\n[判定=属实]', 'sequential', {
-    plan: ['same', 'same', 'same', 'say', 'same', 'same', 'same', 'say'],
+    plan: ['w1', 'w2', 'say', 'measure', 's1', 's2', 'say'],
     answerEach: true
   })
   check(
@@ -6769,18 +6775,18 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     { name: 'F 单独', input: [F], want: 'F', defer: '∅' },
     { name: 'P 单独', input: [P], want: 'P', defer: '∅' },
     { name: 'O 独立', input: [O], want: 'O', defer: '∅' },
-    { name: 'A+B 同现场都送，C 让 A', input: [A, B, C], want: 'A+B', defer: 'C<A:same-scene' },
-    { name: 'A+C，C 让 A', input: [C, A], want: 'A', defer: 'C<A:same-scene' },
-    { name: 'B+C，C 让 B', input: [B, C], want: 'B', defer: 'C<B:same-scene' },
+    { name: 'A+B，A/C 同槽只说集中的那句', input: [A, B, C], want: 'A+B', defer: '∅' },
+    { name: 'A+C 同时给，一个槽位只留 A', input: [C, A], want: 'A', defer: '∅' },
+    { name: 'B+C：合一后 C 不再让 B（说的不是同一件事）', input: [B, C], want: 'C+B', defer: '∅' },
     { name: 'F+B，F 压更弱的 B', input: [F, B], want: 'F', defer: 'B<F:more-specific' },
     { name: 'P+B，P 压更弱的 B', input: [B, P], want: 'P', defer: 'B<P:more-specific' },
     { name: 'P+F，P 只在本步压 F', input: [F, P], want: 'P', defer: 'F<P:patch-chain' },
     { name: 'F+C（无 A/B 候选），两件事都送（C 保持原顺序在前）', input: [C, F], want: 'C+F', defer: '∅' },
     { name: 'P+F+C（无 A/B），C 不因 P/F 让位', input: [C, P, F], want: 'C+P', defer: 'F<P:patch-chain' },
-    { name: 'F+B+C，B 候选仍让 C 同现场让位', input: [C, B, F], want: 'F', defer: 'C<B:same-scene,B<F:more-specific' },
+    { name: 'F+B+C：B 让 F（更具体），C 仍送', input: [C, B, F], want: 'C+F', defer: 'B<F:more-specific' },
     { name: 'A+F，各管各的现场都送', input: [A, F], want: 'A+F', defer: '∅' },
-    { name: '全候选：A+P+O 送，B/C/F 各按规则让位', input: [C, B, A, F, P, O], want: 'A+P+O', defer: 'C<A:same-scene,F<P:patch-chain,B<P:more-specific' },
-    { name: 'P+F+B+C，只有 P 是普通赢家', input: [C, B, F, P], want: 'P', defer: 'C<B:same-scene,F<P:patch-chain,B<P:more-specific' },
+    { name: '全候选：A+P+O 送，B/C/F 各按规则让位', input: [C, B, A, F, P, O], want: 'A+P+O', defer: 'F<P:patch-chain,B<P:more-specific' },
+    { name: 'P+F+B+C，只有 P 是普通赢家（C 作为 A/C 槽照送）', input: [C, B, F, P], want: 'C+P', defer: 'F<P:patch-chain,B<P:more-specific' },
     { name: '同 kind 重复只取第一项', input: [{ ...A, n: 3 }, { ...A, n: 99 }], want: 'A', defer: '∅' }
   ]
   for (const row of matrix) {
@@ -6805,26 +6811,27 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const F = { kind: 'F', n: 3, m: 4 }
   const P = { kind: 'P', n: 3 }
   const O = { kind: 'O', n: 3, series }
-  const s = { fired: { A: 0, B: 0, C: 0, F: 0, P: 0, M: 0 } }
+  const s = { fired: { AC: 0, B: 0, F: 0, P: 0, M: 0 } }
   const result = arbitrateSignals([A, B, C, F, P, O])
   const kinds = (list) => list.map((item) => item.kind).join('+') || '∅'
-  check('F4·账本前提：全候选只送 A+P+O（B/C/F 是 deferred）', kinds(result.signals) === 'A+P+O' && result.deferred.length === 3, kinds(result.signals))
+  check('F4·账本前提：全候选只送 A+P+O（B/C/F 是 deferred；C 与 A 同槽不进候选）', kinds(result.signals) === 'A+P+O' && result.deferred.length === 2, `${kinds(result.signals)} deferred=${result.deferred.length}`)
   markDelivered(s, result.signals)
   check(
     'F4·账本：只给真正送达的 A/P 加 fired，不提前记 B/C/F',
-    s.fired.A === 1 && s.fired.P === 1 && s.fired.B === 0 && s.fired.C === 0 && s.fired.F === 0 && s.fired.M === 0,
+    s.fired.AC === 1 && s.fired.P === 1 && s.fired.B === 0 && s.fired.F === 0 && s.fired.M === 0,
     JSON.stringify(s.fired)
   )
   check('F4·账本：O 不进 fired，送达才把这条 series.announced 置 true', !('O' in s.fired) && series.announced === true, JSON.stringify(s.fired))
   markDelivered(s, [{ kind: 'O', series }])
-  check('F4·账本：O 再记一次不改 fired、announced 保持 true', s.fired.A === 1 && s.fired.P === 1 && !('O' in s.fired) && series.announced === true, JSON.stringify(s.fired))
+  check('F4·账本：O 再记一次不改 fired、announced 保持 true', s.fired.AC === 1 && s.fired.P === 1 && !('O' in s.fired) && series.announced === true, JSON.stringify(s.fired))
   markDelivered(s, [{ kind: 'M' }])
-  check('F4·账本：M 走同一条 markDelivered 累加，只加 M 自己', s.fired.M === 1 && s.fired.A === 1, JSON.stringify(s.fired))
+  check('F4·账本：M 走同一条 markDelivered 累加，只加 M 自己', s.fired.M === 1 && s.fired.AC === 1, JSON.stringify(s.fired))
   check('F4·账本：函数返回信号与候选是同一批对象引用（不复制、不改写）', result.signals.includes(A) && result.signals.includes(P) && result.signals.includes(O), 'identity')
 }
 
 {
-  // 84a. A 先投递，不预扣 C：继续出现新写入后，C 仍能独立开口。
+  // 84a. A/C 合一：同一笔账只有一个额度。A 开口之后继续写同一批改动，不换话术再说一遍；
+  // 只有一次成功验证（清账 + 重新武装）之后的新一批盲改，才配再开口一次。
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
   const agent = { session: makeSession() }
@@ -6833,21 +6840,26 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     [(s, c) => edit(file)(s, c)],
     [(s, c) => edit(file)(s, c)],
     [(s, c) => edit(file)(s, c)],
-    [(s, c) => edit(file)(s, c)], // 第 4 步 pre-step 投递 A；随后再写一次提供新事实
+    [(s, c) => edit(file)(s, c)], // 第 4 步 pre-step 投递 A；随后再写一次仍是同一批改动
+    [(s, c) => measure('ac1')(s, c)], // 成功验证：清账并重新武装 AC
+    [(s, c) => edit(file)(s, c)],
+    [(s, c) => edit(file)(s, c)],
+    [(s, c) => edit(file)(s, c)],
+    [(s, c) => edit(file)(s, c)], // 第 9 步 pre-step：验证后的新一批盲改再次过线
     []
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
   const a = has(injected, '同一个文件累计改了')
-  const c = has(injected, '自上次测量以来已经变更了')
   check(
-    'F4·A→C：A 投递后不再预扣 C，下一次写入后 C 真正送到模型',
-    injected.length === 2 && a?.step === 4 && c?.step === 5,
-    `injections=${injections(injected)} a=${a?.step ?? '-'} c=${c?.step ?? '-'}`
+    'F4·A→C：A 投递后同一批改动不换话术重复（一个额度）',
+    injected.length === 2 && injected[0]?.step === 4 && injected[1]?.step === 9,
+    `injections=${injections(injected)}`
   )
   check(
-    'F4·A→C：两条都独立成条（C 不与 A 同发，也不被 A 的 fired 吞掉）',
-    Boolean(a && c) && !a.texts.some((t) => t.includes('自上次测量以来已经变更了')) &&
-      !c.texts.some((t) => t.includes('同一个文件累计改了')),
+    'F4·A→C：两条都是「同一个文件」口径，验证之后重新武装、同一批内不连发',
+    Boolean(a) && a.step === 4 &&
+      injected[1].texts.some((t) => t.includes('同一个文件累计改了')) &&
+      !injected[0].texts.some((t) => t.includes('自上次测量以来已经变更了')),
     injected.map((entry) => `step${entry.step}`).join(',')
   )
 }

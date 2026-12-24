@@ -1133,6 +1133,75 @@ const touch = (root, rel, body) => {
   rmSync(root, { recursive: true, force: true })
 }
 
+// ── 7c5. 反方向：测量没有覆盖那批写入时，L1 必须照实计数 ────────────────────
+//
+// 7c4 的裁决依赖 `inPlace`（测量就在会话 cwd 里跑）。这条钉住它的边界：
+// 同一批无 intent 的写入之后，跑的却是 `cd sub && npm test` —— 候选目录只剩
+// cwd/sub，既清不到根目录那 8 个文件（cleared=0），也不构成就地测量，于是
+// settled=false、不设 lastSettleStep。下一步的 diff 必须把这 8 处计成盲改，
+// 否则「改了根目录、只测了子目录」也会被同一步的测量洗白。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-part', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1)
+  await pre(2)
+  for (let i = 0; i < 8; i += 1) writeFileSync(join(root, `p${i}.js`), `v${i}`, 'utf8')
+  await ctx.emitPlain('session/event', session, {
+    type: 'tool/call',
+    data: {
+      turn: 1,
+      step: 2,
+      callId: 'c2',
+      name: 'ops_bash',
+      arguments: { command: 'cd sub && npm test', description: '只跑子目录' }
+    }
+  })
+  await ctx.emitPlain('session/event', session, {
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 2,
+      message: {
+        id: 'm2',
+        role: 'tool',
+        toolCallId: 'c2',
+        isError: false,
+        source: { kind: 'tool', callId: 'c2' },
+        content: [{ type: 'text', text: '[exit code: 0]' }]
+      }
+    }
+  })
+  await pre(3)
+  await flush()
+
+  const text = log.read()
+  check(
+    'L1-4 边界：测量没覆盖的写入照实计盲改（不借同一步测量洗白）',
+    / watch session=s-part .*blind=8/.test(text),
+    (text.match(/ watch session=s-part .*/) ?? ['watch 行 0 条'])[0].slice(0, 160)
+  )
+  check(
+    'L1-4 边界：非就地测量不落 watch-settled（没有水位可压）',
+    !/ watch-settled session=s-part /.test(text),
+    (text.match(/ watch-settled session=s-part .*/) ?? ['no watch-settled line'])[0].slice(0, 180)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
 // ── 7d. 尾斜杠：cwd 带尾分隔符时 intent 与指纹的键必须对齐 ────────────────
 //
 // P1-1。`session.header.cwd` 允许给 `C:/work/`，而扫描拼键是 `${dir}/${name}` ——

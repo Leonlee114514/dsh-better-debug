@@ -30,13 +30,15 @@ Restart DSH afterward. The package ships its own `cordis.patch.yml`; do not moun
 
 | Layer | Signal | Observed behavior | Default |
 | --- | --- | --- | --- |
-| Tactical | **A** blind edits | Repeated edits to the same place without an effective validation | 4 |
+| Tactical | **A** blind edits (concentrated) | Repeated edits to the same place without an effective validation | 4 |
 | Tactical | **B** repeated error | An error episode with the same tool / target / fingerprint repeats | 2nd episode |
-| Tactical | **C** unchecked writes | Unverified writes since the last measurement arm the gate; the **next write** fires | 4 writes |
+| Tactical | **C** unchecked writes (spread) | Unverified writes since the last measurement, spread over multiple files | 4 writes |
 | Strategy | **F** error family · experimental | Multiple distinct fingerprints and enough total failures for one target | 3 kinds / 4 hits |
 | Strategy | **O** verification oscillation · experimental | A previously failed item recurs after a green result, with writes between flips | 3rd flip |
 | Strategy | **P** patch chain · experimental | Repeated “fail → edit → still fail” without shrinking the failure surface | 3 rounds |
 | Meta | **M** stuck at one layer | Repeated “edit → still failing, failure surface not shrinking” on one measurement loop | 3 rounds |
+
+A and C are two phrasings of one detector (**concentrated** / **spread**) and share a single budget: one batch of edits is reported once, and when both qualify only the concentrated phrasing fires (it names the file). Only a successful validation or a search re-arms them.
 
 Ordinary hints share a per-turn budget (default 3) and do not repeat for the same situation. M reads the behaviour trace itself (k rounds without progress on one loop); it does not use the ordinary budget and fires at most once per turn. M defaults to `metaGate: 'shadow'`, which only records reach points; flip it to `'inject'` to actually deliver. F / O / P are experimental; raise their thresholds or disable them if noisy.
 
@@ -61,7 +63,7 @@ Add `config:` under the `better-debug` entry in your profile’s `cordis.patch.y
 | `enabled` | `true` | Master switch |
 | `repeatEditThreshold` | `4` | A: blind edits on one place before firing (2–20) |
 | `repeatErrorThreshold` | `2` | B: repeated failures of one episode (2–20) |
-| `noVerifyWrites` | `4` | C: unverified writes needed to arm (1–20) |
+| `noVerifyWrites` | `4` | A/C spread face: unverified writes since the last measurement before firing (1–20) |
 | `repeatFamilyThreshold` / `familyMinFingerprints` | `4` / `3` | F: total failures / distinct fingerprints |
 | `oscillationThreshold` | `3` | O: green↔red flips before firing (2–10) |
 | `patchChainThreshold` | `3` | P: consecutive non-shrinking failures (2–10) |
