@@ -1639,39 +1639,35 @@ check(
   )
 }
 
-// ── 33. M 正例：提醒过两次、窗口内只有改没有验证 → 元闸门，且只发一条
+// ── 33. M 正例：同一回路连续 3 轮「改 → 验证仍失败、失败面没缩小」→ 元闸门，只发一条
 //
-// 注意动作必须把 step 透传下去（(s, c, st) => …）：futile 的判据是
-// 「窗口内没等到转向」，窗口要靠 tool/call 事件里的 step 才算得出来。
-// 只写 (s, c) => … 的话 step 是 undefined，pending 永不过期，M 永远不会亮。
+// M 的输入不再是「插件自己的提醒有没有被搭理」（futile），而是行为轨迹：同一条测量
+// 回路上连续 k 轮写入都没让失败集合缩小。这里一字不差地重复同一个失败，
+// 集合既没缩小也没换现场，正好是「撞在同一层」的形状。
+//
+// 默认 metaGate 是 'shadow'（只算到达点、写 meta-shadow 行、不注入），
+// 所以**正例必须显式开 inject**，否则永远拿不到注入。
 {
   const ctx = makeCtx()
-  apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
+  apply(ctx, {
+    logFile: '',
+    repeatEditThreshold: 20,
+    repeatErrorThreshold: 20,
+    noVerifyWrites: 20,
+    metaGate: 'inject'
+  })
   const agent = { session: makeSession() }
   const file = 'C:/work/src/a.js'
-  const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
-  const steps = [
+  const red = "TypeError: Cannot read properties of undefined (reading 'x')\n    at C:/work/src/a.js:9:3\n[exit code: 1]"
+  // 每一步是一个动作数组；一轮 = 写一步 + 失败测量一步。
+  const round = (id) => [
     [(s, c) => edit(file)(s, c)],
-    [(s, c) => edit(file)(s, c)],
-    [(s, c) => edit(file)(s, c)],
-    // 第一动作必须是「既非 verify/search/method 也不在 READ_TOOLS」的调用，
-    // 否则它本身就是转向，futile 会被清零、M 永远攒不出来（0.3.6 起读文件算转向）。
-    // ops_write 归 edit，正好符合「带病继续改」的语义。
-    [(s, c, st) => fail('m1', stack, 'ops_write')(s, c, st)], // 第 4 步 pre-step 落 A
-    [(s, c, st) => fail('m2', stack, 'ops_write')(s, c, st)],
-    [(s, c, st) => shell('m3')(s, c, st)], // 第 6 步 pre-step 落 B
-    [(s, c) => edit(file)(s, c)],
-    [(s, c) => edit(file)(s, c)],
-    [(s, c) => edit(file)(s, c)],
-    [(s, c) => edit(file)(s, c)],
-    [(s, c) => edit(file)(s, c)],
-    [(s, c, st) => shell('m4')(s, c, st)], // 12 > 4+6 → 第一条 pending 作废
-    [(s, c, st) => shell('m5')(s, c, st)], // 13 > 6+6 → 第二条作废，futile=2
-    []
+    [(s, c) => runFail(id, red)(s, c)]
   ]
+  const steps = [...round('m1'), ...round('m2'), ...round('m3'), []]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
   const metas = injected.filter((entry) => entry.texts.some((t) => t.includes('元观察')))
-  check('M: 两次无效注入后落元闸门', metas.length === 1, `meta=${metas.length} injections=${injected.length}`)
+  check('M: 同一失败连续 3 轮没进展 → 落元闸门', metas.length === 1, `meta=${metas.length} injections=${injected.length}`)
   check(
     'M: 独立成条，不夹带 A/B/C/F/O/P 的观察句',
     metas.length === 1 &&
@@ -1848,9 +1844,10 @@ check(
   )
 }
 
-// ── 41. M 反例（搜索版）：提醒后窗口内搜索也算转向 → futile 清零，不落 M
+// ── 41. 搜索也算转向：提醒后窗口内搜索 → futile 清零（面板指标口径）
 //
-// 34 覆盖的是「验证」这条转向路径；搜索是另一条（外部先验），M 的输入必须同样认。
+// 34 覆盖的是「验证」这条转向路径；搜索是另一条（外部先验），futile 账本必须同样认。
+// 本组只钉 futile 账本；M 的判据已换成行为轨迹（见组 33 / 63 / 69）。
 {
   const ctx = makeCtx()
   apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 3 })
@@ -4529,41 +4526,40 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('patchChainThreshold:4 → 三轮不够，不报 P', has(high, '轮「验证失败') === void 0, 'signals=' + injections(high))
 }
 
-// ── 63. 配置：metaAfterFutile 参与 M 的判据（默认 2）
+// ── 63. 配置：metaNoProgressRounds 参与 M 的判据（默认 3）
 //
-// 剧本同组 33：两条普通注入各自在窗口内没等到转向 → futile=2。
-// 阈值抬到 3 之后必须不落 M（A/B 照旧）。
-// 放宽 C：F4 后 A 不再预扣 C，默认阈值下这里会有第三条普通提醒；
-// 那会让 metaAfterFutile:3 合理地响，测的就不再是这个阈值。限制成 A/B 两条普通提醒。
+// 剧本同组 33：同一条回路上三轮「写入 → 验证仍失败、失败面一字未缩小」。
+// 阈值抬到 4 之后必须不落 M（A/B/C 全部放宽，测的就只是这一个键）。
+//
+// 旧键 metaAfterFutile 已废弃：它数的是「插件自己的提醒有没有被搭理」，
+// 与「卡在同一层」没有必然关系（真机 29 条 futile 里 15 条来自同一场 29 次注入的会话）。
 {
   const run = async (extra) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 20, ...extra })
+    apply(ctx, {
+      logFile: '',
+      repeatEditThreshold: 20,
+      repeatErrorThreshold: 20,
+      noVerifyWrites: 20,
+      metaGate: 'inject',
+      ...extra
+    })
     const agent = { session: makeSession() }
     const file = 'C:/work/src/a.js'
-    const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
-    const steps = [
+    const red = "TypeError: Cannot read properties of undefined (reading 'x')\n    at C:/work/src/a.js:9:3\n[exit code: 1]"
+    // 一步一个动作：一轮 = 写一步 + 失败测量一步。写与测塞进同一步会让步数账
+    // 依赖「同一步内先写后测」的结算顺序，形状不固定。
+    const round = (id) => [
       [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c, st) => fail('m1', stack, 'ops_write')(s, c, st)],
-      [(s, c, st) => fail('m2', stack, 'ops_write')(s, c, st)],
-      [(s, c, st) => shell('m3')(s, c, st)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c, st) => shell('m4')(s, c, st)], // 12 > 4+6 → 第一条作废
-      [(s, c, st) => shell('m5')(s, c, st)], // 13 > 6+6 → 第二条作废，futile=2
-      []
+      [(s, c) => runFail(id, red)(s, c)]
     ]
+    const steps = [...round('m1'), ...round('m2'), ...round('m3'), []]
     return await runTurn(ctx, agent, { turn: 1, steps })
   }
   const base = await run({})
-  const high = await run({ metaAfterFutile: 3 })
-  check('M: 默认阈值 2，两条无效注入后落元闸门', has(base, '元观察') !== void 0, 'signals=' + injections(base))
-  check('metaAfterFutile:3 → futile=2 不够，不落 M', has(high, '元观察') === void 0, 'signals=' + injections(high))
+  const high = await run({ metaNoProgressRounds: 4 })
+  check('M: 默认阈值 3，三轮无进展后落元闸门', has(base, '元观察') !== void 0, 'signals=' + injections(base))
+  check('metaNoProgressRounds:4 → 三轮不够，不落 M', has(high, '元观察') === void 0, 'signals=' + injections(high))
 }
 
 // ── 64. 配置：excludePaths 命中即完全不计入盲改
@@ -4710,17 +4706,20 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   check('PTC：run_code 里的 write 计入盲改，C 开口', has(base, '自上次测量以来') !== void 0, 'signals=' + injections(base))
 }
 
-// ── 69. 读文件仍归 read，但不算「转向」（F4）
+// ── 69. 读文件仍归 read，但它既不是「转向」、也凑不出 M 的一轮
 //
 // 旧口径把任何 READ_TOOLS 调用都当转向，理由是「读文件也在收集信息」。
-// 但面板的 read 桶只描述动作；M 问的是提醒后有没有拿到新的验证结果、外部事实
+// 但面板的 read 桶只描述动作；转向问的是有没有拿到新的验证结果、外部事实
 // 或方法论。读本地文件两者都不是：提醒之后只反复 grep 自己的源码仍是同一回路。
-// 这里连**失败**的读工具调用也放进窗口；成功读的版本由 F4·M 组与只读同族组覆盖。
-// noVerifyWrites 放宽 + 普通预算 2，只留 A、B 两条普通提醒，futile=2 后 M 仍独立开口。
+//
+// 那份 futile 账本仍归面板（判据见组 81）。M 换成行为轨迹判据后读文件更不参与：
+// 一轮必须是「写入 → 验证仍失败、且失败面无进展」，只读不改不测的现场勘察
+// 既不是新事实，也凑不出一轮 —— 所以这里连 M 都不该出现。
+// noVerifyWrites 放宽 + 普通预算 2，只留 A、B 两条普通提醒。
 {
   const run = async (actionName) => {
     const ctx = makeCtx()
-    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 20, maxInjectsPerTurn: 2 })
+    apply(ctx, { logFile: '', repeatEditThreshold: 3, noVerifyWrites: 20, maxInjectsPerTurn: 2, metaGate: 'inject' })
     const agent = { session: makeSession() }
     const file = 'C:/work/src/a.js'
     const stack = 'TypeError: boom\n    at C:/work/src/a.mjs:7:2'
@@ -4729,16 +4728,9 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       [(s, c) => edit(file)(s, c)],
       [(s, c) => edit(file)(s, c)],
       [(s, c) => edit(file)(s, c)],
-      act('k1'),
-      act('k2'),
+      act('k1'), // 第 4 步 pre-step：A
+      act('k2'), // 第 6 步 pre-step：B（同一个错第 2 次）
       [(s, c, st) => shell('k3')(s, c, st)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c) => edit(file)(s, c)],
-      [(s, c, st) => shell('k4')(s, c, st)], // 12 > 4+6 → A 的 pending 过期，futile=1
-      [(s, c, st) => shell('k5')(s, c, st)], // 13 > 6+6 → B 的 pending 过期，futile=2
       []
     ]
     return await runTurn(ctx, agent, { turn: 1, steps })
@@ -4747,11 +4739,15 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const writes = await run('ops_write')
   check('读文件仍归类 read（不是把面板桶一起删掉）', classifyTool('ops_read_files', false) === 'read', classifyTool('ops_read_files', false))
   check(
-    'F4·读文件不算转向：失败的只读调用不清 futile → 两条普通提醒后落 M',
-    has(reads, '元观察')?.step === 14 && has(reads, '同一个文件累计改了')?.step === 4 && has(reads, '同一个操作重复报错')?.step === 6,
+    'F4·读文件：只读调用 + 报错凑不出「写入→验证仍失败」的一轮，不落 M',
+    has(reads, '元观察') === void 0 && has(writes, '元观察') === void 0,
+    'read=' + injections(reads) + ' write=' + injections(writes)
+  )
+  check(
+    'F4·对照：A / B 照旧在第 4 / 6 步开口（读文件不改这层判据）',
+    has(reads, '同一个文件累计改了')?.step === 4 && has(reads, '同一个操作重复报错')?.step === 6,
     'signals=' + injections(reads)
   )
-  check('F4·对照 ops_write：同样不是转向 → 也落 M', has(writes, '元观察')?.step === 14, 'signals=' + injections(writes))
 }
 
 // ── 70. fired 表与 O 的关系（D10）
@@ -6223,8 +6219,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 // 但读文件只取得本地现状，不是验证、搜索或方法论这类新的外部事实：
 // F4 起它不再清 `futile`、也不再记 `change` —— 否则 M 的账本会被普通阅读洗白。
 //
-// 用 M 的输入当探针：注入后窗口内的动作若被认成转向，`s.futile` 会归零；
-// 连续两次不归零才落元闸门。changedWindow=0 让「同一个 step 之后立刻结算」，
+// 用 futile 账本当探针：注入后窗口内的动作若被认成转向，`s.futile` 会归零；
+// 从不清零说明读文件被误认成转向。changedWindow=0 让「同一个 step 之后立刻结算」，
 // 省掉构造长窗口的噪音。
 //
 // 阈值不钉死，跑默认值（0.3.8 起 A=4）：连续改 4 次才开口 —— 顺带证明默认值真的是 4，
@@ -6576,7 +6572,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const logFile = join(tmpdir(), 'bd-sim-85-' + id + '.log')
     try { unlinkSync(logFile) } catch {}
     const ctx = makeCtx()
-    apply(ctx, { logFile, noVerifyWrites: 2, maxInjectsPerTurn: plan === void 0 ? 1 : 2 })
+    // 0.5.x：自述要求默认不再注入（观察者效应），这组端到端要显式打开 selfReport。
+    apply(ctx, { logFile, noVerifyWrites: 2, maxInjectsPerTurn: plan === void 0 ? 1 : 2, selfReport: true })
     const session = makeSession({ id })
     const agent = { session }
     await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
@@ -6905,9 +6902,12 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
 }
 
 {
-  // 84c. M：提醒之后的动作全是 read（含失败的读工具），既没验证也没搜索/读方法论。
-  // read 仍归类 read，但不再清零 futile，也不记 change；两条普通提醒把普通预算用满，
-  // M 依然独立送达 —— 且 M 不占 injectionsThisTurn 的普通预算。
+  // 84c. 只读现场勘察（含失败的读工具）：A/B 照旧开口，但凑不出 M 的一轮。
+  //
+  // 旧脚本用 futile=2 断言 M 在第 9 步落 —— 那是旧判据（插件自己的提醒有没有被
+  // 搭理）。新判据看行为轨迹：一轮必须是「写入 → 验证仍失败、失败面没缩小」。
+  // 这段剧本一次测量都没有，只有改文件与读文件，所以**没有一轮**，M 不该出现。
+  // futile 账本本身仍照记（判据见组 81），只是不再驱动 M。
   const ctx = makeCtx()
   apply(ctx, {
     logFile: '',
@@ -6915,7 +6915,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     noVerifyWrites: 20,
     changedWindow: 1,
     maxInjectsPerTurn: 2,
-    metaAfterFutile: 2
+    metaGate: 'inject'
   })
   const agent = { session: makeSession() }
   const file = 'C:/work/src/a.js'
@@ -6926,26 +6926,19 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     [(s, c) => edit(file)(s, c)],
     [(s, c, st) => fail('mr1', stack, 'ops_read_files')(s, c, st)], // 第 3 步 pre-step：A
     [read('mr-g1', 'ops_grep')],
-    [(s, c, st) => fail('mr2', stack, 'ops_read_files')(s, c, st)], // 第 5 步：A 的窗口过期 → futile=1；本身是第 2 次错
+    [(s, c, st) => fail('mr2', stack, 'ops_read_files')(s, c, st)], // 第 5 步：A 的窗口过期；本身是第 2 次错
     [read('mr-g2', 'ops_glob')], // 第 6 步 pre-step：B
     [read('mr-g3', 'ops_grep')],
-    [read('mr-g4', 'ops_glob')], // 第 8 步：B 的窗口过期 → futile=2
-    [] // 第 9 步 pre-step：M（普通预算已被 A/B 用满，M 不走普通预算）
+    [read('mr-g4', 'ops_glob')], // 第 8 步：B 的窗口过期
+    []
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
   const a = has(injected, '同一个文件累计改了')
   const b = has(injected, '同一个操作重复报错')
-  const meta = has(injected, '元观察')
   check(
-    'F4·M：普通 read 不清 futile，A/B 两条无效提醒后仍落元观察',
-    injected.length === 3 && a?.step === 3 && b?.step === 6 && meta?.step === 9,
-    `injections=${injections(injected)} A=${a?.step ?? '-'} B=${b?.step ?? '-'} M=${meta?.step ?? '-'}`
-  )
-  check(
-    'F4·M：元观察独立成条，不夹带普通提醒的观察模板',
-    Boolean(meta) && meta.texts.every((t) => t.startsWith('[better-debug] 元观察') && !t.includes('观察到的重复动作')) &&
-      injected.filter((entry) => entry !== meta).every((entry) => entry.texts.every((t) => !t.includes('元观察'))),
-    `signals=${injected.map((entry) => entry.step).join(',')}`
+    'F4·M：只读勘察不构成「写入→验证仍失败」的一轮，A/B 之后不落元观察',
+    injected.length === 2 && a?.step === 3 && b?.step === 6 && has(injected, '元观察') === void 0,
+    `injections=${injections(injected)} A=${a?.step ?? '-'} B=${b?.step ?? '-'}`
   )
 }
 
@@ -7059,6 +7052,53 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   )
   try { unlinkSync(logFile) } catch {}
   try { unlinkSync(offLog) } catch {}
+}
+
+// ── 86. SIG-2：报错正文里没有路径时，目标回落到调用参数
+//
+// `old_string was not found in file`、`npm ERR! code ELIFECYCLE` 这类文案里没有文件路径，
+// 只靠正文抽目标 → familyKey 恒为空 → 错误族永远建不起来，F 退化成 B 的复读
+// （真机上 F 只响过一次，还是凑出来的）。参数里那次操作打在哪个文件上是确定的，
+// 所以收集端必须在正文抽不出时回落读 args.path。
+//
+// 两条一起看才算数：带了 args.path 要能成族，**不带也不能塌成一族** —— 后者是组 45
+// 的反例（四个无关项目），沉默是安全方向。
+{
+  const run = async (withPath) => {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '', repeatEditThreshold: 20, noVerifyWrites: 20 })
+    const agent = { session: makeSession() }
+    // 四条都必须是**正文里没有路径**的文案：只要有一条能从正文抽出路径，它就会自成
+    // 另一族，把本族的指纹数摊薄到家族门限以下（F 需要 ≥3 种不同指纹）。
+    const texts = [
+      'old_string was not found in file',
+      'npm ERR! code ELIFECYCLE',
+      'ENOSPC: no space left on device',
+      'old_string was not found in file'
+    ]
+    const steps = texts.map((text, i) => [
+      (s, c, st) =>
+        tool(`sig2-${i}`, 'ops_edit_files', {
+          args: withPath ? { path: 'C:/work/src/sig2.ts' } : {},
+          text,
+          isError: true
+        })(s, c, st)
+    ])
+    steps.push([])
+    return await runTurn(ctx, agent, { turn: 1, steps })
+  }
+  const withPath = await run(true)
+  const bare = await run(false)
+  check(
+    'SIG-2：正文无路径、args.path 有值 → 同一目标的 3 种报错成族，F 开口',
+    has(withPath, '种不同报错') !== void 0,
+    'signals=' + injections(withPath)
+  )
+  check(
+    'SIG-2 反例：连参数也没有目标时不得塌进同一族',
+    has(bare, '种不同报错') === void 0,
+    'signals=' + injections(bare)
+  )
 }
 
 // ── 29. 导出形状

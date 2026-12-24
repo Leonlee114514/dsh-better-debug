@@ -510,7 +510,7 @@
     //   family      = F 的两段（族次数阈值 / 最少指纹数），日志里写作 `4/3`
     //   oscillation = O 的翻转阈值
     //   patchChain  = P 的补丁链阈值
-    //   meta        = M 的两段（futile 阈值 / 开关），日志里写作 `2/1`
+    //   meta        = M 的两段（连续几轮无进展 / 开关档位），日志里写作 `3/inject`
     // 过去只画了 family，另外三个在 API 里透出但界面一个字都不显示 ——
     // 于是「O 到底几次才开口」「M 关掉了吗」只能去翻日志。它们是阈值，就和 A/B/C 一起摆。
     if (adv.family) boot.push('F=' + adv.family)
@@ -772,7 +772,7 @@
       $('futile-note').textContent =
         '跨 ' + fsess + ' 个会话' +
         (fut.lastCount > 0 ? ' · 最近一次已连续 ' + fut.lastCount + ' 条' : '') +
-        ' · 这是 M 元闸门的输入'
+        ' · 指标：提醒之后窗口内没等来转向'
     }
 
     var mtotal = meas.total || 0
@@ -826,7 +826,7 @@
       bar('F 同一目标上错误在变种 · 实验性', bs.F || 0, total, 'f') +
       bar('O 同一组验证来回翻转 · 实验性', bs.O || 0, total, 'e') +
       bar('P 补丁链：每轮修出下一个失败 · 实验性', bs.P || 0, total, 'd') +
-      bar('M 元闸门：提醒过仍无转向', bs.M || 0, total, 'g')
+      bar('M 元闸门：同一回路连续无进展', bs.M || 0, total, 'g')
 
     var outTotal = Math.max(1, reported)
     $('outcome-bars').innerHTML = reported === 0

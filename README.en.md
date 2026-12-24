@@ -36,9 +36,9 @@ Restart DSH afterward. The package ships its own `cordis.patch.yml`; do not moun
 | Strategy | **F** error family · experimental | Multiple distinct fingerprints and enough total failures for one target | 3 kinds / 4 hits |
 | Strategy | **O** verification oscillation · experimental | A previously failed item recurs after a green result, with writes between flips | 3rd flip |
 | Strategy | **P** patch chain · experimental | Repeated “fail → edit → still fail” without shrinking the failure surface | 3 rounds |
-| Meta | **M** futile intervention | No effective redirection within the observation window after a hint | 2 hints |
+| Meta | **M** stuck at one layer | Repeated “edit → still failing, failure surface not shrinking” on one measurement loop | 3 rounds |
 
-Ordinary hints share a per-turn budget (default 3) and do not repeat for the same situation. M is independent of that budget: it counts hints that produced no new useful action. F / O / P are experimental; raise their thresholds or disable them if noisy.
+Ordinary hints share a per-turn budget (default 3) and do not repeat for the same situation. M reads the behaviour trace itself (k rounds without progress on one loop); it does not use the ordinary budget and fires at most once per turn. M defaults to `metaGate: 'shadow'`, which only records reach points; flip it to `'inject'` to actually deliver. F / O / P are experimental; raise their thresholds or disable them if noisy.
 
 ## What counts as validation
 
@@ -65,7 +65,7 @@ Add `config:` under the `better-debug` entry in your profile’s `cordis.patch.y
 | `repeatFamilyThreshold` / `familyMinFingerprints` | `4` / `3` | F: total failures / distinct fingerprints |
 | `oscillationThreshold` | `3` | O: green↔red flips before firing (2–10) |
 | `patchChainThreshold` | `3` | P: consecutive non-shrinking failures (2–10) |
-| `metaAfterFutile` / `metaGate` | `2` / `true` | M: futile hints before firing / master switch |
+| `metaNoProgressRounds` / `metaGate` | `3` / `shadow` | M: rounds without progress before firing / `off`·`shadow`·`inject` |
 | `maxInjectsPerTurn` | `3` | Ordinary hint budget per turn (1–10; M excluded) |
 | `changedWindow` | `6` | Steps observed for redirection after a hint (1–30) |
 | `decayEditsOnVerify` / `doneOnPresent` | `true` / `true` | Clear blind edits on validation / sleep after `present` |

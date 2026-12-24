@@ -1069,6 +1069,70 @@ const touch = (root, rel, body) => {
   rmSync(root, { recursive: true, force: true })
 }
 
+// ── 7c4. 同一步「先批量写、后跑绿的测试」不许在下一步补成盲改（L1-4）──────
+//
+// heredoc / sed -i 批量写 8 个文件，一次 intent 都不触发；同一步里另一个工具调用
+// 跑 `npm test` 通过。settler 的 cleared=0（这些路径从没进过 streakEdits），
+// 若「兑现上膛」只认 cleared，这一步就什么都不记，下一步的 diff 把这 8 处
+// 当成「改了没验证」重新上膛 —— 正是 L1-4 的误报。
+// 判据必须是「这次测量就在会话 cwd 里跑」（inPlace），而不是「清掉了几个账本」。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-same', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn: 1, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1)
+  await pre(2)
+  // 步 2 内：批量写 8 个文件（无 intent），随后同一步里跑一条绿的测试。
+  for (let i = 0; i < 8; i += 1) writeFileSync(join(root, `h${i}.js`), `v${i}`, 'utf8')
+  await ctx.emitPlain('session/event', session, {
+    type: 'tool/call',
+    data: { turn: 1, step: 2, callId: 'c2', name: 'ops_bash', arguments: { command: 'npm test', description: '跑一下' } }
+  })
+  await ctx.emitPlain('session/event', session, {
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 2,
+      message: {
+        id: 'm2',
+        role: 'tool',
+        toolCallId: 'c2',
+        isError: false,
+        source: { kind: 'tool', callId: 'c2' },
+        content: [{ type: 'text', text: '[exit code: 0]' }]
+      }
+    }
+  })
+  await pre(3)
+  await flush()
+
+  const text = log.read()
+  check(
+    'L1-4 同一步先写后测：被绿测试消费的批量写入不进盲改',
+    !/ watch session=s-same .*blind=[1-9]/.test(text),
+    (text.match(/ watch session=s-same .*/) ?? ['watch 行 0 条'])[0].slice(0, 160)
+  )
+  check(
+    'L1-4 同一步先写后测：吞掉的差异落 watch-settled（可审计）',
+    / watch-settled session=s-same step=3 at2 suppressed=8 reason=same-step-boundary/.test(text),
+    (text.match(/ watch-settled session=s-same .*/) ?? ['no watch-settled line'])[0].slice(0, 180)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
 // ── 7d. 尾斜杠：cwd 带尾分隔符时 intent 与指纹的键必须对齐 ────────────────
 //
 // P1-1。`session.header.cwd` 允许给 `C:/work/`，而扫描拼键是 `${dir}/${name}` ——

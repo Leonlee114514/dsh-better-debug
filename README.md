@@ -36,9 +36,9 @@ dsh plugin --profile web add ./dsh-better-debug-*.tgz
 | 方案 | **F** 错误族 · 实验性 | 同一目标上不断换出新错误，指纹多样且总次数够高 | 3 种 / 共 4 次 |
 | 方案 | **O** 验证振荡 · 实验性 | 同一失败条目在成功之后复发，翻转之间有写入 | 第 3 次翻转 |
 | 方案 | **P** 补丁链 · 实验性 | 连续「失败 → 改 → 仍失败」，且失败面没有收缩 | 连续 3 轮 |
-| 元 | **M** 提醒失效 | 提醒后窗口内没有有效转向，累计无效注入达标 | 2 次 |
+| 元 | **M** 撞在同一层 | 同一条测量回路上连续「改 → 验证仍失败、失败面没缩小」 | 连续 3 轮 |
 
-普通提醒共享每轮预算（默认 3 条）；同一局面不重复提醒。M 反映的是「提醒本身没换来新动作」，独立于普通预算。F / O / P 是实验性信号，真实命中率有限，可按配置调高阈值或关闭。
+普通提醒共享每轮预算（默认 3 条）；同一局面不重复提醒。M 看的是行为轨迹本身（同一回路连续 k 轮没有进展），不占普通预算、每轮至多一次。M 默认只记到达点（`metaGate: 'shadow'`），要真注入得显式改成 `'inject'`。F / O / P 是实验性信号，真实命中率有限，可按配置调高阈值或关闭。
 
 ## 怎样才算「验证过」
 
@@ -65,7 +65,7 @@ dsh plugin --profile web add ./dsh-better-debug-*.tgz
 | `repeatFamilyThreshold` / `familyMinFingerprints` | `4` / `3` | F：总次数 / 不同指纹数 |
 | `oscillationThreshold` | `3` | O：翻转几次提醒（2–10） |
 | `patchChainThreshold` | `3` | P：连续几轮失败未收缩（2–10） |
-| `metaAfterFutile` / `metaGate` | `2` / `true` | M：几次无效提醒后开口 / 总开关 |
+| `metaNoProgressRounds` / `metaGate` | `3` / `shadow` | M：连续几轮无进展后开口 / `off`·`shadow`·`inject` 三档 |
 | `maxInjectsPerTurn` | `3` | 每轮普通提醒预算（1–10，M 不受限） |
 | `changedWindow` | `6` | 提醒后观察转向的步数窗口（1–30） |
 | `decayEditsOnVerify` / `doneOnPresent` | `true` / `true` | 验证后清盲改 / `present` 后休眠 |

@@ -4,7 +4,7 @@
 > 这里每一条都经过实测或逐行核对，并带代码位置；写下来是为了让下一轮审查不再把它们当成新发现重捞一遍。
 >
 > - 对应版本：0.5.0（`package.json` 0.5.0）；0.3.9 条目标注「0.4.0 已关闭」，判据层条目标注「0.4.7 已关闭」，单布尔判据条目标注「0.4.8 已关闭」。0.5.0 含：L1 观测加固（L1-5 / L1-8 / L1-12 关闭，L1-4 只补可审计日志、保守丢弃仍在）、F2 指纹续期、F4 可信绿加固、F5 探索性对照，以及 2026-12-23 P0 复审的统计风险集与测量分类修复；详见 [CHANGELOG 0.5.0](./CHANGELOG.md)。
-> - 用例基线：sim 549/549、trial 15/15、execution 21 个 PASS、watch 67/67、panel 195/195（slow 196/196）、client 16/16（`npm run verify` exit 0，含 posix / linux / slow 变体与探针）
+> - 用例基线：sim 550/550、trial 15/15、execution 21 个 PASS、watch 69/69、panel 195/195（slow 196/196）、client 16/16（`npm run verify` exit 0，含 posix / linux / slow 变体与探针）
 > - 相关文档：`README.md` 的「适用范围与边界」记录的是**设计上接受的边界**，本文件记录的是**实现上尚未修掉的问题**，`CHANGELOG.md` 记录的是**已经修掉的问题**。历次审查的原始文档已不再单独保留（结论并进这两份），需要论证过程时查 git 历史。
 > - **0.4.0 影响面评估**在最前面（第 16 行起）：那一节是「换判据」这次改动单独的一份评估，含 1 条真回归（L1-1，A 信号失效，**0.4.2 已修复**）与 3 条未关闭的 P1。读本文件先读那一节。
 
@@ -103,6 +103,8 @@ L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工�
 对照：同样 8 个写入但**走 intent** → `cleared=4` 正常清零。所以这条只打「用脚本批量写 + 同一步验证」这一种形态 —— 恰恰是 0.4.0 想覆盖的那种形态。
 
 **0.5.0进展：** 上面的「先写后测」误报本身没有修掉。pre-step 快照分不清同一步里的「先写后测」与「先测后写」，放宽归因会把测量后的新写入错算到测量之前，抵消 C 的重新上膛；因此仍保留丢弃。改动是让吞掉可审计：同一步被 `lastSettleStep` 压下的非默认排除、非 intent 已记账差异数落 `watch-settled … suppressed=N reason=same-step-boundary`；跨轮 gap 被水位消费时 `watch-gap` 补 `consumed=N`。看到诊断行不等于写入已计入，`blind` 仍不增加。
+
+**回归（0.5.0）：** `test/watch.mjs` 新增 7c4 组，把这条形态钉成期望行为 —— 步 2 批量写 8 个文件（走脚本、无 intent）后同一步跑一条绿的 `npm test`，步 3 的 pre-step 必须落 `watch-settled session=s-same step=3 at2 suppressed=8 reason=same-step-boundary`，且不得出现 `blind>0` 的 watch 行。它锁的是「吞掉可审计」，**不是**「误报已修」：将来换判据（写入 step ≤ 测量 step）时这条用例必须一起改，否则会把修复判成回归。
 
 #### L1-5 日志文件自污染（P2）— 0.5.0已关闭
 
@@ -243,7 +245,7 @@ L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工�
 | L1-12 | ~~路径大小写不归一，同一文件被计两次~~（**0.5.0已关闭**：win32/darwin 折大小写、Linux 保留，intent/指纹共用 `normWatchPath`） | 已关闭 | `lib/watch.js:112` |
 | L1-13 | 每步固定税：20000 文件 664–719 ms/步 | P2 | `lib/index.js:4002` |
 | SIG-1 | ~~`state` 按 turn 重建，O/P/F 永远看不到跨 turn~~（0.3.9 已关闭，见下方「已关闭」） | 已关闭 | `lib/index.js:3058` |
-| SIG-2 | `errorTargetOf` 抽不出 target，F 的错误族建不起来 | P2 | `lib/index.js:1124` |
+| SIG-2 | ~~`errorTargetOf` 抽不出 target，F 的错误族建不起来~~（**未发布已关闭**：正文抽不出目标时回落到调用参数） | 已关闭 | `lib/index.js:2560` |
 | SIG-3 | ~~一条 FAIL 行被记成两条失败条目，P 的收缩判据失真~~（0.3.9 已关闭，见下方「已关闭」；实际症状比原描述严重） | 已关闭 | `lib/index.js:1612` |
 | SIG-4 | `run_code` 里手写断言的测量不可见 | P3（刻意） | `lib/index.js:696-703` |
 | SIG-5 | ~~`errorTargetOf` 把 `//` 注释与 URL 当路径~~（0.3.7 已关闭，见下方「已关闭」） | 已关闭 | `lib/index.js:1025` |
@@ -477,10 +479,9 @@ A 9 / B 15 / C 48 / F 1 / O 0 / P 0 / M 10。
 `errorFamilies` 搬到 session 级（在 `lib/index.js:2639` 的 `fresh()` 之外新建 `sessionState`，
 :2672 的 `turn/end` 只清 turn 级字段），并补「跨 turn 累积」的用例。
 
-### SIG-2 `errorTargetOf` 抽不出 target，F 的错误族建不起来 — P2
+### SIG-2 `errorTargetOf` 抽不出 target，F 的错误族建不起来 — 已关闭（未发布）
 
-`lib/index.js:1124` 的 `errorTargetOf(text)` 从报错文本里抽路径。收集端
-`lib/index.js:3008-3024` 组 `工具|目标|指纹`，`lib/index.js:3033` 的
+`errorTargetOf(text)` 从报错文本里抽路径。收集端组 `工具|目标|指纹`，族键是
 `const familyKey = target.length > 0 ? 工具 + '|' + target : ''` —— **抽不出 target 就不进族**。
 
 实测抽不出的两个高频形态：
@@ -491,8 +492,20 @@ A 9 / B 15 / C 48 / F 1 / O 0 / P 0 / M 10。
 于是 F 在真实数据里只触发过 1 次，而且那次是跨错误计数凑出来的，不是真的「同一个目标在漂移」。
 **F 实际上一直由 B 在替代**（B 的 key 是 `工具|目标|指纹`，F 是 `工具|目标`）。
 
-**修法（约 30 行）**：`lib/index.js:3007` 的收集端补兜底 —— `args.path` / `args.file_path` / `args.command`
+**修法（约 30 行）**：收集端补兜底 —— `args.path` / `args.file_path` / `args.command`
 里第一个像路径的 token。工具调用的参数比报错文本可靠得多。
+
+**已落地（未发布）**：新增 `errorTargetFromArgs(args)`（`lib/index.js:2573`，紧邻 `errorTargetOf`），
+按 `path` / `file_path` / `notebook_path` / `script_path` / `target_file` 取第一个非空字符串，
+`command` 只在没有文件参数时退回 `errorTargetOf` 抽路径；收尾与 `errorTargetOf` 完全一致
+（`stripLocators` → 反斜杠转正斜杠 → `foldCase`），否则同一文件会因来源不同裂成两个目标。
+收集端改成 `textTarget.length > 0 ? textTarget : errorTargetFromArgs(call?.args)`（`lib/index.js:5341`）。
+
+**刻意不认 `workdir`**：目录级目标会把同一个项目里互不相关的报错塌成一族 —— 那正是组 45
+的四个无关 projA–projD 反例。抽不出就返回空串、让 F 继续沉默（沉默是安全方向）。
+
+回归：`test/sim.mjs` 组 86（正文无路径 + `args.path` 有值 → 3 种指纹成族、F 开口；
+连参数也没有目标 → 不得塌进同一族），组 45 反例仍绿。sim 550/550。
 
 ### SIG-3 一条 FAIL 行被记成两条失败条目，P 的收缩判据失真 — 已关闭（0.3.9）
 
@@ -1004,7 +1017,7 @@ inject 的 `inj` 被复用时，`reported` 加该 id 的出现次数，分类桶
 | 上调 C 阈值 3→5 | 不做 | 实测只压掉 3.9%（7/181），代价是覆盖更窄 |
 | 为了让 O/P 有数据而调阈值 | 不做 | 模拟已证明无效，见 SIG-1 |
 | 改 A 的判据扩覆盖 | 暂不做 | 日志无 `dir=` 字段，无法估误报率（VAL-3） |
-| 删掉 F | 不做 | 等 SIG-2 修完再评估；现在删等于把「错误漂移」这一面永久交给 B |
+| 删掉 F | 不做 | SIG-2 已修（未发布），先看真机命中率再定；现在删等于把「错误漂移」这一面永久交给 B |
 | 加 no-op 写入判定（`meta.diffs` 为空就跳过计数） | 不做 | 真机 5327 次带 diffs 的写入里 no-op 只有 1 次（`write` 的 `operation:update` 318 条 0 no-op、`edit` 5009 条 1 no-op），收益接近 0；且 `fs/observed` 不能当写信号（`read` 同样发） |
 
 ---
