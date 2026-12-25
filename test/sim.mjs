@@ -7859,6 +7859,23 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     `size=${s.mShadowV2?.size ?? 0}`
   )
 
+  // S0b：shadow 样本剔除 PowerShell 包装器回显行，只留真报错行
+  const sWrap = settlerState({ blindWrites: 0 })
+  runSh(
+    sWrap,
+    'node test/panel.mjs | tail -5',
+    false,
+    0,
+    "'; $LASTEXITCODE = $null; $__s = 1; try { Invoke-Expression \"cd C:/work; npm test\" }\nAssertionError: expected 42 to be 43\n[exit code: 1]"
+  )
+  const wrapEntry = sWrap.mShadowV2 ? [...sWrap.mShadowV2.values()][0] : void 0
+  check(
+    'P-M2 sample 清洗：跳过 Invoke-Expression / $LASTEXITCODE 包装回显，取真报错行',
+    wrapEntry !== void 0 && wrapEntry.sample.includes('AssertionError: expected 42 to be 43') &&
+      !wrapEntry.sample.includes('$LASTEXITCODE') && !wrapEntry.sample.includes('Invoke-Expression'),
+    `sample=${wrapEntry?.sample}`
+  )
+
   // P-M3：lastSettleDiag 记录清账前 blindWrites 与清账路径，未清账时 amnesty=none
   const sDiag = settlerState({ blindWrites: 4 })
   const dSettler = createMeasureSettler({ cfg: { ...shCfg, decayEditsOnVerify: true } })
