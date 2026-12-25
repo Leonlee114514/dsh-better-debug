@@ -1558,6 +1558,8 @@ check(
   const red = (n) => `AssertionError: case-${n} failed\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]`
   const file = 'C:/work/src/a.js'
   const steps = [
+    // 首轮失败只建基线（chain=0）；之后 3 轮「改 → 换错仍失败」才是 3 轮转换（chain=3）。
+    [(s, c) => edit(file)(s, c), (s, c) => runFail('p0', red('zero'))(s, c)],
     [(s, c) => edit(file)(s, c), (s, c) => runFail('p1', red('one'))(s, c)],
     [(s, c) => edit(file)(s, c), (s, c) => runFail('p2', red('two'))(s, c)],
     [(s, c) => edit(file)(s, c), (s, c) => runFail('p3', red('three'))(s, c)],
@@ -1580,7 +1582,8 @@ check(
 // 于是 repairChain 每 turn 从 0 重来 —— patchChainThreshold=3 要求单 turn 内
 // 连打三轮才开口，真机日志里 P 只响过 1 次、F 与 O 各 0 次，就是这个轴。
 //
-// 这里把三轮拆成 2 + 1：turn 1 跑两轮（chain 到 2，不到阈值，不开口），
+// 首轮失败建基线（chain=0），真正的「改 → 仍失败」转换轮次拆成 2 + 1：
+// turn 1 基线后再跑两轮（chain 到 2，不到阈值，不开口），
 // turn 2 再跑一轮（chain 到 3）—— 开口只能发生在 turn 2。
 {
   const ctx = makeCtx()
@@ -1592,7 +1595,7 @@ check(
 
   const first = await runTurn(ctx, agent, {
     turn: 1,
-    steps: [round('one', 'p1'), round('two', 'p2'), []]
+    steps: [round('zero', 'p0'), round('one', 'p1'), round('two', 'p2'), []]
   })
   const second = await runTurn(ctx, agent, {
     turn: 2,
@@ -3652,7 +3655,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const c1 = run([['one', 2, 1], ['two', 4, 3]])
   const c2 = run([['two', 4, 3]])
   const c3 = run([['one', 2, 1]])
-  check('P(jest)：首次失败 chain=1', c1 === 1, 'chain=' + c1)
+  check('P(jest)：首次失败建基线 chain=0', c1 === 0, 'chain=' + c1)
   check('P(jest)：2→1 收缩清链', c2 === 0, 'chain=' + c2)
   check('P(jest)：1→换一个错 补丁链 +1', c3 === 1, 'chain=' + c3)
 }
@@ -4517,6 +4520,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const agent = { session: makeSession() }
     const file = 'C:/work/src/a.js'
     const steps = [
+      [(s, c) => edit(file)(s, c), (s, c) => runFail('p0', red('zero'))(s, c)],
       [(s, c) => edit(file)(s, c), (s, c) => runFail('p1', red('one'))(s, c)],
       [(s, c) => edit(file)(s, c), (s, c) => runFail('p2', red('two'))(s, c)],
       [(s, c) => edit(file)(s, c), (s, c) => runFail('p3', red('three'))(s, c)],
@@ -6880,10 +6884,15 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const red = (n) => `AssertionError: case-${n} failed\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]`
   const at = (msg) => `${msg}\n    at parse (file:///C:/work/src/a.mjs:12:29)`
   const steps = [
+    // 第 1 步先建失败基线（chain=0），之后三步各完成一轮「改 → 换错仍失败」到 chain=3。
+    [
+      (s, c) => edit(file)(s, c),
+      (s, c) => runFail('pf0', red('zero'))(s, c),
+      (s, c) => fail('pf-err-a', at('TypeError: alpha is not a function'))(s, c)
+    ],
     [
       (s, c) => edit(file)(s, c),
       (s, c) => runFail('pf1', red('one'))(s, c),
-      (s, c) => fail('pf-err-a', at('TypeError: alpha is not a function'))(s, c),
       (s, c) => fail('pf-err-b', at('RangeError: beta out of bounds'))(s, c)
     ],
     [
@@ -6896,8 +6905,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       (s, c) => runFail('pf3', red('three'))(s, c),
       (s, c) => fail('pf-err-d', at('TypeError: alpha is not a function'))(s, c)
     ],
-    [(s, c) => edit(file)(s, c)], // 第 4 步 pre-step：P；这次写入是下一轮的新事实
-    [(s, c) => edit(file)(s, c)], // 第 5 步 pre-step：F 仍在；这次写入是再下一轮的新事实
+    [(s, c) => edit(file)(s, c)], // 第 5 步 pre-step：P；这次写入是下一轮的新事实
+    [(s, c) => edit(file)(s, c)], // 第 6 步 pre-step：F 仍在；这次写入是再下一轮的新事实
     []
   ]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
@@ -6906,7 +6915,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   const b = has(injected, '同一个操作重复报错')
   check(
     'F4·P→F→B：P 压 F/B 只压本次，不扣它们的投递额度',
-    injected.length === 3 && p?.step === 4 && f?.step === 5 && b?.step === 6,
+    injected.length === 3 && p?.step === 5 && f?.step === 6 && b?.step === 7,
     `injections=${injections(injected)} P=${p?.step ?? '-'} F=${f?.step ?? '-'} B=${b?.step ?? '-'}`
   )
   check(
@@ -7246,7 +7255,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const seriesAfter = [...s.measureSeries.values()][0]
     check(
       'P0 断链：补丁链中途夹一次 npm ERR!（opaque），P repairChain / lastFailSet 与 M mRounds 均保持原状',
-      before.repairChain === 2 && before.mRounds === 1 &&
+      before.repairChain === 1 && before.mRounds === 1 &&
         s.repairChain === before.repairChain &&
         s.lastFailSet.size === before.lastSize &&
         seriesAfter?.mRounds === before.mRounds,
@@ -7432,8 +7441,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     feed('npm test', 'Tests: 2 passed\n[exit code: 0]', true, 4)
     const afterOwnGreen = s.repairChain
     check(
-      'P1 P 链归属：npm test 链累计到 2 后，eslint 绿不清它，npm test 自己的绿才清',
-      beforeGreen === 2 && afterOtherGreen === 2 && afterOwnGreen === 0,
+      'P1 P 链归属：npm test 累计 1 轮补丁链（2 次失败）后，eslint 绿不清它，npm test 自己的绿才清',
+      beforeGreen === 1 && afterOtherGreen === 1 && afterOwnGreen === 0,
       `before=${beforeGreen} afterOther=${afterOtherGreen} afterOwn=${afterOwnGreen}`
     )
   }
@@ -7523,6 +7532,239 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       beforeDispose.some((t) => t.includes('同一个操作重复报错') && !t.includes('本会话第')) &&
         freshReminder.some((t) => t.includes('同一个操作重复报错') && !t.includes('本会话第')),
       `before=${beforeDispose[0]?.slice(-30)} after=${freshReminder[0]?.slice(-30)}`
+    )
+  }
+}
+
+// ── 91. 评审回归：局部测试口径一致、P/F 跨 turn 不重播旧账、重定向目录不泄漏
+{
+  const toolTurn = (turn, id, toolName, { args = {}, text = '', isError = false } = {}) =>
+    async (session, ctx, step) => {
+      await ctx.emitPlain('session/event', session, {
+        type: 'tool/call',
+        data: { turn, step, callId: id, name: toolName, arguments: args }
+      })
+      await ctx.emitPlain('session/event', session, {
+        type: 'tool/result',
+        data: {
+          turn,
+          step,
+          message: {
+            id: `m-${id}`,
+            role: 'tool',
+            toolCallId: id,
+            isError,
+            source: { kind: 'tool', callId: id },
+            content: [{ type: 'text', text }]
+          }
+        }
+      })
+    }
+
+  // 91a：局部测试（partial-scope）不动防洗白账，但 AC 文案必须如实说「跑过局部测试」。
+  {
+    const runPartialScenario = async (withPartial) => {
+      const ctx = makeCtx()
+      apply(ctx, {
+        logFile: '', panel: false, watchWorkspace: false,
+        repeatEditThreshold: 20, noVerifyWrites: 3
+      })
+      const agent = { session: makeSession({ id: withPartial ? 's-ac-partial' : 's-ac-nopartial' }) }
+      const steps = [
+        [edit('C:/work/src/p-a.js'), edit('C:/work/src/p-b.js')],
+        withPartial
+          ? [toolTurn(1, 'pt-green', 'ops_bash', {
+              args: { command: 'pytest tests/a.py' },
+              text: '1 passed\n[exit code: 0]'
+            })]
+          : [edit('C:/work/src/p-d.js')],
+        [edit('C:/work/src/p-c.js')],
+        []
+      ]
+      return runTurn(ctx, agent, { turn: 1, steps })
+    }
+    const partialInj = await runPartialScenario(true)
+    const plainInj = await runPartialScenario(false)
+    const partialC = has(partialInj, '局部测试')?.texts[0] ?? ''
+    const plainC = has(plainInj, '中间没有跑过任何验证')?.texts[0] ?? ''
+    check(
+      '局部测试后 AC 文案如实说明「跑过局部测试、尚未完整验证」，不再说「没跑过任何验证」',
+      partialC.includes('其间跑过 1 次局部测试') &&
+        partialC.includes('尚未做完整验证') &&
+        !partialC.includes('中间没有跑过任何验证'),
+      partialC.slice(0, 90)
+    )
+    check(
+      '对照：完全没跑过测试时 AC 仍说「中间没有跑过任何验证」（变体不污染原模板）',
+      plainC.includes('自上次测量以来已经变更了') && plainC.includes('中间没有跑过任何验证'),
+      plainC.slice(0, 80)
+    )
+  }
+
+  // 91b：面板「转向验证」归类与 verifies 口径一致 —— 局部绿测试记 shell 不记 change，完整绿测试记 verify。
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'bd-partial-cls-'))
+    const logFile = join(dir, 'dbg.log')
+    try {
+      const ctx = makeCtx()
+      apply(ctx, {
+        logFile, panel: false, watchWorkspace: false,
+        repeatEditThreshold: 2, noVerifyWrites: 10, changedWindow: 6
+      })
+      const session = makeSession({ id: 's-partial-cls' })
+      await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+      // 步 1-2：改两次同一文件 → 步 3 pre-step 触发 A（埋 pending）。
+      await edit('C:/work/src/a.js')(session, ctx, 1)
+      await edit('C:/work/src/a.js')(session, ctx, 2)
+      await ctx.emitWaterfall(
+        'agent/pre-step',
+        { agent: { session }, turn: 1, step: 3, signal: { aborted: false } },
+        () => ({ kind: 'enter', messages: [] })
+      )
+      // 步 3：局部绿测试；步 4：完整绿测试。
+      await toolTurn(1, 'cls-partial', 'ops_bash', {
+        args: { command: 'pytest tests/a.py' },
+        text: '1 passed\n[exit code: 0]'
+      })(session, ctx, 3)
+      await toolTurn(1, 'cls-full', 'ops_bash', {
+        args: { command: 'npm test' },
+        text: 'PASS\nTests: 3 passed, 3 total\n[exit code: 0]'
+      })(session, ctx, 4)
+      await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 1 } })
+
+      let text = ''
+      for (let wait = 0; wait < 40; wait += 1) {
+        text = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+        if (/change .*class=verify/.test(text) && /first=ops_bash class=shell/.test(text)) break
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      const lines = text.split('\n')
+      const outcomeLine = lines.find((l) => l.includes(' outcome ') && l.includes('class=')) ?? ''
+      check(
+        '面板归类：局部绿测试后紧跟完整绿测试时，outcome 首动作归 shell，change 由完整测试（class=verify）触发',
+        outcomeLine.includes('class=shell') &&
+          /change .*class=verify/.test(text) &&
+          !lines.some((l) => l.includes(' change ') && l.includes('steps=1')),
+        `outcome=${outcomeLine.slice(-40)} changes=${lines.filter((l) => l.includes(' change ')).length}`
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // 91c：P 跨 turn 与「同 turn 无关绿测试清了 fired.P」均不重播旧链；链真的长高后才重报。
+  {
+    const ctx = makeCtx()
+    apply(ctx, {
+      logFile: '', panel: false, watchWorkspace: false,
+      repeatEditThreshold: 20, noVerifyWrites: 20
+    })
+    const agent = { session: makeSession({ id: 's-p-replay' }) }
+    const file = 'C:/work/src/p.js'
+    const red = (n) => `AssertionError: case-${n} failed\n    at C:/work/test/a.test.mjs:4:9\n[exit code: 1]`
+    const round = (turn, n, id) => [
+      edit(file),
+      toolTurn(turn, id, 'ops_bash', {
+        args: { command: 'npm test' },
+        text: red(n)
+      })
+    ]
+    const first = await runTurn(ctx, agent, {
+      turn: 1,
+      steps: [
+        round(1, 'zero', 'rp0'),
+        round(1, 'one', 'rp1'),
+        round(1, 'two', 'rp2'),
+        round(1, 'three', 'rp3'),
+        // 第 5 步 pre-step 发 P（chain=3）；步内跑无关回路 eslint 全绿：清 fired.P 但不清 npm test 链。
+        [toolTurn(1, 'rp-eslint', 'ops_bash', {
+          args: { command: 'npx eslint .' },
+          text: '0 errors, 0 warnings\n[exit code: 0]'
+        })],
+        []
+      ]
+    })
+    const second = await runTurn(ctx, agent, {
+      turn: 2,
+      steps: [
+        [edit(file)], // 仅普通写入、无新测试：旧逻辑会在这里重播 chain=3 的 P
+        round(2, 'four', 'rp4'), // 真正再长一轮换错失败 → chain=4 > 已报基线 3
+        [] // 第 3 步 pre-step 看到 chain=4 → 允许重报
+      ]
+    })
+    const turn2P = second.filter((entry) => entry.texts.some((t) => t.includes('轮「验证失败')))
+    check(
+      'P 不重播：turn 1 已报 chain=3 后，跨 turn 纯写入与无关 eslint 绿测试都不重发 P；链长到 4 才重报',
+      has(first, '已经连续 3 轮') !== void 0 &&
+        turn2P.length === 1 &&
+        turn2P[0].step === 3 &&
+        turn2P[0].texts.some((t) => t.includes('已经连续 4 轮')),
+      `first=${injections(first)} turn2=${injections(second)} steps=${turn2P.map((e) => e.step).join(',')}`
+    )
+  }
+
+  // 91d：F 跨 turn 不拿旧指纹重报；族内真的长出新指纹后可以重报。
+  {
+    const ctx = makeCtx()
+    apply(ctx, {
+      logFile: '', panel: false, watchWorkspace: false,
+      repeatEditThreshold: 20, noVerifyWrites: 20
+    })
+    const agent = { session: makeSession({ id: 's-f-replay' }) }
+    const atA = (msg) => `${msg}\n    at parse (file:///C:/work/src/a.mjs:12:29)`
+    const atB = (msg) => `${msg}\n    at parse (file:///C:/work/src/b.mjs:12:29)`
+    const first = await runTurn(ctx, agent, {
+      turn: 1,
+      steps: [
+        [fail('fa-1', atA('TypeError: alpha is not a function'))],
+        [fail('fa-2', atA('RangeError: beta out of bounds'))],
+        [fail('fa-3', atA('SyntaxError: gamma unexpected token'))],
+        [fail('fa-4', atA('ReferenceError: delta is not defined'))],
+        []
+      ]
+    })
+    const second = await runTurn(ctx, agent, {
+      turn: 2,
+      steps: [
+        // 另一个文件报 1 个新错：推进 errorSeq 打开幂等闸，但 a.mjs 族的指纹数没变。
+        [fail('fb-1', atB('TypeError: unrelated epsilon failure'))],
+        [],
+        // a.mjs 族真的长出第 5 种指纹 → 允许再次开口。
+        [fail('fa-5', atA('URIError: zeta malformed uri'))],
+        []
+      ]
+    })
+    check(
+      'F 不重播：turn 1 报过 4 种指纹后，turn 2 别处来新错不重报旧族；同族长到 5 种可再报',
+      has(first, '种不同报错') !== void 0 &&
+        has(second, '种不同报错') !== void 0 &&
+        second.filter((entry) => entry.texts.some((t) => t.includes('种不同报错'))).length === 1 &&
+        has(second, '5 种不同报错') !== void 0 &&
+        !second.some((entry) => entry.step <= 2 && entry.texts.some((t) => t.includes('种不同报错'))),
+      `first=${injections(first)} second=${injections(second)}`
+    )
+  }
+
+  // 91e：measureDirs 不把重定向目标目录当测量范围；settler 兼容老调用方只传 measure。
+  {
+    const dirs = measureDirs({ command: 'npm test > C:/other/out.log' }, 'C:/work')
+    check(
+      'measureDirs：重定向输出文件目录不泄漏为测量管辖范围',
+      dirs.size === 1 && samePath([...dirs][0] ?? '', 'C:/work'),
+      [...dirs].join(',')
+    )
+    const settler = createMeasureSettler({
+      cfg: { decayEditsOnVerify: true, familyMinFingerprints: 3, repeatFamilyThreshold: 4, oscillationThreshold: 3, metaNoProgressRounds: 3 }
+    })
+    const s = settlerState({ blindWrites: 3 })
+    settler(s, {
+      tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0,
+      atStep: 2, text: 'ok', cwd: 'C:/work', measure: false
+    })
+    check(
+      'createMeasureSettler：老调用方只传 measure:false（不传 verifies）时按 obtains-only 处理、不清验证账',
+      s.lastMeasure?.verifies === false && s.blindWrites === 3,
+      `verifies=${s.lastMeasure?.verifies} blindWrites=${s.blindWrites}`
     )
   }
 }

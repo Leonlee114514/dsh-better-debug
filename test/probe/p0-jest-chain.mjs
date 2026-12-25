@@ -86,13 +86,13 @@ console.log('  三轮          → chain =', broken.repairChain)
 console.log('')
 
 const ok1 = failureSetOf(TWO).size === 2 && failureSetOf(ONE_TWO).size === 1 && failureSetOf(ONE_ONE).size === 1
-const ok2 = afterFirst === 1 // 第一次失败：previous 空 → 不算 shrunk/unchanged/movedSite → +1
+const ok2 = afterFirst === 0 // 第一次失败：previous 空 → 只建基线，不算一轮补丁链（与 M 的 mBaselined 同理）
 const ok3 = afterShrunk === 0 // 2 → 1 是收缩，清链
 const ok4 = afterSwap === 1 // 1 → 换成另一条，变了没变小，+1
 const ok5 = broken.repairChain === 0 // 对照组必须永远数不到，证明回路能分辨
 
 console.log(`${ok1 ? 'PASS' : 'FAIL'}  三个现场的条目数 2/1/1  实得 ${failureSetOf(TWO).size}/${failureSetOf(ONE_TWO).size}/${failureSetOf(ONE_ONE).size}`)
-console.log(`${ok2 ? 'PASS' : 'FAIL'}  首次失败 chain=1  实得 ${afterFirst}`)
+console.log(`${ok2 ? 'PASS' : 'FAIL'}  首次失败建基线 chain=0  实得 ${afterFirst}`)
 console.log(`${ok3 ? 'PASS' : 'FAIL'}  2→1 收缩清链 chain=0  实得 ${afterShrunk}`)
 console.log(`${ok4 ? 'PASS' : 'FAIL'}  1→换一个错 补丁链 +1  实得 ${afterSwap}`)
 console.log(`${ok5 ? 'PASS' : 'FAIL'}  对照组（恒定身份）永远数不到  实得 ${broken.repairChain}`)

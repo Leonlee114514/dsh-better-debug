@@ -1615,6 +1615,36 @@ check(
   `${normWatchPath('/Work/Repo/A.js')} / ${normWatchPath('/')}`
 )
 
+// L1 指纹短读/截断防护：mock open 每次只读 7 字节（且文件被截断，实际比 stat.size 短），
+// hash 必须等于实际字节流的 sha1，不能把 allocUnsafe 未填充的脏尾部算进去。
+{
+  const { createHash } = await import('node:crypto')
+  const content = Buffer.from('probe-hash-short-read-content-0123456789')
+  const root = '/work'
+  const fakeIo = (declaredSize) => ({
+    readdir: async () => [{ name: 'a.bin', isDirectory: () => false, isFile: () => true }],
+    stat: async () => ({ size: declaredSize, mtimeNs: BigInt(Date.now()) * 1000000n }),
+    open: async () => ({
+      read: async (buf, offset, length, position) => {
+        const slice = content.subarray(position, position + Math.min(length, 7))
+        slice.copy(buf, offset)
+        return { bytesRead: slice.length, buffer: buf }
+      },
+      close: async () => {}
+    })
+  })
+  const full = await scanWorkspace(root, { ...fakeIo(content.length), hotWindowMs: 60000 })
+  const truncated = await scanWorkspace(root, { ...fakeIo(content.length + 20), hotWindowMs: 60000 })
+  const expected = createHash('sha1').update(content).digest('hex')
+  const fullHash = full.entries.get(normWatchPath('/work/a.bin'))?.hash
+  const truncHash = truncated.entries.get(normWatchPath('/work/a.bin'))?.hash
+  check(
+    'L1 指纹：短读分块循环读满、文件截断只哈希实读字节（不混入未初始化尾部）',
+    fullHash === expected && truncHash === expected,
+    `full=${fullHash?.slice(0, 12)} trunc=${truncHash?.slice(0, 12)} expected=${expected.slice(0, 12)}`
+  )
+}
+
 const failed = results.filter((r) => !r.pass)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) {
