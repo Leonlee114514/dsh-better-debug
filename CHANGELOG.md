@@ -30,6 +30,7 @@
 
 - sim 550/550：新增组 86（SIG-2 目标回落，含「不带任何目标不得塌进同一族」反例）、组 33/63/69/84c 按轨迹语义重写、16 条 A/C 双账本断言改成单账本（含仲裁矩阵：C 不再让 A/B，P 压 F 压 B 不变）。
 - 外部深评 P0 补丁后：sim 559/559（组 88 新增 9 条 P0 回归）、panel 196/196（15h 并发写轮转回归，slow 197/197）。
+- 外部深评 P1 补丁后：sim 567/567（组 89 新增 8 条 P1 回归，含 7 条先红后绿用例 + 1 条同文件 LSP 真振荡正对照）。
 - `npm run verify` exit 0（check / lint / pack-check / sim / trial / execution / watch / panel / client / posix / linux / slow / probe）。
 
 ### 外部深评 P0 修复（2026-12-25 追加）
@@ -39,6 +40,13 @@
 - **`npm ERR!` 断链**：`npm ERR!` 输出在 `hasFailureEvidence` 层识别为失败证据、返回 `FAILSET_OPAQUE`（不造恒定 hash 假条目推进补丁链）；P/M 结算分支额外要求 `failSet.size > 0` 才更新失败面账本，非 opaque 的空集也不再被读成「收缩清零」。
 - **并发写日志串行化**：`createLogWriter` 内部用 Promise 队列串行执行落盘与轮转，`await record()` 仍等到真实写盘完成；修复并发写同时看到旧 `logBytes` 一起轮转导致同一归档重复压入 `.baseline`（实测 30 次）与丢行的问题。
 - **QUIET 误静音**：`别搜` 加 lookahead `(?!索)`，「分别搜索 / 别搜索」不再命中静音祈使句，「别搜了」照常静音。
+
+### 外部深评 P1 修复（2026-12-25 追加）
+
+- **跨轮零证据重放 B / M（P1-1）**：`CARRY` 原先携带慢状态（`failEpisodes` / `measureSeries`）却重置 `lastFireMark`，导致新 turn 的 step 1 pre-step 在没有任何新写入/新失败时立刻重发 B，inject 模式下的 M 也按旧 `mRounds` 每轮重发。现在 `lastFireMark` 进 `CARRY`（新写入/报错/失败会推进 seq 自动重开闸门，不会永久静音）；M 的投递分支按 `rounds|targets|sample` 计算 `mark` 记入跨轮保留的 `lastMetaFiredMark`，同一 mark 已投递过不再重发（同一回路有新进展产生新 mark 仍可在后续 turn 说一次）；`lastMetaShadow` 一并跨轮去重。
+- **M 首轮 off-by-one（P1-4）**：`series` 初始化补 `mWriteSeq: s.writeSeq`，并把首次观测到的失败作为**基线**（`mBaselined=true`、`mRounds=0`、记录 `mLastSet` 与 `mWriteSeq`），不再计成「无进展第 1 轮」。修掉「测试前改个无关文件 + 首次失败 + 改 2 轮」就被说成「你已经改到第 3 轮」的问题；只有基线之后真正完成「写入 → 验证仍失败且无进展」的轮数才计数，文案里的轮数与行为轨迹一致。组 33 / 63 夹具补显式基线失败 `m0` 以匹配修正后的语义（组 33 同时钉住文案「第 3 轮」），组 88d 中两次失败的 `mRounds` 期望同步为 1。
+- **P 补丁链跨回路污染（P1-3）**：`repairChain` 增加归属字段 `repairSeriesKey`（随 `CARRY` 跨轮保留）。换到不同 `measureKey` 的失败不再续上一条回路的链，而从新回路第一环起算——交替跑 `npm test` / `tsc` / `lint` / `typecheck` 返回无文件目标的独立断言失败不再串成假补丁链，同一命令下的无路径失败补丁链仍正常累计。`verifiedOk` 只在 `repairSeriesKey` 匹配（或未设置）时清链：顺手跑绿 `eslint` 不再抹掉测试回路正在累计的补丁链。
+- **LSP `measureKey` 目录级塌缩假振荡（P1-2，SIG-7 真正关闭）**：`measureKey` 在无 `command`/`script_path`/`code` 时新增文件级 `path`/`file_path` 回退（相对路径按 `workdir`/`cwd` 解析并归一），不再退到目录集合。同目录下 `a.ts` 恒红与 `b.ts` 恒绿交替诊断不再共用 series 触发 O；同一文件真红绿交替（中间有修改）仍正常报 O。`KNOWN-ISSUES.md` 的 SIG-7 关闭说明已如实订正 0.3.9 只做到目录级。
 
 ### 边界
 

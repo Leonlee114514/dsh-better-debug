@@ -1658,15 +1658,20 @@ check(
   const agent = { session: makeSession() }
   const file = 'C:/work/src/a.js'
   const red = "TypeError: Cannot read properties of undefined (reading 'x')\n    at C:/work/src/a.js:9:3\n[exit code: 1]"
+  // m0 是首次观测的基线失败（不计轮），其后 m1–m3 才是 3 轮「写入 → 失败测量仍失败」。
   // 每一步是一个动作数组；一轮 = 写一步 + 失败测量一步。
   const round = (id) => [
     [(s, c) => edit(file)(s, c)],
     [(s, c) => runFail(id, red)(s, c)]
   ]
-  const steps = [...round('m1'), ...round('m2'), ...round('m3'), []]
+  const steps = [[(s, c) => runFail('m0', red)(s, c)], ...round('m1'), ...round('m2'), ...round('m3'), []]
   const injected = await runTurn(ctx, agent, { turn: 1, steps })
   const metas = injected.filter((entry) => entry.texts.some((t) => t.includes('元观察')))
-  check('M: 同一失败连续 3 轮没进展 → 落元闸门', metas.length === 1, `meta=${metas.length} injections=${injected.length}`)
+  check(
+    'M: 同一失败连续 3 轮没进展 → 落元闸门（且如实说第 3 轮）',
+    metas.length === 1 && metas[0].texts.some((t) => t.includes('你已经改到第 3 轮')),
+    `meta=${metas.length} injections=${injected.length}`
+  )
   check(
     'M: 独立成条，不夹带 A/B/C/F/O/P 的观察句',
     metas.length === 1 &&
@@ -4552,7 +4557,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       [(s, c) => edit(file)(s, c)],
       [(s, c) => runFail(id, red)(s, c)]
     ]
-    const steps = [...round('m1'), ...round('m2'), ...round('m3'), []]
+    // m0 建基线，之后 3 轮写入+失败才是 3 轮无进展（见组 33 注释）。
+    const steps = [[(s, c) => runFail('m0', red)(s, c)], ...round('m1'), ...round('m2'), ...round('m3'), []]
     return await runTurn(ctx, agent, { turn: 1, steps })
   }
   const base = await run({})
@@ -7240,7 +7246,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const seriesAfter = [...s.measureSeries.values()][0]
     check(
       'P0 断链：补丁链中途夹一次 npm ERR!（opaque），P repairChain / lastFailSet 与 M mRounds 均保持原状',
-      before.repairChain === 2 && before.mRounds === 2 &&
+      before.repairChain === 2 && before.mRounds === 1 &&
         s.repairChain === before.repairChain &&
         s.lastFailSet.size === before.lastSize &&
         seriesAfter?.mRounds === before.mRounds,
@@ -7268,6 +7274,167 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       'P0 QUIET：「请分别搜索这几个模块的实现」照常开口，不被「别搜」误静音',
       injected.length > 0,
       `injections=${injected.length}`
+    )
+  }
+}
+
+// ── 89. 外部深评 P1 回归：跨轮重放 / LSP 假振荡 / P 跨回路串链 / M 首轮基线
+{
+  const quietCfg = { repeatEditThreshold: 20, repeatErrorThreshold: 20, noVerifyWrites: 20 }
+
+  // 89a P1-1：B 在 turn 1 触发后，turn 2/3 零新事件不应因 fired 重置而重放。
+  {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '', panel: false, watchWorkspace: false, metaGate: 'off', repeatErrorThreshold: 2, repeatEditThreshold: 20, noVerifyWrites: 20 })
+    const agent = { session: makeSession({ id: 's-p1-b-replay' }) }
+    const red = 'AssertionError: same failure\n    at C:/work/test/a.test.js:3:1\n[exit code: 1]'
+    const inj1 = await runTurn(ctx, agent, {
+      turn: 1,
+      steps: [[runFail('b1', red)], [runFail('b2', red)], []]
+    })
+    const inj2 = await runTurn(ctx, agent, { turn: 2, steps: [[], []] })
+    const inj3 = await runTurn(ctx, agent, { turn: 3, steps: [[], []] })
+    check(
+      'P1 跨轮 B：turn 1 触发 B 后，turn 2/3 无任何新写入/新失败时不重放',
+      has(inj1, '同一个操作重复报错') !== void 0 && inj2.length === 0 && inj3.length === 0,
+      `t1=${injections(inj1)} t2=${injections(inj2)} t3=${injections(inj3)}`
+    )
+  }
+
+  // 89b P1-1：M 在 inject 模式下跨 turn 也不能按同一个 mark 零证据重发。
+  {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '', panel: false, watchWorkspace: false, ...quietCfg, metaGate: 'inject', metaNoProgressRounds: 2 })
+    const agent = { session: makeSession({ id: 's-p1-m-replay' }) }
+    const file = 'C:/work/src/m.js'
+    const red = 'AssertionError: still failing\n    at C:/work/test/m.test.js:3:1\n[exit code: 1]'
+    const inj1 = await runTurn(ctx, agent, {
+      turn: 1,
+      steps: [
+        [runFail('m0', red)],
+        [edit(file)], [runFail('m1', red)],
+        [edit(file)], [runFail('m2', red)],
+        []
+      ]
+    })
+    const inj2 = await runTurn(ctx, agent, { turn: 2, steps: [[], []] })
+    const inj3 = await runTurn(ctx, agent, { turn: 3, steps: [[], []] })
+    const metas = inj1.filter((e) => e.texts.some((t) => t.includes('元观察')))
+    check(
+      'P1 跨轮 M：turn 1 已发过一次 M 后，turn 2/3 零新事件不再发同一局面',
+      metas.length === 1 && inj2.length === 0 && inj3.length === 0,
+      `t1meta=${metas.length} t2=${injections(inj2)} t3=${injections(inj3)}`
+    )
+  }
+
+  // 89c P1-4：首次观测到的失败是基线（0 轮），不是「无进展第 1 轮」；测试前的无关写入也不该垫高轮数。
+  {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '', panel: false, watchWorkspace: false, ...quietCfg, metaGate: 'inject' }) // 默认 metaNoProgressRounds=3
+    const agent = { session: makeSession({ id: 's-p1-m-baseline' }) }
+    const fixFile = 'C:/work/src/fix.js'
+    const red = 'AssertionError: cannot reproduce\n    at C:/work/test/fix.test.js:3:1\n[exit code: 1]'
+    const injected = await runTurn(ctx, agent, {
+      turn: 1,
+      steps: [
+        [edit('C:/work/src/unrelated.js')], // 测试前已有 writeSeq=1 的无关写入
+        [runFail('b0', red)],               // 首次失败（基线）
+        [edit(fixFile)], [runFail('b1', red)], // 针对该失败第 1 轮改→测仍失败
+        [edit(fixFile)], [runFail('b2', red)], // 第 2 轮
+        [],                                  // 第 7 步 pre-step：只改 2 轮，绝不该说「第 3 轮」
+        [edit(fixFile)], [runFail('b3', red)], // 第 3 轮无进展（动作在第 9 步执行）
+        []                                   // 第 10 步 pre-step：b3 结果落盘后才看得见第 3 轮，这里才报
+      ]
+    })
+    const metas = injected.filter((e) => e.texts.some((t) => t.includes('元观察')))
+    const metaEntry = metas[0]
+    const metaText = metaEntry?.texts.join('\n') ?? ''
+    check(
+      'P1 M 首轮基线：首次失败不计轮，改 2 轮不报第 3 轮，真正改满 3 轮才在第 10 步报「第 3 轮」',
+      metas.length === 1 && metaEntry.step === 10 && metaText.includes('你已经改到第 3 轮'),
+      `metaStep=${metaEntry?.step ?? '-'} text=${metaText.slice(0, 60)} allSteps=${injected.map((e) => e.step).join(',')}`
+    )
+  }
+
+  // 89d P1-2 / SIG-7：无命令工具按文件级 path 区分 measureKey。
+  {
+    const kA = measureKey('lsp_diagnostics', { path: 'C:/w/src/a.ts' }, 'C:/w')
+    const kB = measureKey('lsp_diagnostics', { path: 'C:/w/src/b.ts' }, 'C:/w')
+    const kRel = measureKey('lsp_diagnostics', { path: 'src/a.ts' }, 'C:/w')
+    check(
+      'P1 measureKey：lsp_diagnostics 对不同文件给不同 key，同文件相对/绝对路径归一到同一 key',
+      kA !== kB && kA === kRel,
+      `kA=${kA} kB=${kB} kRel=${kRel}`
+    )
+
+    const lspRed = (id, file) => tool(id, 'lsp_diagnostics', { args: { path: file }, text: 'src/a.ts(1,5): error TS2322: Type string is not assignable' })
+    const lspGreen = (id, file) => tool(id, 'lsp_diagnostics', { args: { path: file }, text: 'No diagnostics found' })
+
+    const runO = async (id, crossFile) => {
+      const ctx = makeCtx()
+      apply(ctx, { logFile: '', panel: false, watchWorkspace: false, ...quietCfg, oscillationThreshold: 3, maxInjectsPerTurn: 20 })
+      const agent = { session: makeSession({ id }) }
+      const a = 'C:/work/src/a.ts'
+      const b = 'C:/work/src/b.ts'
+      const steps = []
+      for (let i = 0; i < 4; i += 1) {
+        steps.push([edit(a), lspRed('lsp-r' + i, a)])
+        steps.push([lspGreen('lsp-g' + i, crossFile ? b : a)])
+      }
+      steps.push([])
+      return await runTurn(ctx, agent, { turn: 1, steps })
+    }
+    const cross = await runO('s-p1-lsp-cross', true)
+    check(
+      'P1 LSP 假振荡：a.ts 恒红、b.ts 恒绿交替诊断不得报「同一组验证翻转」',
+      has(cross, '翻转了') === void 0,
+      `signals=${injections(cross)}`
+    )
+    const sameFile = await runO('s-p1-lsp-same', false)
+    check(
+      'P1 LSP 正对照：同一个 a.ts 真红绿交替（中间有修改）仍正常报 O',
+      has(sameFile, '翻转了') !== void 0,
+      `signals=${injections(sameFile)}`
+    )
+  }
+
+  // 89e P1-3：P 补丁链只在本验证回路内累计；跨回路绿只清自己的链，不抹别的回路的链。
+  {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '', panel: false, watchWorkspace: false, ...quietCfg })
+    const agent = { session: makeSession({ id: 's-p1-p-cross' }) }
+    const cmds = ['npm test', 'npx tsc --noEmit', 'npm run lint', 'npm run typecheck']
+    const steps = cmds.map((command, i) => [
+      edit(`C:/work/src/file${i}.js`),
+      runFail('pc' + i, `AssertionError: independent failure variant ${i}\n[exit code: 1]`, { command })
+    ])
+    steps.push([])
+    const injected = await runTurn(ctx, agent, { turn: 1, steps })
+    check(
+      'P1 跨回路 P：4 种不同命令各自失败且无文件目标，不得串成一条补丁链报 P',
+      has(injected, '轮「验证失败') === void 0,
+      `signals=${injections(injected)}`
+    )
+
+    const s = settlerState()
+    const feed = (command, text, ok, writeSeq) => {
+      s.writeSeq = writeSeq
+      return settler(s, {
+        tool: 'bash', args: { command }, ok, exit: ok ? 0 : 1,
+        verifies: true, obtains: true, atStep: writeSeq * 2, text, cwd: 'C:/work'
+      })
+    }
+    feed('npm test', 'AssertionError: variant 1 failed\n[exit code: 1]', false, 1)
+    feed('npm test', 'AssertionError: variant 2 failed\n[exit code: 1]', false, 2)
+    const beforeGreen = s.repairChain
+    feed('npx eslint .', '0 errors, 0 warnings\n[exit code: 0]', true, 3)
+    const afterOtherGreen = s.repairChain
+    feed('npm test', 'Tests: 2 passed\n[exit code: 0]', true, 4)
+    const afterOwnGreen = s.repairChain
+    check(
+      'P1 P 链归属：npm test 链累计到 2 后，eslint 绿不清它，npm test 自己的绿才清',
+      beforeGreen === 2 && afterOtherGreen === 2 && afterOwnGreen === 0,
+      `before=${beforeGreen} afterOther=${afterOtherGreen} afterOwn=${afterOwnGreen}`
     )
   }
 }

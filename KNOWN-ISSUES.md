@@ -4,7 +4,7 @@
 > 这里每一条都经过实测或逐行核对，并带代码位置；写下来是为了让下一轮审查不再把它们当成新发现重捞一遍。
 >
 > - 对应版本：0.5.1（`package.json` 0.5.1）；0.3.9 条目标注「0.4.0 已关闭」，判据层条目标注「0.4.7 已关闭」，单布尔判据条目标注「0.4.8 已关闭」。0.5.0 含：L1 观测加固（L1-5 / L1-8 / L1-12 关闭，L1-4 只补可审计日志、保守丢弃仍在）、F2 指纹续期、F4 可信绿加固、F5 探索性对照，以及 2026-12-23 P0 复审的统计风险集与测量分类修复。0.5.1 含：M 输入换成 per-series 无进展轮数（默认 `shadow` 只观测）、F 目标回落（SIG-2 关闭）、A/C 合成一笔账（`fired.AC`）、PowerShell 方言放宽、L1-4 复核（就地测量本就覆盖，补「非就地测量不得洗白」守卫）；详见 [CHANGELOG 0.5.1](./CHANGELOG.md)。
-> - 用例基线：sim 559/559、trial 15/15、execution 21 个 PASS、watch 71/71、panel 196/196（slow 197/197）、client 16/16（`npm run verify` exit 0，含 posix / linux / slow 变体与探针）
+> - 用例基线：sim 567/567、trial 15/15、execution 21 个 PASS、watch 71/71、panel 196/196（slow 197/197）、client 16/16（`npm run verify` exit 0，含 posix / linux / slow 变体与探针）
 > - 相关文档：`README.md` 的「适用范围与边界」记录的是**设计上接受的边界**，本文件记录的是**实现上尚未修掉的问题**，`CHANGELOG.md` 记录的是**已经修掉的问题**。历次审查的原始文档已不再单独保留（结论并进这两份），需要论证过程时查 git 历史。
 > - **0.4.0 影响面评估**在最前面（第 16 行起）：那一节是「换判据」这次改动单独的一份评估，含 1 条真回归（L1-1，A 信号失效，**0.4.2 已修复**）与 1 条未关闭的 P1（L1-3）。读本文件先读那一节。
 
@@ -258,7 +258,7 @@ L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工�
 | SIG-4 | `run_code` 里手写断言的测量不可见 | P3（刻意） | `lib/index.js:696-703` |
 | SIG-5 | ~~`errorTargetOf` 把 `//` 注释与 URL 当路径~~（0.3.7 已关闭，见下方「已关闭」） | 已关闭 | `lib/index.js:1025` |
 | SIG-6 | ~~裸相对路径不落地~~（0.3.9 已关闭：裸命令的管辖范围改取 `session.header.cwd`） | 已关闭 | `lib/index.js:1074` |
-| SIG-7 | ~~`measureKey` 对无命令参数的测量塌成同一条 series~~（0.3.9 已关闭，见下方「已关闭」） | 已关闭 | `lib/index.js:1155` |
+| SIG-7 | ~~`measureKey` 对无命令参数的测量塌成同一条 series~~（0.3.9 只修到目录级；2026-12-25 补上文件级 `path`/`file_path` 回退真正关闭，见下方） | 已关闭 | `lib/index.js:2360` |
 | SIG-8 | ~~`isMeasurement` 对 `run_code` 仍按整段文本匹配命令名~~（0.3.9 已关闭，见下方「已关闭」） | 已关闭 | `lib/index.js:849` |
 | SIG-9 | 单条超长行（>16 KB）的解析代价 | P2（现实中够不到） | `lib/index.js:1612` |
 | SIG-10 | ~~`normalizeVolatile` 耗时单位表缺裸 `s`，go 的包耗时进指纹~~（0.3.9 已关闭，见 SIG-3 修法第 6 条） | 已关闭 | `lib/index.js:1516` |
@@ -637,6 +637,13 @@ posix/linux 变体里 `errorTargetOf` 不折叠，直接红。这条踩过一次
 
 **修法（约 5 行）**：补一档 `path` / `file_path` 回退，取 `dirOf` 之前的原始值（文件级而不是目录级 ——
 O 判的是同一条回路，同名目录不同文件不是同一条）。
+
+> **关闭订正（2026-12-25）**：0.3.9 标的「已关闭」实际只把 `measureKey` 退到了 `measureDirs` 目录集合，
+> 并没有实现上面要求的文件级 `path` / `file_path` 回退——于是同一目录下
+> `lsp_diagnostics({path:'a.ts'})` 恒红与 `lsp_diagnostics({path:'b.ts'})` 恒绿仍共用 `lsp_diagnostics|c:/dir`
+> 一条 series，O 假振荡原样复现（外部深评 P1-2 实测第 8 步误报）。本轮已真正补上文件级回退：
+> `measureKey` 在无 `command`/`script_path`/`code` 时优先取归一化（相对路径按 `workdir`/`cwd` 解析、折叠大小写与斜杠）的完整文件路径；
+> 组 89d 同时钉住「跨文件恒红恒绿不报 O」与「同一文件真红绿交替仍报 O」。
 
 ### SIG-8 `isMeasurement` 对 `run_code` 仍按整段文本匹配命令名 — P2
 
