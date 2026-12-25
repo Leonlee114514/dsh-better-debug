@@ -8,6 +8,15 @@
 
 ---
 
+## 未发布
+
+### 修复
+
+- **L1 跨轮清零水位落穿时误吞新 turn 首步写入。** 上轮清零早于基线（`lastSettleStep < prevStep`）时，`settledAcrossGap` 为 false 落穿到下面的 `atStep <= lastSettleStep` 判断，那里没带轮次，新 turn 首步 `atStep=0` 被上轮步号吞掉（实测 `watch-gap ... kept=2` 后紧跟 `watch-settled ... at0 suppressed=2`），间隙里的真盲改静默漏计。现在同轮才比 `lastSettleStep`，跨轮一律只由 `settledAcrossGap` 分支裁决；同轮「先写后测」的保守丢弃与 `7c2` 跨轮跳过分支均不变。
+- **同一路径多 `createLogWriter` 实例并发写时共享写队列与字节游标。** 原先队列与 `logBytes` 是实例闭包变量，热重载或多实例共写同一 `logFile` 时各自排队，两个实例的轮转同时读同一份最老归档压进 `.baseline` 并互相 rename 覆盖（Windows 实测 100 行被计成 332 次注入、丢 8 行、报 4 次 `EPERM`）。现按规范化绝对路径在进程内共享写队列与游标（Windows 键统一小写）；`logFile: ''` 不进注册表。跨进程共写同一文件仍需外部避免。
+- **`execution` 日志行载荷保结构截断。** `args` / `text` 全量写盘会让单行膨胀到几十 KB 甚至更大、加速日志轮转。现在只截断落盘副本：`text` 留头尾各 1024 字符（保住末尾 `[exit code: N]` 与失败摘要）并标注省略长度；`args` 字符串值逐个截到 512 字符，整体超 4096 字符时包成 `{"truncated":true,"preview":...}`。**始终输出合法 JSON 字面量**，`parseLine` 的括号/引号遮罩与 `compactLogLine`、`readTrialRecords` 不受影响；参与 `runOk` / `settleMeasure` 的原始数据不截断。
+- **`ExecutionLedger.completed` 审计副本不再驻留完整大字段。** 完成调用在审计 Map 里最多驻留 128 条，每条原先带整段 `args` 与 `result.text`。现在 `finish()` 返回给调用方的对象保持完整，放进 `completed` 的浅拷贝副本将 `args` 字符串值与 `result.text` 截到 512 字符预览，`exitCode` / `ok` / `isError` / `verdict` 原样保留，「完成调用仍可审计」契约不破。
+
 ## 0.5.1 — 2026-12-25 — 判据换血：M 看轨迹、F 取得到目标、A/C 合成一笔账
 
 > 四条改动都换「判据拿什么当输入」，一个阈值都没调。每条保留根因与被排除的那一面。

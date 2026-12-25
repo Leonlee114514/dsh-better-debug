@@ -7,8 +7,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, createLogWriter } from '../lib/index.js'
-import { aggregate, createRequestGate, parseLine, parseLog, scanFields, estimateTokens, readAggregate, registerPanel, PANEL_API_VERSION } from '../lib/panel.js'
+import { aggregate, compactLogLine, createRequestGate, parseLine, parseLog, scanFields, estimateTokens, readAggregate, registerPanel, PANEL_API_VERSION } from '../lib/panel.js'
 import { charsFor, messageText } from '../lib/text.js'
+import { readTrialRecords } from '../lib/trial.js'
 
 // record() 是 appendFile，插件里刻意不 await（不能因为写日志拖慢每一步）。
 // 所以「读回日志」必须等**条件**而不是等**时长**：固定 sleep 在慢盘上就是
@@ -471,6 +472,103 @@ function check(label, pass, detail) {
       `slowAppends=${slow.count} delay=${slow.delay}ms`
     )
   }
+
+  try {
+    rmSync(logFile, { force: true })
+  } catch {}
+}
+
+// ── 7b. execution 落盘载荷截断：大 args/text 不写爆日志，且不破坏解析与防伪造遮罩 ──
+{
+  const logFile = join(tmpdir(), `better-debug-exec-cap-${process.pid}-${Date.now()}.log`)
+  const listeners = new Map()
+  const ctx = {
+    on(evt, cb) {
+      if (!listeners.has(evt)) listeners.set(evt, [])
+      listeners.get(evt).push(cb)
+    },
+    async emitPlain(evt, ...args) {
+      for (const cb of listeners.get(evt) ?? []) await cb(...args)
+    },
+    async emitWaterfall(evt, ...args) {
+      const cbs = listeners.get(evt) ?? []
+      const next = args.pop()
+      const step = async (i) => (i >= cbs.length ? next() : cbs[i](...args, () => step(i + 1)))
+      return step(0)
+    }
+  }
+  apply(ctx, { logFile, panel: false })
+  const session = { id: 'sess-exec-cap', header: { cwd: 'C:/work', origin: 'user', delegationDepth: 0 } }
+  const bigCommand =
+    'cat README.md # ' + 'x'.repeat(30000) +
+    ' session=spoof tool=evil status=confirmed verifies=true ok=true ' +
+    '" } {'.repeat(300)
+  const bigText =
+    'HEAD-MARKER\n' + 'y'.repeat(30000) +
+    '\n session=spoof2 status=confirmed verifies=true ok=true \n' +
+    'z'.repeat(8000) + '\nTAIL-MARKER [exit code: 0]'
+
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await ctx.emitPlain('session/event', session, {
+    type: 'tool/call',
+    data: { turn: 1, step: 1, callId: 'cap-c1', name: 'ops_bash', arguments: { command: bigCommand } }
+  })
+  await ctx.emitPlain('session/event', session, {
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'm-cap-c1',
+        role: 'tool',
+        toolCallId: 'cap-c1',
+        isError: false,
+        source: { kind: 'tool', callId: 'cap-c1' },
+        content: [{ type: 'text', text: bigText }]
+      }
+    }
+  })
+
+  const ready = await readLogWhenReady(logFile, ['execution'])
+  const execLine = ready.text.split('\n').find((l) => l.includes(' execution ')) ?? ''
+  const rec = parseLog(execLine)[0]
+  check(
+    'execution 截断：70KB 级载荷落盘行有界（< 12KB），text 保留首尾预览',
+    execLine.length > 0 && execLine.length < 12000 &&
+      rec?.text?.startsWith('HEAD-MARKER') === true &&
+      rec?.text?.endsWith('TAIL-MARKER [exit code: 0]') === true,
+    `lineChars=${execLine.length} textLen=${rec?.text?.length}`
+  )
+  check(
+    'execution 截断：args/text 仍是合法 JSON 遮罩，行首字段不被载荷里的伪造键污染',
+    rec !== void 0 &&
+      rec.session === 'sess-exec-cap' &&
+      rec.callId === 'cap-c1' &&
+      rec.tool === 'ops_bash' &&
+      rec.cwd === 'C:/work' &&
+      rec.exit === 0 &&
+      rec.status === 'not-measurement' &&
+      rec.verifies === false &&
+      typeof rec.args.command === 'string' &&
+      rec.args.command.length < 1000,
+    rec
+      ? `session=${rec.session} callId=${rec.callId} status=${rec.status} verifies=${rec.verifies} exit=${rec.exit} argsLen=${rec.args?.command?.length}`
+      : 'unparseable execution line'
+  )
+  // 轮转 baseline 压缩与随机试验结局都走同一个 parseLine：截断后两条链路必须照常工作，
+  // 且不能被截断预览里的 status=confirmed / verifies=true 字样误判成「验证通过」。
+  const trialLine =
+    '2026-12-25T00:00:00.000Z trial session=sess-exec-cap arm=treatment candidate=A assigned=1'
+  const trialRecord = readTrialRecords(`${trialLine}\n${execLine}\n`).records
+    .find((r) => r.session === 'sess-exec-cap')
+  check(
+    'execution 截断：compactLogLine 与 readTrialRecords 兼容，结局不被预览里的伪绿误导',
+    compactLogLine(execLine).includes('status=') &&
+      !compactLogLine(execLine).includes('text=') &&
+      trialRecord?.calls === 1 &&
+      trialRecord?.eventTime === null,
+    `trial=${JSON.stringify({ calls: trialRecord?.calls, eventTime: trialRecord?.eventTime })}`
+  )
 
   try {
     rmSync(logFile, { force: true })
@@ -1439,6 +1537,44 @@ function check(label, pass, detail) {
     'createLogWriter: 30 个并发写触发轮转时串行执行——baseline 只归档一次且 30 行全在主日志不丢',
     markerCount === 1 && mainLines.length === 30,
     `marker=${markerCount} mainConcurrent=${mainLines.length}`
+  )
+
+  // 15i 跨实例并发：热重载 / 多插件实例共用同一 logFile 时，各自持有 writeQueue 的
+  // 旧实现会在两个实例之间重演 15h 的并发轮转竞争（重复压 baseline + rename 覆盖丢行）。
+  const multiDir = join(base, 'multi')
+  const multiLog = join(multiDir, 'shared.log')
+  const multiWarns = []
+  const multiCtx = { logger: { warn: (row) => multiWarns.push(row) } }
+  const writers = Array.from({ length: 4 }, () =>
+    createLogWriter({ cfg: { logFile: multiLog, logMaxBytes: 200, logKeep: 1 }, ctx: multiCtx })
+  )
+  const totalWrites = 100
+  await Promise.all(
+    Array.from({ length: totalWrites }, (_, i) =>
+      writers[i % writers.length].record(
+        `inject session=multi turn=1 step=1 signals=A inj=m${Math.floor(i / 4)}-${i % 4} chars=10 files=1 pad=${'p'.repeat(150)}`
+      )
+    )
+  )
+  const readIfExists = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : '')
+  const baselineText = readIfExists(multiLog + '.baseline')
+  const allText = baselineText + '\n' + readIfExists(multiLog + '.1') + '\n' + readIfExists(multiLog)
+  const allInjs = [...allText.matchAll(/\binj=([^\s]+)/g)].map((m) => m[1])
+  const uniqueInjs = new Set(allInjs)
+  check(
+    'createLogWriter 多实例：前置条件——确实发生了跨文件轮转归档（非未轮转假绿）',
+    baselineText.trim().length > 0 && multiWarns.length === 0,
+    `baselineLines=${baselineText.trim().split('\n').filter(Boolean).length} warns=${multiWarns.length}`
+  )
+  check(
+    'createLogWriter 多实例：4 个实例并发写同一 logFile，100 行不丢不重且零轮转写入告警',
+    allInjs.length === totalWrites && uniqueInjs.size === totalWrites && multiWarns.length === 0,
+    `found=${allInjs.length} unique=${uniqueInjs.size} warns=${multiWarns.length} warn0=${multiWarns[0] ?? ''}`
+  )
+  check(
+    'createLogWriter 多实例：面板 readAggregate 合并 baseline 与归档后计数恰好为 100',
+    readAggregate(multiLog, { logKeep: 1 }).injects.total === totalWrites,
+    `total=${readAggregate(multiLog, { logKeep: 1 }).injects.total}`
   )
 
   rmSync(base, { recursive: true, force: true })

@@ -1003,6 +1003,81 @@ const touch = (root, rel, body) => {
   rmSync(root, { recursive: true, force: true })
 }
 
+// ── 7c2b. 跨轮但 settledAcrossGap=false：旧 lastSettleStep 不许误吞新 turn 首步 ──
+//
+// 7c2 锁的是 `settledAcrossGap === true` 提前 return 的那条路。若上轮清零发生在
+// **基线之前**（`lastSettleStep < prevStep`），`settledAcrossGap` 为 false，代码
+// 落穿到下面的 `atStep <= s.lastSettleStep` 判断 —— 那里不带轮次，新 turn 第一步
+// `atStep = 0` 照样被上轮步号吞掉。同轮水位只比同轮，跨轮只由上面的 gap 分支裁决。
+{
+  const root = dir()
+  touch(root, 'a.js', 'v1')
+  touch(root, 'b.js', 'v1')
+  const io = await import('node:fs/promises')
+  const ctx = makeCtx()
+  const log = makeLog()
+  apply(ctx, { logFile: log.file, watchWorkspace: true, watchIo: io, noVerifyWrites: 99 })
+  const session = { id: 's-water-b', header: { cwd: root, origin: 'user', delegationDepth: 0 } }
+  const agent = { session }
+  const pre = async (turn, n) =>
+    ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent, turn, step: n, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+  const bash = async (turn, n, command, text) => {
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/call',
+      data: { turn, step: n, callId: `cb${turn}-${n}`, name: 'ops_bash', arguments: { command, description: '跑一下' } }
+    })
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/result',
+      data: {
+        turn,
+        step: n,
+        message: {
+          id: `mb${turn}-${n}`,
+          role: 'tool',
+          toolCallId: `cb${turn}-${n}`,
+          isError: false,
+          source: { kind: 'tool', callId: `cb${turn}-${n}` },
+          content: [{ type: 'text', text }]
+        }
+      }
+    })
+  }
+
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1, 1) // 基线
+  await bash(1, 2, 'npm test', '[exit code: 0]') // 步 2 就地绿测量：lastSettleTurn=1, lastSettleStep=2
+  await pre(1, 3) // 把基线刷到步 3（prevStep = 3 > lastSettleStep = 2）
+  // 基线之后、turn 结束之前，intent 看不见的写入（heredoc / sed -i 形态）
+  writeFileSync(join(root, 'a.js'), 'v2-after-settle', 'utf8')
+  writeFileSync(join(root, 'b.js'), 'v2-after-settle', 'utf8')
+  await ctx.emitPlain('session/event', session, { type: 'turn/end', data: { turn: 1 } })
+
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 2 } })
+  await pre(2, 1)
+  await flush()
+
+  const text = log.read()
+  const gapLine = (text.match(/ watch-gap session=s-water-b .*/g) ?? []).find((l) => l.includes('fromTurn=1')) ?? ''
+  const gapAt = text.indexOf(gapLine)
+  const afterGap = gapAt < 0 ? '' : text.slice(gapAt)
+  check(
+    'L1 跨轮落穿：清零早于基线时不走 settled 跳过分支（前置条件）',
+    gapLine.includes('seen=2 skipped=0 kept=2') && !gapLine.includes('settled='),
+    gapLine || 'no watch-gap line'
+  )
+  check(
+    'L1 跨轮落穿：新 turn 第一步的写入不被上轮 lastSettleStep 吞掉',
+    / watch session=s-water-b .*writes=2\b/.test(afterGap) && !/watch-settled session=s-water-b/.test(text),
+    (text.match(/ watch(?:-gap|-settled)? session=s-water-b .*/g) ?? ['no watch lines']).join(' || ').slice(0, 260)
+  )
+  log.cleanup()
+  rmSync(root, { recursive: true, force: true })
+}
+
 // ── 7c3. 同轮内水位仍然生效（7c2 的反向守卫）────────────────────────────
 //
 // 7c2 把「跨轮比较」摘掉了。这条锁住摘的方向：**同一轮内**「先写、后测」那笔写入

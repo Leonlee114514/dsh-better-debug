@@ -75,6 +75,22 @@ check('孤儿 result 明确 unknown', orphan.verdict.status === 'unknown' && orp
 ledger.endTurn()
 check('turn 边界清理账本', ledger.size === 0)
 
+const bigLedger = new ExecutionLedger()
+bigLedger.start({ callId: 'big', tool: 'ops_bash', args: { command: 'x'.repeat(5000), timeout: 30 }, measure: false })
+const bigResult = bigLedger.finish('big', { isError: false, exitCode: 0, ok: true, text: 'y'.repeat(5000) })
+const bigAudit = bigLedger.get('big')
+check('大字段：finish 返回给调用方的结果保持完整', bigResult.result.text.length === 5000)
+check(
+  '大字段：completed 审计副本的 args/result.text 截断到预览长度且保留判定字段',
+  bigAudit.result.text.length === 512 &&
+    bigAudit.args.command.length === 512 &&
+    bigAudit.args.timeout === 30 &&
+    bigAudit.result.exitCode === 0 &&
+    bigAudit.result.ok === true &&
+    bigAudit.verdict != null &&
+    bigAudit !== bigResult
+)
+
 if (failures.length > 0) {
   console.error(`${failures.length} execution ledger checks failed`)
   process.exit(1)
