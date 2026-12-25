@@ -98,7 +98,7 @@ A 与 C 是同一个检测器的两个措辞面（**集中** / **铺开**），�
 
 ```bash
 npm run verify        # 语法、死代码、打包契约、全部单测（含 posix/linux/slow）与探针
-npm run test:unit     # sim / trial / execution / watch / panel / client / judge-health
+npm run test:unit     # sim / trial / execution / watch / panel / client / pack-check / judge-health
 node test/trial.mjs   # 可单独运行任一测试文件
 npm run panel-audit   # 面板桶之和与比率的自洽性检查
 ```

@@ -4,7 +4,7 @@
 > 这里每一条都经过实测或逐行核对，并带代码位置；写下来是为了让下一轮审查不再把它们当成新发现重捞一遍。
 >
 > - 对应版本：0.5.1（`package.json` 0.5.1）；0.3.9 条目标注「0.4.0 已关闭」，判据层条目标注「0.4.7 已关闭」，单布尔判据条目标注「0.4.8 已关闭」。0.5.0 含：L1 观测加固（L1-5 / L1-8 / L1-12 关闭，L1-4 只补可审计日志、保守丢弃仍在）、F2 指纹续期、F4 可信绿加固、F5 探索性对照，以及 2026-12-23 P0 复审的统计风险集与测量分类修复。0.5.1 含：M 输入换成 per-series 无进展轮数（默认 `shadow` 只观测）、F 目标回落（SIG-2 关闭）、A/C 合成一笔账（`fired.AC`）、PowerShell 方言放宽、L1-4 复核（就地测量本就覆盖，补「非就地测量不得洗白」守卫）；详见 [CHANGELOG 0.5.1](./CHANGELOG.md)。
-> - 用例基线：sim 567/567、trial 15/15、execution 21 个 PASS、watch 71/71、panel 196/196（slow 197/197）、client 16/16（`npm run verify` exit 0，含 posix / linux / slow 变体与探针）
+> - 用例基线：sim 570/570、trial 15/15、execution 21 个 PASS、watch 71/71、panel 203/203（slow 204/204）、client 16/16、pack-check 3/3（`npm run verify` exit 0，含 posix / linux / slow 变体与探针）
 > - 相关文档：`README.md` 的「适用范围与边界」记录的是**设计上接受的边界**，本文件记录的是**实现上尚未修掉的问题**，`CHANGELOG.md` 记录的是**已经修掉的问题**。历次审查的原始文档已不再单独保留（结论并进这两份），需要论证过程时查 git 历史。
 > - **0.4.0 影响面评估**在最前面（第 16 行起）：那一节是「换判据」这次改动单独的一份评估，含 1 条真回归（L1-1，A 信号失效，**0.4.2 已修复**）与 1 条未关闭的 P1（L1-3）。读本文件先读那一节。
 
@@ -167,6 +167,8 @@ L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工�
 
 `artifacts/` `TestResults/` `.vs/` `.gradle/` `Pods/` `.terraform/` `.nuxt/` `.svelte-kit/` `.pytest_cache/` `.mypy_cache/` `src/generated/` 同样未被排除。
 
+> 状态订正（2026-12-25）：本表是 0.4.0 当时行为的历史记录。第一行 `excludePaths` 整体替换默认名单已在 0.4.7 改为并集（L1-10 已关闭）；第二行 `bin/` `obj/` 未排除即 L1-11，仍未关闭（注意 `bin/cli.js` 可能是真实源码入口，不能不加区分地把整个 `bin` 塞进全局 `SKIP_DIRS`）。
+
 ### 五、成本
 
 | 文件数 | 每步耗时（`watchBudgetMs:800`） |
@@ -228,18 +230,18 @@ L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工�
 
 | ID | 标题 | 级别 | 位置 |
 |---|---|---|---|
-| PANEL-1 | 日志尾部按解码后长度回算字节偏移，非法 UTF-8 会吞掉整条 inject | P2 | `lib/panel.js:661-669` |
+| PANEL-1 | ~~日志尾部按解码后长度回算字节偏移，非法 UTF-8 会吞掉整条 inject~~（已关闭：`absorb` 改字节层切分） | 已关闭 | `lib/panel.js` `absorb()` |
 | PANEL-2 | CSP 含 `script-src 'unsafe-inline'` | P2 | `lib/panel.js:796-804` |
-| PANEL-3 | 500 回显 `error.message`，泄漏绝对路径 | P2 | `lib/panel.js:841` |
+| PANEL-3 | ~~500 回显 `error.message`，泄漏绝对路径~~（已关闭：统一回固定 `{ ok:false, error:'internal' }`） | 已关闭 | `lib/panel.js` `registerPanel` |
 | PANEL-4 | ~~`?raw=1` 写死 `version: 3`~~（0.4.0 已关闭：改用 `PANEL_API_VERSION`，当前 5） | 已关闭 | `lib/panel.js:1715` |
 | PANEL-5 | `logCache` 是模块级单例，只缓存一个日志文件 | P3 | `lib/panel.js:625` |
 | PANEL-6 | `finish()` 每次都全量排序算中位数 | P3 | `lib/panel.js:292-297` |
 | TOOL-1 | `judge-health` 的分母与面板 `instrumented` 不等 | P3 | `scripts/judge-health.mjs:87` |
 | TOOL-2 | `lint` 用整词计数冒充可达性 | P3 | `scripts/lint.mjs:49-70` |
-| TOOL-3 | `pack-check` 对不存在的路径静默跳过 | P2 | `scripts/pack-check.mjs:36` |
+| TOOL-3 | ~~`pack-check` 对不存在的路径静默跳过~~（已关闭：仓库路径形态不存在即非 0 退出，包加载器子路径仍跳过） | 已关闭 | `scripts/pack-check.mjs` |
 | ENG-1 | `engines.dsh` 只有下界没有上界 | P2 | `package.json:55` |
-| ENG-2 | 多会话并发与 `session/disposed` 零覆盖 | P2 | `test/sim.mjs` |
-| ENG-3 | 用例数漂移（0.3.6 已改对，但无脚本校验） | P3 | `README.md:415` 等 |
+| ENG-2 | ~~多会话并发与 `session/disposed` 零覆盖~~（已补：sim 组 90 三条用例） | 已关闭 | `test/sim.mjs` |
+| ENG-3 | 用例数漂移（0.3.6 已改对；无脚本自动校验的机制局限留在正文备查） | 已关闭（无自动校验） | — |
 | L1-1 | ~~同一步内多次改同一文件塌成一次，A 信号在 0.4.1 完全失效~~（0.4.2 已关闭，见下方小节） | 已关闭 | `lib/index.js:3845` |
 | L1-2 | ~~扫描被预算砍断时永不降级，结构性失明复活~~（0.4.6 缺陷 D 已关闭） | 已关闭 | `lib/index.js:4185` |
 | L1-3 | 一条命令批量改文件（prettier / git checkout / rm / mv）全算盲改 | P1 | `lib/index.js:3970` |
@@ -285,34 +287,6 @@ L1 只看「字节变了」，分不清「模型敲的」与「模型跑的工�
 
 ## 一、面板（`lib/panel.js`）
 
-### PANEL-1 日志尾部按解码后长度回算字节偏移，非法 UTF-8 会吞掉整条 inject — P2
-
-`absorb()` 先整段解码，再按字符串长度回算「已消费字节数」：
-
-```js
-const text = buffer.toString('utf8')        // lib/panel.js:661
-const cut = text.lastIndexOf('\n')          // :662
-const head = text.slice(0, cut + 1)         // :668
-logCache.tail = buffer.subarray(Buffer.byteLength(head, 'utf8'))  // :669
-```
-
-非法 UTF-8 序列在 :661 被替换成 U+FFFD（3 字节），而原字节可能是 1–4 字节。于是
-`Buffer.byteLength(head, 'utf8')` 与真实消耗的字节数不等 → 下一次增量的起点漂移，
-**后续整条 inject 记录被跳过**。真机探针在人为插入非法字节的日志上复现 2/3 次。
-
-注意 `lib/panel.js:616-619` 的注释自称「tail 存原始字节，切在多字节字符中间时先解码会造出替换字符」——
-这个判断本身是对的，但 :661 就是先解码了，注释与实现矛盾，读代码的人会被误导。
-
-**修法**：切分放在字节层，不要 decode 再回算。
-
-```js
-const cut = buffer.lastIndexOf(0x0a)          // 找最后一个换行的字节位置
-const head = buffer.subarray(0, cut + 1)
-logCache.tail = buffer.subarray(cut + 1)
-```
-
-**验收**：日志中间插入 `0xC3 0x28`（非法两字节序列），后面跟一条完整 inject 行，断言该行仍被解析出来。
-
 ### PANEL-2 CSP 含 `script-src 'unsafe-inline'` — P2
 
 `lib/panel.js:796-804` 的六项里，`script-src 'unsafe-inline'` 让 CSP 对 XSS 基本失效
@@ -325,14 +299,6 @@ logCache.tail = buffer.subarray(cut + 1)
 需要一个生成步骤。
 
 **验收**：CSP 头里没有 `unsafe-inline`，页面功能与样式不变。
-
-### PANEL-3 500 回显 `error.message` — P2
-
-`lib/panel.js:841` 把异常文本原样写回响应体。`readAggregate` 抛出的错误里带
-`cfg.logFile` 的绝对路径 —— 面板在有些部署下经 relay 暴露，读 `/better-debug/api`
-就能拿到用户名与目录结构。
-
-**修法**：响应只写 `{ ok: false, error: 'internal' }`，细节走 `record()` 进日志。
 
 ### PANEL-4 `?raw=1` 写死 `version: 3` — 已关闭（0.4.0）
 
@@ -377,21 +343,6 @@ logCache.tail = buffer.subarray(cut + 1)
 方向是对的（误报死代码比漏报更贵），代价是「导出但零调用」的符号查不出来。
 **修法**：接 `eslint no-unused-vars`，或加 `// @ts-check` + `tsc --noEmit` —— 一次性把这类问题变成编译错误。
 
-### TOOL-3 `pack-check` 对不存在的路径静默跳过 — P2
-
-`scripts/pack-check.mjs:36`：
-
-```js
-if (!existsSync(join(ROOT, clean))) continue
-```
-
-于是 `package.json` 的 scripts 里把 `test/sim.mjs` 打错成 `test/smi.mjs`，
-发布契约检查照样全绿 —— 而这条检查存在的全部意义就是抓这类错。
-:42 起的四条静态必需项是后来补的补丁，覆盖不到这个面。
-
-**修法**：token 含 `/` 且不以 `-` 开头但文件不存在 → 直接报错并非 0 退出。
-（当前过滤条件已经足够窄，不会把 `node --test` 之类误判。）
-
 ### TOOL-4 `check-panel.mjs` 把「没数据」判成「数据错」 — 已关闭（0.4.8）
 
 旧版对 `read 桶非空` 与 `searched 出现 true` 两条断言不设样本门槛：只要注入过 2 次，
@@ -413,17 +364,6 @@ if (!existsSync(join(ROOT, clean))) continue
 装上不兼容的宿主不会报错，只会**静默不工作** —— 最难排查的一类故障。
 
 **修法**：加 `<0.4.0`（或当前主测版本的下一个次版本），并在 README 里写明主测版本。
-
-### ENG-2 多会话并发与 `session/disposed` 零覆盖 — P2
-
-实测 `grep`：`test/sim.mjs` 里 `disposed` 0 命中、`sessions.size` 0 命中。
-而 `lib/index.js:3064-3069` 的 `state.delete(session)` + `seen.delete(session.id)`
-是唯一释放路径，写错就是内存泄漏或「卸载后还在注入」。
-
-**修法**：两条用例 ——
-
-1. 两个 `sessionId` 交替跑 turn，断言各自的 `blindWrites` / `fired` 互不影响；
-2. 触发 `session/disposed` 后再来一个 step 事件，断言零注入且 `state.size === 0`。
 
 ### ENG-3 用例数文档漂移 — 已关闭（0.3.6）
 
@@ -603,27 +543,18 @@ episode 被拆散、F 的错误族永远堆不到 3 种指纹。
 `c:/work/src/a.js`）—— 大小写折叠是平台语义（`CASE_INSENSITIVE`），写死小写只在 Windows 上过，
 posix/linux 变体里 `errorTargetOf` 不折叠，直接红。这条踩过一次：单跑 `node test/sim.mjs` 370/370 全绿，
 `npm run verify` 里 368/370 两红，就是这两个期望值。
-### SIG-6 裸相对路径不落地，测量管辖范围为空 — P1/P2（形态相关）
+### SIG-6 裸相对路径不落地，测量管辖范围为空 — 已关闭（0.3.9 落地 cwd；盘符根由 `BARE_DRIVE` 精确匹配收口）
 
-`lib/index.js:858` 的 `measureDirs` 对**没有 workdir** 的命令里出现的相对路径刻意不猜：
+**复核关闭（2026-12-25）**：总览早已标 0.3.9 关闭，本段补清两条过时说法。
 
-| 调用 | 结果 | 说明 |
-|---|---|---|
-| `{command:'npm test -- src/a.test.js'}` | `[]` | 无法知道相对哪个目录 |
-| `{command:'npm test -- src/a.test.js', workdir:'C:/w'}` | `['c:/w']` | ✅ 0.3.6 起按 workdir 落地 |
-| `{code:"await tools.bash({command:'npm test -- src/a.test.js', workdir:'C:/w'})"}` | `['c:/w']` | ✅ γ 已覆盖 PTC 形态 |
-| `{command:'npm test -- C:/a.ts'}` | `['c:']` | ⚠️ 盘符根，靠 `BARE_DRIVE` 守卫只做精确匹配 |
+1. 管辖范围：裸命令（无 `workdir`）的候选目录取 `session.header.cwd`（`measureDirs` 把会话 cwd 作为工作区兜底），
+   不再因缺 `workdir` 返回空集去洗全量 `streakEdits`；连 cwd 也没有时 settler 走 `dirs.size === 0` 分支记 `cleared = 0`（只记 `lastMeasure`、不清账），不是整轮清空。
+2. 盘符根 `c:`：`measureDirs({ command: 'npm test -- C:/a.ts' }, 'C:/work')` 实测返回 `['c:', 'c:/work']`，
+   候选里的 `'c:'` **不会**洗白整个 C 盘 —— settler 里有 `BARE_DRIVE` 守卫：任一侧为裸盘符根时只做 `dir === candidate` 精确匹配、跳过 `startsWith` 前缀分支。
+   而直接落在盘符根下的文件（`C:/a.ts`）其 `dirOf` 恰好也是 `'c:'`，精确匹配照样清得掉它自己的账；清不掉的只是子目录里的无关文件（方向安全：少清，不多清）。
+   早先正文提议「把盘符根过滤成空集、走 `dirs.size === 0` 整轮清空」既没必要，前提也不成立（该分支并不整轮清空）。
 
-前两行是**设计取舍**（不猜 = 少清一层，误判方向安全）；第三行已修；第四行是 P0 修过的守卫，
-只在「真的只想清 C 盘根下的文件」时才有用 —— 实际上等价于 `cleared=0`。
-**残余问题只有一个**：命令里给绝对路径（`npm test -- C:/a.ts`）时管辖范围塌成盘符根，
-而 `BARE_DRIVE` 守卫让它精确匹配不到任何具体文件 ⇒ 该测量清不掉任何盲改。
-
-**修法（约 10 行）**：`dirOfMatch` 对「末段不含 `.` 且长度 ≤ 3」（即盘符根）的候选返回空，
-让 `dirs` 为空集而不是 `{'c:'}` —— 空集走 `dirs.size === 0` 分支，整轮清空（语义正确：命令里只有
-一个文件，无法知道改了哪些，按「不确定」处理反而更宽松）。
-
-### SIG-7 `measureKey` 对无命令参数的测量塌成同一条 series — P2
+### SIG-7 `measureKey` 对无命令参数的测量塌成同一条 series — 已关闭（0.3.9 目录级；2026-12-25 文件级回退彻底关闭）
 
 `lib/index.js:937` 的 `measureKey(tool, args)` 依次读 `command` → `script_path` → `code`，都没有就返回
 `工具 + '|'`。实测：`measureKey('ops_write', {})` → `"ops_write|"`、
@@ -645,26 +576,14 @@ O 判的是同一条回路，同名目录不同文件不是同一条）。
 > `measureKey` 在无 `command`/`script_path`/`code` 时优先取归一化（相对路径按 `workdir`/`cwd` 解析、折叠大小写与斜杠）的完整文件路径；
 > 组 89d 同时钉住「跨文件恒红恒绿不报 O」与「同一文件真红绿交替仍报 O」。
 
-### SIG-8 `isMeasurement` 对 `run_code` 仍按整段文本匹配命令名 — P2
+### SIG-8 `isMeasurement` 对 `run_code` 仍按整段文本匹配命令名 — 已关闭
 
-`lib/index.js:696-703` 的 `isMeasurement` 在 `run_code` 分支只看 `cfg.measureCommands.test(code)`
-（`lib/index.js:133-153` 的 17 条交替，含裸 `jest` / `pytest` / `tsc` / `eslint` / `mypy`）。
-注释与字符串里出现工具名同样算测量（0.3.6 实测）：
+**复核关闭（2026-12-25）**：总览标 0.3.9 已关闭，正文此前未同步，留的是 0.3.6 的旧代码形态（当时 `isMeasurement` 在 `run_code` 分支跑 `measureCommands` 正则）。
+现役代码已不靠根源码文本判测量：
 
-| code | 现在 | 应该 |
-|---|---|---|
-| `// 回头用 jest 跑一下这个用例` | 算测量 | 不算 |
-| `const p = 'node_modules/jest/bin/jest.js';` | 算测量 | 不算 |
-| `// TODO: tsc 太慢` | 算测量 | 不算 |
-| `await tools.bash({command:'npm test'})` | 算测量 ✅ | 算 |
-
-> 订正（0.3.6 复核）：本节早期版本还记了「`tools.bash({command:'npm test'})` 反向漏认」。
-> 实测不成立 —— `DEFAULT_MEASURE_COMMANDS` 的 `npm` 交替没有行首锚点，命令包在调用里照样命中。
-> 所以这里**只剩误认一个方向**，代价是 C 被洗白（注释里提到测试就当成测过了）。
-
-**修法（约 10 行）**：复用已有的 `stripCodeTrivia()`（`lib/index.js:807`，0.3.6 新增）
-先抹掉注释与字符串，再在剩余文本上匹配。`stripCodeTrivia` 是为 PTC 写入识别写的，函数已经在了；
-写入侧已用它消掉同类误报（见 CHANGELOG「PTC 写入识别把源码文本当写入」），测量侧还没接。
+- `isMeasurement('run_code', { code: '// 回头用 jest 跑一下' })` 实测为 `false`（注释、字符串里的工具名不算）。
+- `measureVerdict('run_code', …)` 直接返回 `rule: 'ptc-root'`（`obtains/verifies/measure` 全 `false`）：根 `run_code` 本身不充当一次测量，真正的测量归属到 PTC 子派发，由 `tool/ptc-dispatch` 携带的真实工具名与参数（如子 `bash` 的 `command`）走正常测量判据。
+- 因此不需要再对根 `code` 字符串接 `stripCodeTrivia()` 匹配命令名。
 
 ### SIG-9 单条超长行（>16 KB）的解析代价 — P2（现实中够不到）
 
@@ -728,16 +647,15 @@ A 是**唯一开口早、留得住动作空间**的信号：注入 25 条、强�
 
 ## 五、待验证的阈值调整
 
-三条都在 SIG-1 的结论之下 —— **先搬 session 级，再谈数值**。现在调只会把缺陷换个症状。
+这三条是**阈值实验提案**，不是已确认的缺陷。前置条件 SIG-1（跨 turn 搬慢变量）早在 0.3.9 已落地
+（`CARRY` 已携带 `measureSeries` / `errorFamilies` / `repairChain` 等），早先正文写的「前置条件是 SIG-1 落地」已过时。
+下表「建议值」来自 SIG-1 修复前的模拟背景，尚未按现役判据（含 0.5.1 的 A/C 合一与 M 轨迹口径）重新做回放验证，未排期、不要直接改默认值。
 
-| ID | 键 | 现值 | 建议 | 位置 |
-|---|---|---|---|---|
-| TUNE-1 | `oscillationThreshold` | 3 | 2（clamp 下限） | `lib/index.js:276` |
-| TUNE-2 | `patchChainThreshold` | 3 | 2 | `lib/index.js:278` |
-| TUNE-3 | `repeatFamilyThreshold` | 4 | 3 | `lib/index.js:273` |
-
-模拟已证明：**在 turn 级记账下，把 O/P 压到 clamp 下限仍然命中 0–1 次**（见 SIG-1 的表）。
-所以这三条的前置条件是 SIG-1 落地。
+| ID | 键 | 现值 | 旧模拟建议（待按现役口径复验） |
+|---|---|---|---|
+| TUNE-1 | `oscillationThreshold` | 以 `DEFAULTS` 为准 | 2（clamp 下限） |
+| TUNE-2 | `patchChainThreshold` | 以 `DEFAULTS` 为准 | 2 |
+| TUNE-3 | `repeatFamilyThreshold` | 以 `DEFAULTS` 为准 | 3 |
 
 ---
 
@@ -1027,14 +945,12 @@ inject 的 `inj` 被复用时，`reported` 加该 id 的出现次数，分类桶
 分支写 `cite` 行；`lib/panel.js` 按唯一 inj 去重、输出 `citation{judged,quoted,rate,hits,grams,ratio}`；
 `web/index.html` 新增卡与列（三态：`是`/`否`/`—`）。测试：sim 第 84 组 4 条、panel 第 17 组 5 条。
 
-### PA-10 `turn/end` 丢弃未反应的注入（**仍未修**，P3）
+### PA-10 `turn/end` 丢弃未反应的注入 — 已关闭（复核不成立 / 设计使然）
 
-`lib/index.js` 的 `turn/end` 分支直接 `state.delete(session)`，`s.pendings` 里 `firstSeen === false`
-的观测被静默丢弃、不留记录。于是「注入后模型一个工具都没调」这种情形数不出来，面板的 `silent`
-只能靠 `injectCount - reported` 倒算，跨 turn 边界时不成立（本批 72 条恰好全部有 outcome，是运气）。
+**复核订正（2026-12-25）**：正文两处关键前提已过时或不成立。
 
-补法：在 `turn/end` 里遍历 `s.pendings`，对 `firstSeen === false` 的写
-`silent session=… turn=… inj=… after=… atStep=…`，面板再把它算进 `first.silent`。
+1. `turn/end` 早已不再 `state.delete(session)`，而是 `state.set(session, fresh(void 0, s))`（SIG-1 修复后保留 `CARRY` 慢变量）。`pendings` **刻意不进 `CARRY`**：源码注释写明跨 turn 的注入不该在新 turn 里继续认领自述或动作，留着比只会错配。
+2. 「模型一个动作都没做」的注入不落 `outcome` 行，面板 `first.silent` 本来就定义为 `injectCount - reportedNow`（`lib/panel.js` 聚合处）——这类未反应的注入**正好被这个差值算进 silent**，并没有从指标里消失。原补法在 `turn/end` 再写一批 `silent` 行，若不重写面板差值公式反而会把未反应数成两倍。
 
 ---
 

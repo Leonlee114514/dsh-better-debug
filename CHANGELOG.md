@@ -20,6 +20,10 @@
 - **A/C 合一：一个检测器、一个槽、两种措辞。** A 与 C 说的本来就是同一件事（「自上次测量以来改了 N 处、中间没有验证」），拆成两个信号带来两套阈值、两套重置、两个额度：同一批改动能被两种话术各说一遍，而仲裁里的 `same-scene` 让位让 C 在 A/B 命中后彻底说不出话。真机回放：同一个 turn 内先后各说一遍 **6/9** 个 turn，同一条消息里同时出现 0 次。现在只有 `fired.AC` 一个槽：集中（单路径 ≥ `repeatEditThreshold`）优先，否则铺开（`blindWrites ≥ noVerifyWrites` 且摊在 ≥2 个文件，或出现过 PTC 写入 —— PTC 的写入身份不是真实路径，不算它就是让整条通道失明）；重新武装只有一条规则（`verifiedOk && settled`），搜索同级；`same-scene` 让位删除。
 - **观测层：PowerShell 方言不再被当成遮蔽。** 管道后段全是纯输出整形 cmdlet（`Select-Object` / `Format-Table` / `Out-String` / `Tee-Object` …）时 `$LASTEXITCODE` 仍由上游原生命令决定，不再一律判 `masked-exit`；`; "exit=$LASTEXITCODE"` / `; Write-Output $LASTEXITCODE` / `; exit $LASTEXITCODE` 这类回声放行。`; echo done`、`|| true`、`| cat` 与 bash 侧全部保持严格降级。`*> $null` / `*>> log` 先剥重定向再判，不再留下裸 `*` 被读成「只跑指定文件」。
 - **`settled` 补上 `checked`。** `obtains` 的成功（`eslint --fix`、`prettier --write`、只打印的探针）既不清账也不解武装：它改了文件，没有回答「改动对不对」。
+- **面板文案与信息层级精简（`web/index.html`）。** 去掉全部区块教学段落（`p.hint`）、副标题、重复标签与条目标签里的 `· 实验性`；口径解释收进 info 图标 tooltip（悬停与键盘 `:focus-visible` 均可展开，按钮带 `type="button"` 与 `aria-label`），运行参数与日志行型映射收进默认折叠的原生 `<details>`。常态失明 / 观测降级横幅、历史故障与测试会话残留提示、重置确认与后果说明保持可见；修正引用率卡「命中」与「引用率」两个百分比并排造成的歧义；README 顶部与仓库整页配图（`docs/screenshot-overview.png` / `docs/screenshot-panel.png`）同步更新为新界面。
+- **面板增量缓存按字节切分（PANEL-1）。** `absorb()` 旧版先 `toString('utf8')` 再按 `Buffer.byteLength(head)` 回算 `tail` 偏移：遇到 `0xC3 0x28` 这类非法 UTF-8 字节（解码成 3 字节 U+FFFD）偏移比真实位置大，吃掉 `tail` 里下一条半行日志的开头几个字节，补齐后整条 `inject` 漏统计（实测复现 2 条只计 1 条）。改为 `buffer.lastIndexOf(0x0a)` 在字节层切分，`parseLog` 直接吃 Buffer。
+- **面板 500 不外泄内部错误原文（PANEL-3）。** 外层 catch 与 `POST /better-debug/reset` 写日志失败原先把 `error.message` 写回响应体（文件系统错误原文含日志文件绝对路径），统一改为固定 `{ ok: false, error: 'internal' }`。
+- **`pack-check` 不再静默跳过不存在的脚本路径（TOOL-3）。** 对仓库路径形态的 token（以 `./` / `../` 开头或带 `.mjs` / `.cjs` / `.js` / `.json` 扩展名且含 `/`）要求文件真实存在，打错成 `test/smi.mjs` 直接非 0 退出；包加载器子路径（如 `ts-node/register`）维持跳过不误伤。
 
 ### 变更
 
@@ -31,6 +35,8 @@
 - sim 550/550：新增组 86（SIG-2 目标回落，含「不带任何目标不得塌进同一族」反例）、组 33/63/69/84c 按轨迹语义重写、16 条 A/C 双账本断言改成单账本（含仲裁矩阵：C 不再让 A/B，P 压 F 压 B 不变）。
 - 外部深评 P0 补丁后：sim 559/559（组 88 新增 9 条 P0 回归）、panel 196/196（15h 并发写轮转回归，slow 197/197）。
 - 外部深评 P1 补丁后：sim 567/567（组 89 新增 8 条 P1 回归，含 7 条先红后绿用例 + 1 条同文件 LSP 真振荡正对照）。
+- KNOWN-ISSUES 收尾批次后：sim 570/570（组 90 新增 ENG-2 多会话隔离与 `session/disposed` 释放 3 条）、panel 199/199（slow 200/200，PANEL-1 / PANEL-3 共 3 条先红后绿用例）、新增 `test/pack-check.mjs` 3/3（接入 `test:unit` 与 `check`）。同步清理 `KNOWN-ISSUES.md` 里 SIG-6 / SIG-8 / PA-10 / TUNE / L1-10 的过时正文与状态。
+- 面板精简后：panel 203/203（slow 204/204，新增第 23 节校验无冗余说明段、info 按钮无障碍属性与重置/告警语义）。
 - `npm run verify` exit 0（check / lint / pack-check / sim / trial / execution / watch / panel / client / posix / linux / slow / probe）。
 
 ### 外部深评 P0 修复（2026-12-25 追加）

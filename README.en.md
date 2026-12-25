@@ -98,7 +98,7 @@ Calibrated for coding/debugging; task type is not classified, and tasks without 
 
 ```bash
 npm run verify        # syntax, dead-code, pack contract, all tests, and probes
-npm run test:unit     # sim / trial / execution / watch / panel / client / judge-health
+npm run test:unit     # sim / trial / execution / watch / panel / client / pack-check / judge-health
 node test/trial.mjs   # run any test file directly
 npm run panel-audit   # verify dashboard bucket sums and ratios
 ```
