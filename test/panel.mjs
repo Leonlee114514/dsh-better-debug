@@ -1260,6 +1260,91 @@ function check(label, pass, detail) {
   )
 }
 
+// ── 14c. 面板 500 响应不外泄内部 error.message（PANEL-3）
+{
+  const makeFakeServer = () => {
+    const routes = []
+    return {
+      routes,
+      ctx: {
+        webServer: {
+          prefixes: new Map(),
+          register(route) {
+            routes.push(route)
+            return () => {}
+          }
+        },
+        effect(run) {
+          run()
+        }
+      }
+    }
+  }
+  const callRoute = async (route, { url, method = 'GET' }) => {
+    const out = { status: 0, body: '' }
+    const res = {
+      writeHead(status) {
+        out.status = status
+      },
+      end(body) {
+        out.body = String(body ?? '')
+      }
+    }
+    const req = {
+      url,
+      method,
+      headers: {},
+      async *[Symbol.asyncIterator]() {}
+    }
+    await route.handler(req, res)
+    return out
+  }
+
+  // 外层 catch：getConfig 自身抛错时，响应体不能带内部错误原文与路径。
+  {
+    const { ctx, routes } = makeFakeServer()
+    registerPanel(ctx, () => {
+      throw new Error('boom while opening C:/secret-dir/private.log')
+    })
+    const res = await callRoute(routes[0], { url: '/better-debug/api' })
+    let body
+    try {
+      body = JSON.parse(res.body)
+    } catch {
+      body = null
+    }
+    check(
+      '面板 500：外层异常回固定 JSON，不回显 error.message 里的绝对路径',
+      res.status === 500 &&
+        body !== null &&
+        body.ok === false &&
+        !res.body.includes('secret-dir') &&
+        !res.body.includes('boom while opening'),
+      'status=' + res.status + ' body=' + res.body.slice(0, 160)
+    )
+  }
+
+  // reset 分支 catch：父目录不存在时 appendFile 必抛 ENOENT，Windows 与 POSIX 的 message 都含完整路径。
+  {
+    const dir = join(tmpdir(), 'better-debug-reset-missing-' + process.pid + '-' + Date.now())
+    const logFile = join(dir, 'no-such-subdir', 'panel.log')
+    const { ctx, routes } = makeFakeServer()
+    registerPanel(ctx, () => ({ logFile }))
+    const res = await callRoute(routes[0], { url: '/better-debug/reset', method: 'POST' })
+    let body
+    try {
+      body = JSON.parse(res.body)
+    } catch {
+      body = null
+    }
+    check(
+      '面板 500：reset 写日志失败回固定 JSON，不回显目标文件路径',
+      res.status === 500 && body !== null && body.ok === false && !res.body.includes('no-such-subdir') && !res.body.includes(logFile),
+      'status=' + res.status + ' body=' + res.body.slice(0, 200)
+    )
+  }
+}
+
 // ── 15. createLogWriter：轮转、最老一份被丢弃、目录只 mkdir 一次（P1-10 / A12）
 {
   const base = join(tmpdir(), 'better-debug-writer-' + process.pid + '-' + Date.now())
@@ -1493,6 +1578,45 @@ function check(label, pass, detail) {
   )
 
   rmSync(dir, { recursive: true, force: true })
+}
+// ── 16c. 非法 UTF-8 字节不得让 tail 回算偏移漂移（PANEL-1）
+//
+// 旧实现把 buffer 先 toString('utf8') 再按字符找 '\n'，回算 tail 时用
+// Buffer.byteLength(head)。0xC3 这类非法字节解码成 3 字节的 U+FFFD 后，
+// byteLength(head) 比真实字节位置大，tail 开头（下一条未写完日志的前几个字节）
+// 就被吃掉，补全后整条 inject 解析不出来。
+{
+  const dir = join(tmpdir(), 'better-debug-utf8-' + process.pid + '-' + Date.now())
+  mkdirSync(dir, { recursive: true })
+  try {
+    const at = '2026-11-07T02:00:00.000Z '
+    const injectLine = (inj) =>
+      at + 'inject session=s1 turn=1 step=1 signals=C chars=10 files=1 worstEdits=0 worstStreak=0 worstErrors=0 searched=false measured=no inj=' + inj + '\n'
+    const logFile = join(dir, 'bad-bytes.log')
+    const badLine = Buffer.concat([
+      Buffer.from(at + 'arm session=s1 turn=1 step=1 writes=1 note=', 'utf8'),
+      Buffer.from([0xc3, 0x28]),
+      Buffer.from('\n', 'utf8')
+    ])
+    const second = Buffer.from(injectLine('u2'), 'utf8')
+    const headLen = 30
+    writeFileSync(
+      logFile,
+      Buffer.concat([badLine, Buffer.from(injectLine('u1'), 'utf8'), second.subarray(0, headLen)])
+    )
+    const before = readAggregate(logFile, {})
+    appendFileSync(logFile, second.subarray(headLen))
+    const after = readAggregate(logFile, {})
+    check(
+      'readAggregate: 坏字节行之后的半行缓存不丢开头字节，补齐后完整解析出第二条 inject',
+      before.injects.total === 1 &&
+        after.injects.total === 2 &&
+        after.recent.at(-1)?.inj === 'u2',
+      `before=${before.injects.total} after=${after.injects.total} last=${after.recent.at(-1)?.inj}`
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
 // ── 16b. 计数不随日志轮转丢失（0.4.10 · 只有用户点重置才清零）
 //
@@ -2276,9 +2400,9 @@ function check(label, pass, detail) {
       ' first=' + small.get('first').className
   )
   check(
-    '页面分档：样本不足时文案明说「比例还不稳定」',
-    /比例还不稳定/.test(small.get('cite-note').textContent) &&
-      /比例还不稳定/.test(small.get('first-note').textContent),
+    '页面分档：样本不足时文案明说「样本不足」',
+    /样本不足/.test(small.get('cite-note').textContent) &&
+      /样本不足/.test(small.get('first-note').textContent),
     'cite=' + small.get('cite-note').textContent.slice(-40)
   )
 
@@ -2308,8 +2432,8 @@ function check(label, pass, detail) {
   }))
   const note = blind.get('suppressed-note').textContent
   check(
-    '页面可见性：报出「148 步里 17 步扫到结果」而不是只说 17 步（真机 131/148 现场）',
-    /148 步里有 17 步扫到结果/.test(note) && /131 步（89%）/.test(note),
+    '页面可见性：常态失明横幅同时给出尝试步数与扫到步数（真机 131/148 现场）',
+    /常态失明/.test(note) && /148 步中仅 17 步扫到结果/.test(note) && /131 步（89%）/.test(note),
     note.slice(0, 200)
   )
   check(
@@ -2328,10 +2452,49 @@ function check(label, pass, detail) {
     }
   }))
   const minorNote = minor.get('suppressed-note').textContent
+  const minorTip = minor.get('watch-pill').title || ''
   check(
-    '页面可见性：砍断占少数时说偶发抖动（不把 2/42 说成常态失明）',
-    /属于偶发抖动/.test(minorNote) && !/常态失明/.test(minorNote),
-    minorNote.slice(0, 220)
+    '页面可见性：砍断占少数时不弹横幅，在状态徽标 tooltip 里说明偶发抖动（不把 2/42 说成常态失明）',
+    minor.get('suppressed-note').hidden === true &&
+      minorNote.length === 0 &&
+      /属于偶发抖动/.test(minorTip) && !/常态失明/.test(minorTip),
+    'bannerHidden=' + minor.get('suppressed-note').hidden + ' tip=' + minorTip.slice(-60)
+  )
+}
+
+// ── 23. 界面精简与可访问性：不靠段落说明文，细节进 info tooltip，关键操作保留后果提示
+{
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
+  const bodyHtml = html.slice(html.indexOf('<body>'), html.indexOf('<script>', html.indexOf('<body>')))
+
+  check(
+    '面板精简：正文不再有 hint 教学段落或 sub 副标题说明段',
+    !bodyHtml.includes('class="hint"') && !bodyHtml.includes('class="sub"') && !bodyHtml.includes('· 实验性'),
+    'hint=' + bodyHtml.includes('class="hint"') + ' sub=' + bodyHtml.includes('class="sub"')
+  )
+
+  const infoBtns = bodyHtml.match(/<button[^>]*class="info[^"]*"[^>]*>[\s\S]*?<\/button>/g) || []
+  const allAccessible = infoBtns.length >= 12 && infoBtns.every((tag) =>
+    tag.includes('type="button"') && /aria-label="[^"]{6,}"/.test(tag) && /data-tip="[^"]{6,}"/.test(tag)
+  )
+  check(
+    '面板可访问性：info 图标均为 type=button 且同时带 aria-label 与 data-tip',
+    allAccessible,
+    `count=${infoBtns.length} ok=${allAccessible}`
+  )
+
+  check(
+    '面板危险操作：重置按钮有明确标签、type=button、后果提示与二次确认',
+    /<button id="reset" type="button"[^>]*title="[^"]*计数归零[^"]*"[^>]*>重置计数<\/button>/.test(bodyHtml) &&
+      html.includes("window.confirm('把面板上的计数归零？"),
+    'reset-label-ok'
+  )
+
+  check(
+    '面板告警可访问性：错误与状态提示带 role=alert / role=status 且默认 hidden',
+    /<div id="error" class="err" role="alert" hidden>/.test(bodyHtml) &&
+      /<div id="suppressed-note" class="warn-bar" role="status" hidden>/.test(bodyHtml),
+    'alerts-roles-ok'
   )
 }
 

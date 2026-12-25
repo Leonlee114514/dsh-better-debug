@@ -84,15 +84,8 @@
 })()
 </script>
 <style>
-  /* 亮/暗两套调色板都写在面板自己的文档里。
-   *
-   * 面板跑在 iframe 里，而宿主那套 --dsw-* 变量定义在宿主文档的 body 上：
-   * CSS 自定义属性不跨文档边界继承，所以在这里引用宿主的变量恒为空值。
-   * 更早的版本还写错了名字（--dsw-alias-text-primary、--dsw-alias-bg-elevated、
-   * --dsw-alias-border-subtle 在宿主里都不存在，宿主的叫 label-*、bg-layer-*、
-   * border-l*），于是每条都落回硬编码的深色回退值 —— 亮色模式下整块面板还是黑的。
-   * 现在改成自带两套，由 <html data-bd-scheme="light|dark"> 选。
-   * 属性由 head 里的小脚本设置：先问宿主（同源可读），读不到才退回系统设置。 */
+  /* 亮/暗两套调色板都写在面板自己的文档里（iframe 里继承不到宿主的自定义属性）。
+     样式规则区只引用变量，不写裸颜色字面量。 */
   :root {
     color-scheme: light;
     --bg: #ffffff;
@@ -191,40 +184,103 @@
     --err-fg: #ffd0d0;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
   body {
-    font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
       "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    padding: 20px 22px 40px;
+    padding: 18px 22px 36px;
   }
-  h1 { font-size: 19px; font-weight: 650; margin: 0 0 4px; letter-spacing: .2px; }
-  .sub { color: var(--fg-dim); font-size: 12px; margin: 0 0 18px; }
-  .sub code { font-family: var(--mono); font-size: 11px; color: var(--fg-faint); }
+  .mono { font-family: var(--mono); }
 
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
-  .card {
-    background: var(--card); border: 1px solid var(--card-border); border-radius: 10px;
-    padding: 16px 18px 14px; min-height: 122px; display: flex; flex-direction: column;
+  /* 顶栏：标题 + 日志路径在左，观测状态与重置操作在右。 */
+  .top {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; flex-wrap: wrap; margin-bottom: 14px;
   }
-  .card .k { color: var(--fg-dim); font-size: 12px; margin-bottom: 10px; }
-  .card .v { font-size: 30px; font-weight: 650; line-height: 1.1; letter-spacing: -.5px; }
+  h1 { font-size: 18px; font-weight: 700; margin: 0; letter-spacing: -.2px; }
+  .log-path {
+    color: var(--fg-faint); font-size: 11.5px; margin-top: 3px;
+    max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .top-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .btn {
+    font: inherit; font-size: 12px; font-weight: 500; padding: 5px 13px;
+    color: var(--fg); background: var(--card);
+    border: 1px solid var(--card-border); border-radius: 6px; cursor: pointer;
+  }
+  .btn:hover { border-color: var(--fg-faint); }
+  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .btn:disabled { color: var(--fg-faint); cursor: default; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; padding: 4px 10px; border-radius: 999px;
+    background: var(--tag-plain-bg); color: var(--fg-dim); cursor: default;
+  }
+  .pill::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .pill.ok { background: var(--tag-ok-bg); color: var(--tag-ok-fg); }
+  .pill.warn { background: var(--tag-warn-bg); color: var(--tag-warn-fg); }
+  .pill.bad { background: var(--tag-bad-bg); color: var(--tag-bad-fg); }
+  .reset-chip { font-size: 11.5px; color: var(--fg-faint); font-family: var(--mono); }
+
+  /* info 图标 + CSS tooltip：hover 与键盘 :focus-visible 展开，无脚本、无外部资源。
+     卡片内 tooltip 锚定卡片自身左右内边距，宽度不超出卡片；折叠详情内的同理。
+     关闭时 display:none，避免透明绝对定位块撑出页面横向滚动条。 */
+  .info {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 16px; height: 16px; padding: 0; flex: 0 0 auto;
+    border: 1px solid var(--card-border); border-radius: 50%;
+    background: transparent; color: var(--fg-faint); cursor: help;
+  }
+  .info > span { font: italic 600 10px/1 Georgia, serif; pointer-events: none; }
+  .info:hover, .info:focus-visible { color: var(--accent); border-color: var(--accent); outline: none; }
+  .info::after {
+    content: attr(data-tip); position: absolute; z-index: 50; display: none;
+    top: 38px; left: 14px; right: 14px;
+    padding: 8px 10px; border: 1px solid var(--card-border); border-radius: 8px;
+    background: var(--card); color: var(--fg);
+    font: 12px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    font-weight: 400; text-align: left; white-space: normal; letter-spacing: 0;
+    box-shadow: 0 6px 20px var(--track);
+  }
+  .sec-head .info::after {
+    top: calc(100% + 6px); left: 0; right: auto;
+    width: max-content; max-width: min(360px, calc(100vw - 32px));
+  }
+  .info:hover::after, .info:focus-visible::after { display: block; }
+
+  /* 告警条：只放当前真实异常或数据口径风险，正常时整条不渲染。 */
+  .err {
+    border: 1px solid var(--err-border); background: var(--err-bg);
+    color: var(--err-fg); padding: 9px 12px; border-radius: 8px; font-size: 12.5px; margin-bottom: 10px;
+  }
+  .warn-bar {
+    border: 1px solid var(--card-border); background: var(--tag-warn-bg);
+    color: var(--tag-warn-fg); padding: 9px 12px; border-radius: 8px; font-size: 12.5px; margin-bottom: 10px;
+  }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .card {
+    position: relative;
+    background: var(--card); border: 1px solid var(--card-border); border-radius: 10px;
+    padding: 14px 16px; min-height: 108px; display: flex; flex-direction: column;
+  }
+  .card .k { display: flex; align-items: center; gap: 6px; color: var(--fg-dim); font-size: 12px; margin-bottom: 10px; }
+  .card .v { font-size: 30px; font-weight: 700; line-height: 1.1; letter-spacing: -.5px; }
   .card .v.good { color: var(--good); }
   .card .v.accent { color: var(--accent); }
   .card .v.muted { color: var(--fg-faint); }
   .card .v.warn { color: var(--warn); }
   .card .v.bad { color: var(--bad); }
-  .card .v small { font-size: 15px; font-weight: 500; color: var(--fg-dim); margin-left: 3px; }
-  .card .n { color: var(--fg-faint); font-size: 11.5px; margin-top: auto; padding-top: 10px; line-height: 1.5; }
+  .card .n { color: var(--fg-faint); font-size: 11.5px; margin-top: auto; padding-top: 10px; line-height: 1.45; }
 
   .section { margin-top: 26px; }
-  .section > h2 {
-    font-size: 13px; font-weight: 600; color: var(--fg-dim);
-    margin: 0 0 4px; letter-spacing: .3px;
-  }
-  .section > .hint { color: var(--fg-faint); font-size: 11.5px; margin: 0 0 10px; }
+  .sec-head { position: relative; display: flex; align-items: center; gap: 7px; margin-bottom: 11px; }
+  .sec-head h2 { font-size: 14px; font-weight: 650; color: var(--fg); margin: 0; }
+  .sec-meta { margin-left: auto; color: var(--fg-faint); font-family: var(--mono); font-size: 11.5px; }
 
-  .bars { display: flex; flex-direction: column; gap: 7px; }
-  .bar { display: grid; grid-template-columns: 172px 1fr 64px; align-items: center; gap: 10px; }
+  .bars { display: flex; flex-direction: column; gap: 8px; }
+  .bar { display: grid; grid-template-columns: 132px 1fr 52px; align-items: center; gap: 12px; }
   .bar .lab { font-size: 12px; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .bar .track { height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; }
   .bar .fill { height: 100%; border-radius: 4px; background: var(--accent); transition: width .25s ease; }
@@ -236,15 +292,20 @@
   .bar .fill.f { background: var(--fill-f); }
   .bar .fill.g { background: var(--fill-g); }
   .bar .fill.h { background: var(--fill-h); }
-  .bar .num { font-family: var(--mono); font-size: 11px; color: var(--fg-dim); text-align: right; }
+  .bar .num { font-family: var(--mono); font-size: 11.5px; color: var(--fg); text-align: right; }
+  @media (max-width: 560px) {
+    body { padding: 14px 14px 28px; }
+    .bar { grid-template-columns: 96px 1fr 42px; gap: 8px; }
+  }
 
+  .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--card-border); }
-  th { color: var(--fg-faint); font-weight: 500; font-size: 11.5px; }
+  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--card-border); white-space: nowrap; }
+  th { color: var(--fg-dim); font-weight: 600; font-size: 11.5px; }
   td { color: var(--fg-dim); }
   td.mono, th.mono { font-family: var(--mono); font-size: 11px; }
   tr:last-child td { border-bottom: 0; }
-  .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-family: var(--mono); font-size: 10.5px; }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-family: var(--mono); font-size: 10.5px; margin-right: 3px; }
   .tag.A { background: var(--tag-a-bg); color: var(--tag-a-fg); }
   .tag.B { background: var(--tag-b-bg); color: var(--tag-b-fg); }
   .tag.C { background: var(--tag-c-bg); color: var(--tag-c-fg); }
@@ -259,140 +320,148 @@
   .tag.method { background: var(--tag-purple-bg); color: var(--tag-purple-fg); }
   .tag.other { background: var(--tag-plain-bg); color: var(--fg-dim); }
 
-  .foot { margin-top: 22px; color: var(--fg-faint); font-size: 11.5px; line-height: 1.65; }
-  .foot p { margin: 0 0 6px; }
-  .foot b { color: var(--fg-dim); font-weight: 600; }
-  .foot code { font-family: var(--mono); font-size: 11px; }
-  .empty { color: var(--fg-faint); font-size: 12px; padding: 14px 2px; }
+  .empty { color: var(--fg-faint); font-size: 12px; padding: 10px 2px; }
 
-  /* 自述样本：每条一行「信号 + 判定 + 原话」。原话是用户可控文本（模型的输出），
-     只能走 textContent，绝不能拼进 innerHTML —— 面板是内联脚本，一旦拼 HTML
-     就等于让模型输出在同源页面上执行。 */
+  /* 自述样本：原话只走 textContent，绝不拼 innerHTML。 */
   .samples { display: flex; flex-direction: column; gap: 8px; }
   .sample {
     border: 1px solid var(--card-border); border-radius: 8px;
-    background: var(--card); padding: 9px 11px; font-size: 12px; line-height: 1.55;
+    background: var(--card); padding: 9px 12px; font-size: 12px; line-height: 1.55;
   }
-  .sample .head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
-  .sample .note { color: var(--fg-dim); white-space: pre-wrap; word-break: break-word; }
-  .sample .note.blank { color: var(--fg-faint); font-style: italic; }
+  .sample .head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .sample .note { color: var(--fg); white-space: pre-wrap; word-break: break-word; }
+  .sample .note.blank { color: var(--fg-faint); }
   .sample .meta { color: var(--fg-faint); font-family: var(--mono); font-size: 10.5px; }
-  .err {
-    border: 1px solid var(--err-border); background: var(--err-bg);
-    color: var(--err-fg); padding: 10px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 14px;
-  }
-  .err code { font-family: var(--mono); }
 
-  /* 重置条：它**不是**只读操作，所以要视觉上跟只读的说明分开，
-     并且把「旧记录还在文件里」写在按钮旁边 —— 否则「重置」会被读成「删掉」。 */
-  .reset-bar {
-    display: flex; align-items: center; gap: 10px;
-    margin: 0 0 14px; padding: 8px 10px;
-    border: 1px solid var(--card-border); border-radius: 8px; background: var(--card);
-  }
-  .reset-bar button {
-    font: inherit; font-size: 12px; padding: 4px 12px;
-    color: var(--fg); background: transparent;
-    border: 1px solid var(--card-border); border-radius: 6px; cursor: pointer;
-  }
-  .reset-bar button:hover { border-color: var(--fg-dim); }
-  .reset-bar button:disabled { color: var(--fg-faint); cursor: default; }
-  .reset-note { color: var(--fg-faint); font-size: 11.5px; line-height: 1.5; }
-  .reset-note code { font-family: var(--mono); font-size: 11px; }
+  /* 低频技术细节统一收进原生 <details>，默认折叠、键盘可达。 */
+  .meta-box { margin-top: 26px; border-top: 1px solid var(--card-border); padding-top: 12px; color: var(--fg-faint); font-size: 12px; }
+  .meta-box summary { cursor: pointer; width: fit-content; color: var(--fg-dim); font-weight: 500; }
+  .meta-box summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  .meta-body { padding: 10px 0 0; line-height: 1.65; }
+  .meta-body .mono { white-space: pre-line; }
+  .meta-body p { margin: 6px 0 0; }
+  .meta-body code { font-family: var(--mono); font-size: 11px; }
 </style>
 </head>
 <body>
-  <h1>better-debug 观测面板</h1>
-  <p class="sub">数据源：<code id="logfile">…</code> · 只读，不改插件行为</p>
+  <header class="top">
+    <div>
+      <h1>better-debug</h1>
+      <div class="log-path mono" id="logfile" title="日志文件路径（只读）">…</div>
+    </div>
+    <div class="top-actions">
+      <span class="pill ok" id="watch-pill" hidden>观测正常</span>
+      <span class="reset-chip" id="reset-note" hidden></span>
+      <button id="reset" type="button" class="btn" title="将面板计数归零（不删日志，只追加 reset 标记）">重置计数</button>
+    </div>
+  </header>
 
-  <div class="reset-bar">
-    <button id="reset" type="button">重置计数</button>
-    <span class="reset-note" id="reset-note">—</span>
-  </div>
-
-  <div id="error" class="err" hidden></div>
+  <div id="error" class="err" role="alert" hidden></div>
+  <div id="suppressed-note" class="warn-bar" role="status" hidden></div>
+  <div id="hist-note" class="warn-bar" role="status" hidden></div>
 
   <div class="grid">
     <div class="card">
-      <div class="k">闸门触发次数</div>
+      <div class="k">触发次数<button type="button" class="info" aria-label="触发次数口径：一次注入命中多个信号只计一次，各信号明细见下方信号分布。" data-tip="按 inject 事件计数：一次注入同时命中多个信号只计 1 次，各信号命中明细见「信号分布」。"><span aria-hidden="true">i</span></button></div>
       <div class="v accent" id="injects">—</div>
-      <div class="n" id="injects-note">—</div>
+      <div class="n" id="injects-note"></div>
     </div>
     <div class="card">
-      <div class="k">覆盖会话</div>
+      <div class="k">覆盖会话<button type="button" class="info" aria-label="覆盖会话口径：触发过注入的会话数与轮次，以及注入文本开销。" data-tip="触发过注入的会话数。下方左侧为轮次数，右侧为注入文本折算的约 token 开销；悬停数字可看字符数。"><span aria-hidden="true">i</span></button></div>
       <div class="v" id="sessions">—</div>
-      <div class="n" id="sessions-note">—</div>
+      <div class="n" id="sessions-note"></div>
     </div>
     <div class="card">
-      <div class="k">模型真的引用了那条观察</div>
+      <div class="k">引用率<button type="button" class="info" aria-label="引用率口径：模型复述注入中具体观察的比例，用于区分因提示而行动与本来就要做。" data-tip="模型在自己的回复里复述了注入中的具体观察（去框架 8-gram 命中 ≥5%）。这是区分「因为提示」与「本来就要做」的读数。"><span aria-hidden="true">i</span></button></div>
       <div class="v" id="cite">—</div>
-      <div class="n" id="cite-note">—</div>
+      <div class="n" id="cite-note"></div>
     </div>
     <div class="card">
-      <div class="k">模型自己判：这条提醒错了</div>
+      <div class="k">自述误报率<button type="button" class="info" aria-label="自述误报率口径：模型自判这条提醒错了的比例，沉默不计入分母。" data-tip="模型自己判「这条提醒错了」的比例。分母只含给了判定的自述，沉默不计入分母。"><span aria-hidden="true">i</span></button></div>
       <div class="v" id="self">—</div>
-      <div class="n" id="self-note">—</div>
+      <div class="n" id="self-note"></div>
     </div>
     <div class="card">
-      <div class="k">提示后首个动作</div>
+      <div class="k">首动作转向<button type="button" class="info" aria-label="首动作转向口径：提示后首个动作是测量、搜索或读文件的比例，描述行为而非因果。" data-tip="提示后第一个动作落在测量、搜索或读文件的比例。只描述行为、不代表因果；判断是否因提示而行动看「引用率」。"><span aria-hidden="true">i</span></button></div>
       <div class="v" id="first">—</div>
-      <div class="n" id="first-note">—</div>
+      <div class="n" id="first-note"></div>
     </div>
     <div class="card">
-      <div class="k">测量回路（硬证据）</div>
+      <div class="k">测量回路<button type="button" class="info" aria-label="测量回路口径：命中验证判据的测量次数，失败测量同样构成反馈回路。" data-tip="命中验证判据的测量次数；失败的测量同样构成反馈回路。「仅取事实」是改了文件或打印输出但未验证正确（如 --fix）。"><span aria-hidden="true">i</span></button></div>
       <div class="v" id="measures">—</div>
-      <div class="n" id="measures-note">—</div>
+      <div class="n" id="measures-note"></div>
     </div>
     <div class="card">
-      <div class="k">无效提醒（窗口内没转向）</div>
+      <div class="k">无效提醒<button type="button" class="info" aria-label="无效提醒口径：注入后在窗口内没有转向取得新事实的次数。" data-tip="注入后在设定窗口内没有转向取得新事实的次数；窗口尚未走完的注入不计入。"><span aria-hidden="true">i</span></button></div>
       <div class="v" id="futile">—</div>
-      <div class="n" id="futile-note">—</div>
+      <div class="n" id="futile-note"></div>
     </div>
   </div>
 
   <div class="section">
-    <h2>七条信号各响了多少次</h2>
-    <p class="hint">每条按<b>命中的信号</b>分别计数，不是按注入次数：一次注入同时命中 A 和 F 时，这里 A 与 F 各加一，而触发次数只加一。所以 <b>各条之和 ≥ 触发次数</b>，差额 = 组合信号多出来的那份 —— 不是漏计，也不是重复计。要数「一共提醒了几次」看上面的触发次数，别把这里的和当次数。A/B/C 是战术层（同一个动作在重复），F/O/P 是方案层（动作在变、方案没动），M 是元层（提醒过 N 次仍无转向）。</p>
+    <div class="sec-head">
+      <h2>信号分布</h2>
+      <button type="button" class="info" aria-label="信号分布说明：按命中信号计数，组合注入下各信号之和大于等于触发次数。" data-tip="按命中的信号计数：一次注入同时命中 A 与 F 时两边各加一，所以各条之和 ≥ 触发次数。A/B/C 为战术层，F/O/P 为方案层（实验性），M 为元层。"><span aria-hidden="true">i</span></button>
+    </div>
     <div class="bars" id="signal-bars"></div>
   </div>
 
   <div class="section">
-    <h2>提示之后，模型第一个动作是什么</h2>
-    <p class="hint">描述量：数「下一个动作落在哪一类」。<b>这一节只描述行为，不能当因果证据</b> —— 真机实测：注入后首动作是测量的比例 16.7%，而同一会话里随便挑一个 step 的基础概率就有 17.5%（p = 1.000），两者统计上无法区分。要判断「模型是不是因为提示才去测量」，看上面那张「模型真的引用了那条观察」。</p>
+    <div class="sec-head">
+      <h2>首动作分布</h2>
+      <button type="button" class="info" aria-label="首动作分布说明：注入后第一个动作的分类计数，只描述行为不作因果结论。" data-tip="注入后第一个动作落在哪一类的计数（含未观察到后续动作的注入不在分母内）。只描述行为、不作因果结论；「命令」指运行了 shell 但未命中测量判据。"><span aria-hidden="true">i</span></button>
+    </div>
     <div class="bars" id="outcome-bars"></div>
   </div>
 
   <div class="section">
-    <h2>窗口内是否真的转去取得新事实</h2>
-    <p class="hint">在注入后固定步数窗口内看。中位步数只从这些「真转向」里算。</p>
+    <div class="sec-head">
+      <h2>窗口内转向</h2>
+      <button type="button" class="info" aria-label="窗口内转向说明：固定步数窗口内转去取得新事实的次数，中位步数只统计已转向样本。" data-tip="在注入后固定步数窗口内是否转去取得新事实。中位步数只从已转向的样本里算；埋点上线前的日志没有 change 行，不计入分母。"><span aria-hidden="true">i</span></button>
+      <span class="sec-meta" id="turn-note"></span>
+    </div>
     <div class="bars" id="turn-bars"></div>
-    <p class="hint" id="turn-note"></p>
   </div>
 
   <div class="section">
-    <h2>模型自述：它说哪条提醒错了</h2>
-    <p class="hint">只在模型自己写了判定标记（<code>[判定=误报]</code> 等）时才有内容 —— 沉默不算「提醒对了」。这里逐条列出它判成误报或部分属实时的原话，因为「误报率 30%」本身不能告诉你判据错在哪，这几句话能。</p>
+    <div class="sec-head">
+      <h2>误报样本</h2>
+      <button type="button" class="info" aria-label="误报样本说明：仅列出模型自判误报或部分属实的原话，沉默不算提醒正确。" data-tip="只列出模型自判「误报」或「部分属实」时写的原话；没有写判定标记不算说对。判据错在哪里，看这几句话最直观。"><span aria-hidden="true">i</span></button>
+    </div>
     <div id="self-samples" class="samples"><span class="empty">暂无样本</span></div>
   </div>
 
   <div class="section">
-    <h2>最近触发</h2>
-    <p class="hint" id="recent-note">—</p>
-    <table>
-      <thead>
-        <tr>
-          <th>时间</th><th>会话</th><th class="mono">轮/步</th>
-          <th>信号</th><th class="mono" title="这一列只看最热的那一个文件；C 按全 turn 累计写入判定，把鼠标放到格子上看 blind">最热文件（累计/连续盲改）</th><th class="mono">最热报错</th><th>已搜</th><th title="模型自己写的话里有没有复现这条注入的具体观察。严格判据：扣掉框架语后的 8-gram 命中率 ≥5%。— 表示这一条还没有可判定的助手消息。">引用</th><th>测量</th>
-        </tr>
-      </thead>
-      <tbody id="recent"><tr><td colspan="9" class="empty">暂无记录</td></tr></tbody>
-    </table>
+    <div class="sec-head">
+      <h2>最近触发</h2>
+      <button type="button" class="info" aria-label="最近触发说明：只列最近一部分注入，上方统计包含全部记录。" data-tip="表格只列最近的触发记录；上方卡片与分布图包含全部触发。悬停各列表头与单元格可看口径细节。"><span aria-hidden="true">i</span></button>
+      <span class="sec-meta" id="recent-note" title="仅显示最近的记录；上方统计包含全部触发"></span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>时间</th><th>会话</th><th class="mono">轮/步</th>
+            <th title="命中的信号标签">信号</th>
+            <th class="mono" title="这一列只看最热的那一个文件：×N 为累计编辑，盲×N 为连续盲改（A 判据）；悬停单元格看全 turn 变更数 blind（C 判据）">最热文件</th>
+            <th class="mono" title="最热错误指纹的出现次数">报错</th>
+            <th title="注入后模型是否做过搜索">已搜</th>
+            <th title="模型自己的话里有没有复现这条注入的独有片段（8-gram 命中 ≥5%）；— 表示还没有可判定的回复">引用</th>
+            <th title="注入后发生的验证测量结果">测量</th>
+          </tr>
+        </thead>
+        <tbody id="recent"><tr><td colspan="9" class="empty">暂无记录</td></tr></tbody>
+      </table>
+    </div>
   </div>
 
-  <div class="foot">
-    <p><b>每个数字都能逐行数出来。</b>触发次数、覆盖会话、信号分布来自 <code>inject</code> 行；「提示后首个动作」来自紧接着的那条 <code>outcome</code> 行；窗口内转向来自 <code>change</code> 行；「引用」来自 <code>cite</code> 行（模型自己的话与注入原文的去框架 8-gram 比对，是唯一能区分「因为提示」与「本来就要做」的读数）；测量回路来自 <code>measure</code> 行（它是「有没有反馈回路」的直接证据，跟任何动作分类无关）；<code>execution</code> 行保留原始参数、结果与分类，候选只展示、不清盲改。<span id="suppressed-note"></span><span id="hist-note"></span></p>
-    <p id="boot-note" class="hint">—</p>
-  </div>
+  <details class="meta-box">
+    <summary>运行参数与数据来源</summary>
+    <div class="meta-body">
+      <div id="boot-note" class="mono">—</div>
+      <p>inject → 触发与信号分布 · outcome → 首动作 · change → 窗口内转向 · cite → 引用率 · measure → 测量回路 · self → 自述误报。面板只读日志聚合，不修改插件行为。</p>
+    </div>
+  </details>
 
 <script>
 (function () {
@@ -424,18 +493,7 @@
     return id.length > 16 ? id.slice(0, 12) + '…' : id
   }
 
-  // 比率卡的分档（0.4.6 缺陷 E）。
-  //
-  // 三张卡（引用 / 自述误报 / 首动作）都在报「比例」，而比例在小样本上没有意义：
-  // 1 条里 0 次引用 = 0%，画成红色等于宣布「这个插件没用」，而它只说明
-  // 一次观察还没结算完。反过来 1/1 = 100% 画绿也一样假。
-  //
-  // 门槛用**分母**（可判定条数），不是注入总数 —— 分母才是那个比例的样本量。
-  // 低于门槛一律 muted 并在文案里明说「样本太少」，不画颜色：宁可什么都不说，
-  // 也不要用一个 1 样本的百分比替一次实验背书。
-  //
-  // `dir` 决定方向：'up' = 越大越好（引用率、首动作），'down' = 越小越好（误报率）。
-  // 阈值与三张卡原有的量级一致（0.2 / 0.3 / 0.5），只补齐缺失的档位。
+  // 比率卡按分母分档：低于 MIN_RATE_SAMPLE 一律 muted，并在角注里标「样本不足」。
   var MIN_RATE_SAMPLE = 5
   function rateClass(rate, n, dir, good, warn) {
     if (!(n >= MIN_RATE_SAMPLE)) return 'v muted'
@@ -447,15 +505,13 @@
     return n < MIN_RATE_SAMPLE
   }
 
-  function bar(label, value, total, cls) {
+  function bar(label, value, total, cls, tip) {
     var share = total > 0 ? Math.max(2, Math.round((value / total) * 100)) : 0
-    return '<div class="bar"><span class="lab">' + esc(label) + '</span>' +
+    return '<div class="bar"' + (tip ? ' title="' + esc(tip) + '"' : '') + '><span class="lab">' + esc(label) + '</span>' +
       '<div class="track"><div class="fill ' + (cls || '') + '" style="width:' + share + '%"></div></div>' +
       '<span class="num">' + esc(String(value)) + '</span></div>'
   }
 
-  // 轮/步：老日志里 turn 可能是 `-`（解析成 NaN）或整段是 `[object Object]`。
-  // 以前 `(r.turn || 0)` 会把 NaN 画成 0，看起来像「第 0 轮」这种真数据。
   function turnCell(turn, step) {
     var t = Number(turn)
     if (!isFinite(t)) return '<span class="num" title="这条记录的轮次不可用（老日志或未在 turn 内）">—</span>'
@@ -463,27 +519,32 @@
     return esc(t + '/' + (isFinite(st) ? st : 0))
   }
 
-  // 分类的展示文案：说明这一类「是什么动作」，不带价值判断。
+  // 条上只写 2–3 字中文标签；英文键名与精确口径放进 bar 的 title tooltip。
   var CLASS_LABEL = {
-    verify: 'verify 测量（判据命中）',
-    search: 'search 查外部资料',
-    read: 'read 读文件 / 搜内容',
-    edit: 'edit 继续改代码',
-    shell: 'shell 命令但没测量',
-    method: 'method 读方法论 / 技能',
-    other: 'other 其它'
+    verify: '测量',
+    search: '搜索',
+    read: '读文件',
+    edit: '改代码',
+    shell: '命令',
+    method: '读方法',
+    other: '其它'
+  }
+  var CLASS_TIP = {
+    verify: 'verify · 测量（判据命中）',
+    search: 'search · 查外部资料',
+    read: 'read · 读文件 / 搜内容',
+    edit: 'edit · 继续改代码',
+    shell: 'shell · 运行了命令但未命中测量判据',
+    method: 'method · 读方法论 / 技能',
+    other: 'other · 其它动作'
   }
 
-  // 颜色跟类别绑定，不跟下标绑定：加一类不该让后面所有条换色。
   var CLASS_COLOR = {
     verify: 'd', search: 'c', read: 'h', edit: 'a', shell: 'b', method: 'e', other: 'f'
   }
 
   function render(d) {
-    // 先把上一轮的红条收掉：这一轮的数据是现读的，失败状态不该跨轮存活。
-    // 过去三支分支只 `hidden = false`、全文没有一处置回 true —— 一次 fetch 失败
-    // （或上一代真被 disabled 过）之后，红条会挂着旧文案一直不消失，
-    // 每 5 秒成功刷新也照旧显示「插件当前被关闭」，比没有面板更误导。
+    // 先把上一轮的红条与状态条收掉，避免旧状态跨轮残留。
     $('error').hidden = true
     $('error').textContent = ''
     var inj = d.injects || {}
@@ -492,219 +553,167 @@
     var meas = d.measures || {}
     var lg = d.log || {}
 
-    $('logfile').textContent = lg.file || '(落盘已关闭：logFile 为空)'
-    // 这次读的是哪一代、用的什么档位。以前这些字段（pid / since / thresholds /
-    // budget / window / advanced）都在 API 里但面板一个都不画，
-    // 于是「我看到的是不是当前进程的数据」只能靠猜。
+    $('logfile').textContent = lg.file || '落盘已关闭'
+    $('logfile').title = lg.file ? lg.file + '（只读日志来源）' : 'logFile 为空，未开启日志落盘'
     var cur = lg.current || {}
     var th = d.thresholds || {}
     var boot = []
     if (cur.pid > 0) boot.push('pid ' + cur.pid)
-    if (cur.since) boot.push('自 ' + new Date(cur.since).toLocaleString())
-    if (cur.markers > 0) boot.push('世代标记 ' + cur.markers + ' 条')
-    if (th.A > 0 || th.B > 0 || th.C > 0) boot.push('阈值 A=' + th.A + ' B=' + th.B + ' C=' + th.C)
-    if (d.budget > 0) boot.push('预算 ' + d.budget + ' 次/轮')
+    if (cur.since) boot.push('加载于 ' + new Date(cur.since).toLocaleString())
+    if (th.A > 0 || th.B > 0 || th.C > 0) boot.push('A=' + th.A + ' B=' + th.B + ' C=' + th.C)
+    if (d.budget > 0) boot.push('预算 ' + d.budget + '/轮')
     if (d.window > 0) boot.push('窗口 ' + d.window + ' 步')
     var adv = d.advanced || {}
-    // advanced 这四个字段全都是 **apply 行里的配置值**，不是运行统计：
-    //   family      = F 的两段（族次数阈值 / 最少指纹数），日志里写作 `4/3`
-    //   oscillation = O 的翻转阈值
-    //   patchChain  = P 的补丁链阈值
-    //   meta        = M 的两段（连续几轮无进展 / 开关档位），日志里写作 `3/inject`
-    // 过去只画了 family，另外三个在 API 里透出但界面一个字都不显示 ——
-    // 于是「O 到底几次才开口」「M 关掉了吗」只能去翻日志。它们是阈值，就和 A/B/C 一起摆。
     if (adv.family) boot.push('F=' + adv.family)
     if (adv.oscillation > 0) boot.push('O=' + adv.oscillation)
     if (adv.patchChain > 0) boot.push('P=' + adv.patchChain)
     if (adv.meta) boot.push('M=' + adv.meta)
-    $('boot-note').textContent = boot.length > 0
-      ? '本次加载：' + boot.join(' · ')
-      : '还没有读到任何 apply 行，档位与进程信息未知（可能日志被截断）'
-    // 重置条：说明「已重置过几次、排除了多少行」，并解释按钮不会删数据。
-    // 这一句必须一直在（包括没重置过时），否则用户第一次点按钮前不知道会发生什么。
-    var rs = lg.reset || {}
-    var resetBits = []
-    if (rs.count > 0) {
-      resetBits.push('已重置 ' + fmt(rs.count) + ' 次' +
-        (rs.at ? '（最近 ' + new Date(rs.at).toLocaleString() + '）' : '') +
-        '，重置前的 ' + fmt(rs.discarded) + ' 行已不计入上面的数字，但仍留在日志文件里')
-    } else {
-      resetBits.push('重置只追加一行标记，不删日志：上面的数字会归零，旧记录仍在文件里可查')
-    }
-    // 轮转（0.4.6）：日志到 2 MiB 会被换走一份。过去换走就丢，统计清零且不吭声，
-    // 看起来像插件坏了。现在补读归档，但「补读了几份」必须说出来 ——
-    // 归档被 logKeep 丢掉的那部分是真丢了，不说明就成了另一种谎报。
+
+    // 轮转与归档细节放进底部折叠详情：关键完整性风险（超出 logKeep 丢弃）同时写进文本。
     var rot = lg.rotation || {}
-    // 进程重启后的首次读也会补归档（缺陷 K）：那不算「轮转过」，但同样是
-    // 「上面的数字不只来自主文件」，必须分开说，否则读者会以为主文件里就这些记录。
     var hadBaseline = Number(rot.baselineBytes || 0) > 0
+    var rotBits = []
     if (rot.count > 0) {
       var rep = (rot.archives || []).length
-      resetBits.push(rep > 0
-        ? '日志轮转过 ' + fmt(rot.count) + ' 次，已把 ' + fmt(rep) + ' 份归档（' +
-          (rot.archives || []).map(function (n) { return '.' + n }).join(' / ') + '）补读回来' +
-          (hadBaseline ? '，更早被丢弃的归档已压进计数底账（只有点重置才会清零）' : '') +
-          '，上面的数字包含它们'
+      rotBits.push(rep > 0
+        ? '日志轮转过 ' + fmt(rot.count) + ' 次：' + fmt(rep) + ' 份归档（' +
+          (rot.archives || []).map(function (n) { return '.' + n }).join(' / ') + '）已补读回来，计入上方数字' +
+          (hadBaseline ? '，更早被挤掉的归档已压进计数底账（点重置才清零）' : '')
         : hadBaseline
-          ? '日志轮转过 ' + fmt(rot.count) + ' 次，当前没有归档可补读；更早被丢弃的归档已压进计数底账，上面的数字仍包含它们（只有点重置才会清零）'
-          : '日志轮转过 ' + fmt(rot.count) + ' 次，但没读到归档（超出 logKeep 的部分已丢弃），上面的数字只含当前主文件')
+          ? '日志轮转过 ' + fmt(rot.count) + ' 次：无归档可补读，更早的归档已压进计数底账（点重置才清零）'
+          : '日志轮转过 ' + fmt(rot.count) + ' 次：没读到归档（超出 logKeep 的部分已丢弃），上方数字只含当前主文件')
     } else if (rot.backfilled > 0 || hadBaseline) {
-      resetBits.push('本次启动时补读了 ' + fmt(rot.backfilled || 0) + ' 份归档' +
+      rotBits.push('本次启动补读了 ' + fmt(rot.backfilled || 0) + ' 份归档' +
         (hadBaseline ? '与计数底账' : '') + '（' +
-        (rot.archives || []).map(function (n) { return '.' + n }).join(' / ') +
-        '）：上面的数字包含轮转前的历史，不只来自当前主文件')
+        (rot.archives || []).map(function (n) { return '.' + n }).join(' / ') + '），上方数字含轮转前历史')
     }
-    $('reset-note').textContent = resetBits.join('；')
-    $('reset').disabled = !lg.file
+    var bootText = boot.length > 0 ? boot.join(' · ') : '未读到 apply 行：进程与阈值未知'
+    $('boot-note').textContent = bootText + (rotBits.length > 0 ? '\n' + rotBits.join('\n') : '')
+
+    // 重置是顶栏的一个写操作：按钮旁只报「已重置 N 次」，后果与明细放 tooltip + confirm。
+    var rs = lg.reset || {}
+    var resetBtn = $('reset')
+    resetBtn.disabled = !lg.file
+    resetBtn.title = '把面板上的计数归零（不删日志，只追加 reset 标记）'
+    if (rs.count > 0) {
+      $('reset-note').hidden = false
+      $('reset-note').textContent = '已重置 ' + fmt(rs.count) + ' 次'
+      $('reset-note').title = (rs.at ? '最近重置 ' + new Date(rs.at).toLocaleString() + '；' : '') +
+        '重置前的 ' + fmt(rs.discarded) + ' 行不计入当前数字，仍留在日志文件里（不删日志）'
+    } else {
+      $('reset-note').hidden = true
+      $('reset-note').textContent = ''
+      $('reset-note').title = ''
+    }
+
+    // 工作区观测状态：常态放进顶栏小徽标；只有真失明 / 降级才升级为横幅。
     var watch = lg.watch || null
-    var watchNote = ''
-    if (watch && watch.degraded > 0) {
-      // 降级要显眼：此刻「没有触发」可能是真的没改动，也可能是插件已经看不到改动了。
-      // 不说出来，这份面板就会替一次失明背书（0.4.0 事故的直接形态）。
-      watchNote = ' ⚠ 观测面已降级（' + (watch.degradedReason || '原因未知') + '，' + fmt(watch.degraded) +
-        ' 次）：此后的写入没有被观测到，「没有触发」不代表没改过文件。'
-    } else if (watch && (watch.steps > 0 || watch.blindSteps > 0)) {
-      // 可见性必须按「扫到结果 / 尝试过」两个数一起说（0.4.6 缺陷 D）。
-      // 只报「17 步里看见 17 次」是最坏的谎报形态：真机现场 148 步里 131 步被
-      // 预算砍断，那句话读起来像一切正常，实际可见性只剩 11%。
+    var pill = $('watch-pill')
+    var warnNote = ''
+    pill.hidden = true
+    if (watch) {
       var tried = (watch.steps || 0) + (watch.blindSteps || 0)
-      if (watch.blindSteps > 0) {
-        watchNote = ' 观测面：' + fmt(tried) + ' 步里有 ' + fmt(watch.steps) + ' 步扫到结果，' +
-          '看到 ' + fmt(watch.writes) + ' 次工作区写入；另有 ' + fmt(watch.blindSteps) +
-          ' 步（' + Math.round((watch.blindSteps / tried) * 100) + '%）扫描被预算砍断、结果丢弃。'
-      } else {
-        watchNote = ' 观测面：' + fmt(watch.steps) + ' 步里看到 ' + fmt(watch.writes) + ' 次工作区写入（按字节指纹，与工具无关）。'
+      var tipParts = []
+      if (tried > 0) tipParts.push('观测面：' + fmt(tried) + ' 步尝试，' + fmt(watch.steps || 0) + ' 步扫到结果，看到 ' + fmt(watch.writes || 0) + ' 次写入')
+      if (watch.blindSteps > 0 && (watch.steps || 0) > 0 && watch.blindSteps <= (watch.steps || 0)) {
+        tipParts.push('另有 ' + fmt(watch.blindSteps) + ' 步扫描被预算砍断、结果丢弃，下一步会重试（属于偶发抖动）')
       }
+      if (watch.slows > 0) {
+        tipParts.push('另有 ' + fmt(watch.slows) + ' 步扫描超预算但结果完整（最慢 ' + fmt(watch.slowMax) + ' ms），已照常计入观测')
+      }
+      if (watch.gapKept > 0 || watch.gapSkipped > 0) {
+        tipParts.push('跨轮间隙 ' + fmt(watch.gapRuns) + ' 次：补记 ' + fmt(watch.gapKept) + ' 处非工具写入，跳过 ' + fmt(watch.gapSkipped) + ' 处已记账的')
+      }
+      if (watch.removedSteps > 0) {
+        tipParts.push('另有 ' + fmt(watch.removedSteps) + ' 步看到路径消失（共 ' + fmt(watch.removed) + ' 处）；删除不计入盲改，只计未验证的新内容')
+      }
+      pill.hidden = false
+      if (watch.degraded > 0) {
+        pill.className = 'pill bad'
+        pill.textContent = '观测降级'
+        warnNote = '观测面已降级（' + (watch.degradedReason || '原因未知') + '）：此后的写入未被观测，「没有触发」不代表没改过文件。'
+      } else if (watch.blindSteps > 0 && (watch.steps || 0) === 0) {
+        pill.className = 'pill warn'
+        pill.textContent = '常态失明'
+        warnNote = '常态失明：观测持续未扫到结果（' + fmt(watch.blindSteps) + ' 步被预算砍断），触发数可能失真'
+      } else if (watch.blindSteps > (watch.steps || 0)) {
+        pill.className = 'pill warn'
+        pill.textContent = '常态失明'
+        warnNote = '常态失明：' + fmt(tried) + ' 步中仅 ' + fmt(watch.steps || 0) + ' 步扫到结果，' +
+          fmt(watch.blindSteps) + ' 步（' + Math.round((watch.blindSteps / tried) * 100) + '%）被预算砍断'
+      } else {
+        pill.className = 'pill ok'
+        pill.textContent = '观测正常'
+      }
+      pill.title = tipParts.join('；') || '工作区字节指纹观测中'
     }
-    // 时间性失明（预算砍断、结果丢弃、下一步重试）与结构性降级必须分开说：
-    // 前者会自愈，后者不会。合成一句「偶发慢盘 → 此后不再观测」是谎报。
-    // 但「会自愈」也不能无条件说 —— 只在 abort 占少数时才是偶发（缺陷 J）：
-    // 131/148 是常态失明，说成「下一步会重试」等于替一次失明背书。
-    if (watch && watch.blindSteps > 0 && (watch.steps || 0) === 0) {
-      watchNote += ' ⚠ 这一步起就一直没扫到结果：观测面实际上已经失效，只是还没到降级阈值。'
-    } else if (watch && watch.blindSteps > 0 && watch.blindSteps > (watch.steps || 0)) {
-      watchNote += ' ⚠ 被砍断的步数多于扫到结果的步数：这是常态失明，不是偶发抖动 —— 调大 watchBudgetMs 或把生成物目录加进 excludePaths。'
-    } else if (watch && watch.blindSteps > 0) {
-      watchNote += ' 被砍断的那几步下一步会重试，属于偶发抖动。'
-    }
-    // 超预算但结果完整：这一步**照常观测了**，只是花了多久。与 aborts 必须分开说，
-    // 否则「看见了但慢」会被读成「没看见」。句子要自足 —— 上面两个分支都可能没走到
-    // （steps=0 或已降级），用「其中」承接会指错对象。
-    if (watch && watch.slows > 0) {
-      watchNote += ' 另有 ' + fmt(watch.slows) + ' 步扫描超预算但结果完整（最慢 ' +
-        fmt(watch.slowMax) + ' ms），已照常计入观测。'
-    }
-    // turn 间隙的收成：kept 是被这个窗口抓住的「intent 看不见」的写入
-    // （heredoc / sed -i / Set-Content）。
-    //
-    // 只有**真有收成或真跳过**时才说（0.4.6 缺陷 G）。真机取证：两条 gap 行都是
-    // `seen=0 skipped=0 kept=0` —— 因为 L1 的每步 diff 本来就看得见 heredoc 写入，
-    // turn 间隙里只剩模型思考时间，不会有文件变化。旧文案照样报「跨轮间隙 2 次：
-    // 补记 0 处非工具写入，跳过 0 处已记账的」，读者会以为有一条通道在干活，
-    // 实际是它在报「什么也没发生」。数字为 0 的行不渲染，比渲染成 0 更诚实。
-    if (watch && (watch.gapKept > 0 || watch.gapSkipped > 0)) {
-      watchNote += ' 跨轮间隙 ' + fmt(watch.gapRuns) + ' 次：补记 ' + fmt(watch.gapKept) +
-        ' 处非工具写入，跳过 ' + fmt(watch.gapSkipped) + ' 处已记账的。'
-    }
-    // 删除：看见了、但**不计**盲改。这句话必须存在 —— 否则 rm 清场之后 watch 行的
-    // writes 不涨，面板看起来跟「插件根本没看见这次删除」一模一样。
-    if (watch && watch.removedSteps > 0) {
-      watchNote += ' 另有 ' + fmt(watch.removedSteps) + ' 步看到路径消失，共 ' +
-        fmt(watch.removed) + ' 处；删除不计入盲改（C 数的是未验证的新内容，删临时文件是收尾清场）。'
-    }
-    $('suppressed-note').textContent = (lg.suppressed > 0
-      ? ' 另有 ' + lg.suppressed + ' 次「交付态主动静默」（suppress reason=done）：闸门醒着、判过了、故意不注入，不计入触发。'
-      : '') + watchNote
+
+    var suppressedInfo = lg.suppressed > 0 ? '另有 ' + lg.suppressed + ' 次交付态主动静默（判过但故意不注入，不计入触发）' : ''
+    var sn = $('suppressed-note')
+    sn.hidden = warnNote.length === 0
+    sn.textContent = warnNote
+    sn.title = suppressedInfo
 
     $('injects').textContent = fmt(inj.total || 0)
     var tags = Object.keys(inj.byTag || {})
       .sort(function (a, b) { return inj.byTag[b] - inj.byTag[a] })
-      .map(function (k) { return k + '×' + inj.byTag[k] })
-      .join(' · ')
-    $('injects-note').textContent = tags || '还没有触发过'
+      .map(function (k) { return '<span class="tag ' + esc(k.split('+')[0]) + '">' + esc(k) + ' ' + fmt(inj.byTag[k]) + '</span>' })
+      .join('')
+    $('injects-note').innerHTML = tags
+    $('injects-note').title = suppressedInfo
 
     $('sessions').textContent = fmt(inj.sessions || 0)
-    $('sessions-note').textContent =
-      (inj.turns || 0) + ' 个轮次 · 注入文本累计 ' + fmt(inj.chars || 0) + ' 字符 · 约 ' +
-      fmt(inj.tokens || 0) + ' tok'
+    $('sessions-note').textContent = (inj.turns || 0) + ' 轮 · 约 ' + fmt(inj.tokens || 0) + ' tok'
+    $('sessions-note').title = '注入文本累计 ' + fmt(inj.chars || 0) + ' 字符，折算约 ' + fmt(inj.tokens || 0) + ' token'
 
     var reported = first.reported || 0
 
-    // 「模型读到了那条观察吗」——面板里唯一带因果含义的读数。
-    //
-    // 必须和下面的「首动作」分开摆，因为两者回答的不是同一个问题：
-    //   · 首动作 = 注入之后第一个动作落在哪一类。这是**行为**，它无法区分
-    //     「因为提示所以去测量」与「本来就要测量」（真机实测 p = 1.000）；
-    //   · 引用 = 模型自己写的话里有没有复现那条具体观察（那个数字 / 那个文件 /
-    //     那个报错）。这是**接受**，而且只有它能反驳「碰巧」。
-    // 所以两张卡并排：左边说「它做了什么」，上面这张说「它有没有读懂」。
     var cite = d.citation || {}
     var judged = cite.judged || 0
     if (judged === 0) {
       $('cite').textContent = '—'
       $('cite').className = 'v muted'
-      $('cite-note').textContent = (inj.total || 0) > 0
-        ? '已注入 ' + inj.total + ' 次，但还没有可判定的助手消息（老日志没有 cite 行）'
-        : '还没有注入，无从判断'
+      $('cite-note').textContent = ''
+      $('cite-note').title = (inj.total || 0) > 0 ? '已注入 ' + inj.total + ' 次，暂无可判定的助手消息' : '尚无注入'
     } else {
       $('cite').textContent = pct(cite.rate || 0)
-      // 以前这里只有 good / warn 两档，没有 bad —— 引用率 0% 与 15% 长得一样。
-      // 补齐方向档，并在样本不足时一律 muted（缺陷 E）。
       $('cite').className = rateClass(cite.rate, judged, 'up', 0.2, 0.1)
       $('cite-note').textContent =
-        cite.quoted + '/' + judged + ' 条注入的观察被模型自己复述过（独有片段平均命中 ' +
-        pct(cite.ratio || 0) + '：' + cite.hits + '/' + cite.grams + ' 个 8-gram）' +
-        (smallSample(judged) ? ' · 样本只有 ' + judged + ' 条，比例还不稳定（≥' + MIN_RATE_SAMPLE + ' 条才分档）' : '')
+        cite.quoted + '/' + judged + ' 条复述' +
+        (smallSample(judged) ? ' · 样本不足' : '')
+      $('cite-note').title = '片段平均命中 ' + pct(cite.ratio || 0) + '（独有片段 ' + cite.hits + '/' + cite.grams + ' 个 8-gram）' +
+        (smallSample(judged) ? '（≥' + MIN_RATE_SAMPLE + ' 条才分颜色档）' : '')
     }
 
-    // 模型自己说「这条提醒说对了没有」（0.4.5 · 仅本地开发）。
-    //
-    // 这张卡是面板上**唯一**能算误报率的地方，和上面那张「引用」必须分开摆：
-    //   · 引用 = 机器判「有没有复述那条观察」。判「没引用」时分不清「没读到」
-    //     与「读到了但用自己的话说了」，所以它永远不能用来算误报。
-    //   · 自述 = 模型自己写的判定。只有它能说「这条提醒本身是错的」。
-    // 分母用 decided（回了判定的条数），不是注入总数：沉默不是「提醒对了」，
-    // 把 none 算进分母会让误报率系统性偏低，那正是这张卡唯一要守住的东西。
     var sr = d.selfReport || {}
     var sdec = sr.decided || 0
     if (sdec === 0) {
       $('self').textContent = '—'
       $('self').className = 'v muted'
-      $('self-note').textContent = (sr.judged || 0) > 0
-        ? '已判定 ' + sr.judged + ' 条，但全部是「没回自述」（' + (sr.none || 0) + ' 条）：模型跳过了要求，无从算误报'
-        : '还没有模型自述（0.4.5 起才有 self 行；老日志里没有）'
+      $('self-note').textContent = (sr.none || 0) > 0 ? '未自述 ' + sr.none + ' 条' : ''
+      $('self-note').title = (sr.judged || 0) > 0 ? '已判定 ' + sr.judged + ' 条但未回自述；沉默不计入分母' : '暂无自述记录'
     } else {
       var frate = sr.falseRate
       $('self').textContent = pct(frate || 0)
-      // 阈值反着来：这张卡越小越好。≥30% 红（判据本身有问题），
-      // ≥10% 黄（需要看样本），否则绿。样本不足一律 muted（缺陷 E）。
       $('self').className = rateClass(frate, sdec, 'down', 0.1, 0.3)
-      var parts = []
-      parts.push('误报 ' + (sr.false || 0) + ' · 部分属实 ' + (sr.partial || 0) + ' · 属实 ' + (sr.true || 0))
-      if ((sr.none || 0) > 0) parts.push('没自述 ' + sr.none + ' 条（不计入分母）')
       var fbt = sr.falseByTag || []
-      if (fbt.length > 0) {
-        parts.push('误报最多：' + fbt.slice(0, 3).map(function (x) {
-          return x.tag + '×' + x.count
-        }).join(' · '))
-      }
-      $('self-note').textContent = (sr.false || 0) + '/' + sdec + ' 条回了判定的注入被判误报（' +
-        parts.join(' · ') + '）' +
-        (smallSample(sdec) ? ' · 样本只有 ' + sdec + ' 条，误报率还不稳定（≥' + MIN_RATE_SAMPLE + ' 条才分档）' : '')
+      var fbtTip = fbt.length > 0
+        ? '误报最多：' + fbt.slice(0, 3).map(function (x) { return x.tag + '×' + x.count }).join(' · ')
+        : ''
+      $('self-note').textContent =
+        '误报 ' + (sr.false || 0) + ' · 部分 ' + (sr.partial || 0) + ' · 属实 ' + (sr.true || 0) +
+        ((sr.none || 0) > 0 ? ' · 未自述 ' + sr.none : '') +
+        (smallSample(sdec) ? ' · 样本不足' : '')
+      $('self-note').title = fbtTip
     }
 
-    // 自述样本：只列误报与部分属实。判成「属实」的原话对「判据错在哪」没有信息量，
-    // 列出来只会把有用的那几条挤下去（API 那边也只留这两种，长度上限 12）。
-    // 每一条都用 textContent 逐段填，绝不拼 HTML —— note 是模型输出，属用户可控文本。
     var box = $('self-samples')
     var samples = sr.samples || []
     box.textContent = ''
     if (samples.length === 0) {
       var none = document.createElement('span')
       none.className = 'empty'
-      none.textContent = (sr.judged || 0) > 0
-        ? '已判定 ' + sr.judged + ' 条，没有一条被判成误报或部分属实'
-        : '还没有模型自述（0.4.5 起才有 self 行；老日志里没有）'
+      none.textContent = '暂无样本'
       box.appendChild(none)
     } else {
       samples.forEach(function (s) {
@@ -726,8 +735,6 @@
         head.appendChild(meta)
         var note = document.createElement('div')
         note.className = 'note' + (s.note ? '' : ' blank')
-        // 空理由要显式写出来：「判了误报但没给理由」本身就是一条信息
-        // （说明提示词里「指出哪里不对」那一句没被执行），不能画成空白。
         note.textContent = s.note || '（只给了判定，没写理由）'
         wrap.appendChild(head)
         wrap.appendChild(note)
@@ -738,26 +745,19 @@
     if (reported === 0) {
       $('first').textContent = '—'
       $('first').className = 'v muted'
-      $('first-note').textContent = (inj.total || 0) > 0
-        ? '已注入 ' + inj.total + ' 次，但还没有观察到后续动作（需要下一次工具调用）'
-        : '还没有注入，无法统计'
+      $('first-note').textContent = (first.silent || 0) > 0 ? '未反应 ' + first.silent : ''
+      $('first-note').title = (inj.total || 0) > 0 ? '已注入 ' + inj.total + ' 次，尚未观察到后续工具调用' : '尚无注入'
     } else {
       var bc = first.byClass || {}
-      // 「取得新事实」= 测量 / 搜索 / 读文件。以前只数 verify+search，
-      // 而 search 结构性恒 0、read 又被归进 other —— 于是这个百分比实际只数测量，
-      // 文案却写着「测量或搜索」。现在三类都算，文案也跟着说全。
       var factCount = (bc.verify || 0) + (bc.search || 0) + (bc.read || 0)
       var factRate = factCount / reported
       $('first').textContent = pct(factRate)
-      // 分档，不是恒绿。这张卡的语义是「这个插件有没有用」—— 恒绿等于永远宣称有用，
-      // 而 0% 的现场（提示后每次都在盲改）与 100% 的现场长得一模一样。
-      // 阈值与引用卡同一量级（0.2）：>= 0.5 绿、>= 0.2 黄、否则红。
       $('first').className = rateClass(factRate, reported, 'up', 0.5, 0.2)
       $('first-note').textContent =
-        factCount + '/' + reported + ' 次首个动作就在取得新事实（测量 ' + (bc.verify || 0) +
-        ' · 搜索 ' + (bc.search || 0) + ' · 读文件 ' + (bc.read || 0) + '）' +
-        (first.silent > 0 ? ' · ' + first.silent + ' 次未观察到后续' : '') +
-        (smallSample(reported) ? ' · 样本只有 ' + reported + ' 次，比例还不稳定（≥' + MIN_RATE_SAMPLE + ' 次才分档）' : '')
+        '测 ' + (bc.verify || 0) + ' · 搜 ' + (bc.search || 0) + ' · 读 ' + (bc.read || 0) +
+        ((first.silent || 0) > 0 ? ' · 未反应 ' + first.silent : '') +
+        (smallSample(reported) ? ' · 样本不足' : '')
+      $('first-note').title = factCount + '/' + reported + ' 次首个动作在取得新事实（' + MIN_RATE_SAMPLE + ' 条以上分颜色档）'
     }
 
     var fut = d.futile || {}
@@ -765,21 +765,17 @@
     $('futile').textContent = fmt(ftotal)
     if (ftotal === 0) {
       $('futile').className = 'v muted'
-      $('futile-note').textContent = '还没有注入被判死在窗口里（也可能是窗口还没走完）'
+      $('futile-note').textContent = ''
+      $('futile-note').title = ''
     } else {
       $('futile').className = 'v warn'
       var fsess = Object.keys(fut.bySession || {}).length
-      $('futile-note').textContent =
-        '跨 ' + fsess + ' 个会话' +
-        (fut.lastCount > 0 ? ' · 最近一次已连续 ' + fut.lastCount + ' 条' : '') +
-        ' · 指标：提醒之后窗口内没等来转向'
+      $('futile-note').textContent = '跨 ' + fsess + ' 会话' + (fut.lastCount > 0 ? ' · 最近连续 ' + fut.lastCount : '')
+      $('futile-note').title = '窗口内没有等来转向的注入次数'
     }
 
     var mtotal = meas.total || 0
     $('measures').textContent = fmt(mtotal)
-    // 按判据分桶（0.4.6）：`rule=` 回答「这条测量凭什么算测量」。
-    // 六条判据里 `description-intent` 是唯一一条只听模型自称的（confidence=low），
-    // 它开口时 C 会被洗白；过去所有行都写 `legacy-measurement`，这个区别在面板上不存在。
     var RULE_LABEL = {
       'hard-tool': '专用测量工具',
       'command-whitelist': '命令命中白名单',
@@ -799,71 +795,59 @@
     for (var ri = 0; ri < byRule.length; ri += 1) {
       if (byRule[ri].rule === 'description-intent') lowCount = byRule[ri].count
     }
-    var ruleText = byRule.length === 0
-      ? ''
-      : ' · 判据：' + byRule.slice(0, 3).map(function (x) {
-        return (RULE_LABEL[x.rule] || x.rule) + ' ' + fmt(x.count)
-      }).join(' / ')
-    // low 必须单独说一句：它意味着这些「测量」只有一句 description 作证。
-    var lowText = lowCount > 0
-      ? ' · ⚠ 其中 ' + fmt(lowCount) + ' 次只有模型自称在测量（description 命中，无命令证据）'
-      : ''
-    $('measures-note').textContent = mtotal === 0
-      ? '还没有命中判据的测量调用'
-      : (meas.ok || 0) + ' 次成功 / ' + (meas.failed || 0) + ' 次失败（失败的测量同样算回路）· 累计清掉 ' +
-        fmt(meas.cleared || 0) + ' 个文件的盲改计数' +
-        ((meas.obtained || 0) > 0 ? ' · 另有 ' + fmt(meas.obtained) + ' 次只取得事实、未证明正确（--fix / 探针只打印 / 自称在测）' : '') +
-        ((meas.candidate || 0) > 0 ? ' · 另有 ' + fmt(meas.candidate) + ' 次候选执行（未清盲改）' : '') +
-        ((meas.unknown || 0) > 0 ? ' · ' + fmt(meas.unknown) + ' 次结果来源未知' : '') +
-        ruleText + lowText
+    if (mtotal === 0) {
+      $('measures-note').textContent = ''
+      $('measures-note').title = ''
+    } else {
+      $('measures-note').textContent =
+        (meas.ok || 0) + ' 成功 · ' + (meas.failed || 0) + ' 失败' +
+        ((meas.cleared || 0) > 0 ? ' · 清盲改\u00a0' + fmt(meas.cleared) : '') +
+        (lowCount > 0 ? ' · ⚠ 自称\u00a0' + fmt(lowCount) : '')
+      $('measures-note').title =
+        ((meas.obtained || 0) > 0 ? '仅取事实（未验证正确）' + fmt(meas.obtained) + ' 次；' : '') +
+        (byRule.length > 0 ? '判据来源：' + byRule.map(function (x) { return (RULE_LABEL[x.rule] || x.rule) + ' ' + fmt(x.count) }).join(' / ') : '') +
+        ((meas.candidate || 0) > 0 ? '；候选执行（未清盲改）' + fmt(meas.candidate) + ' 次' : '') +
+        ((meas.unknown || 0) > 0 ? '；来源未知 ' + fmt(meas.unknown) + ' 次' : '') +
+        (lowCount > 0 ? '；其中 ' + fmt(lowCount) + ' 次只有模型自称在测量，无命令证据' : '')
+    }
 
     var bs = inj.bySignal || {}
     var total = Math.max(1, (bs.A || 0) + (bs.B || 0) + (bs.C || 0) + (bs.F || 0) + (bs.O || 0) + (bs.P || 0) + (bs.M || 0))
     $('signal-bars').innerHTML =
-      bar('A 同一文件连续盲改', bs.A || 0, total, 'a') +
-      bar('B 同一操作重复报错', bs.B || 0, total, 'b') +
-      bar('C 改完没有回路又动手', bs.C || 0, total, 'c') +
-      bar('F 同一目标上错误在变种 · 实验性', bs.F || 0, total, 'f') +
-      bar('O 同一组验证来回翻转 · 实验性', bs.O || 0, total, 'e') +
-      bar('P 补丁链：每轮修出下一个失败 · 实验性', bs.P || 0, total, 'd') +
-      bar('M 元闸门：同一回路连续无进展', bs.M || 0, total, 'g')
+      bar('A 同文件盲改', bs.A || 0, total, 'a', 'A · 同一文件重复盲改') +
+      bar('B 重复报错', bs.B || 0, total, 'b', 'B · 同一操作重复报错') +
+      bar('C 无验证再改', bs.C || 0, total, 'c', 'C · 改完没有回路又动手') +
+      bar('F 错误变种', bs.F || 0, total, 'f', 'F · 同一目标上错误在变种（实验性）') +
+      bar('O 验证翻转', bs.O || 0, total, 'e', 'O · 同一组验证来回翻转（实验性）') +
+      bar('P 补丁链', bs.P || 0, total, 'd', 'P · 每轮修出下一个失败（实验性）') +
+      bar('M 无进展', bs.M || 0, total, 'g', 'M · 元闸门：同一回路连续无进展')
 
     var outTotal = Math.max(1, reported)
     $('outcome-bars').innerHTML = reported === 0
-      ? '<div class="empty">还没有可统计的后续动作。</div>'
+      ? '<div class="empty">暂无后续动作</div>'
       : ['verify', 'search', 'read', 'edit', 'shell', 'method', 'other'].map(function (key) {
-          return bar(CLASS_LABEL[key], (first.byClass && first.byClass[key]) || 0, outTotal, CLASS_COLOR[key] || 'c')
+          return bar(CLASS_LABEL[key], (first.byClass && first.byClass[key]) || 0, outTotal, CLASS_COLOR[key] || 'c', CLASS_TIP[key])
         }).join('')
 
     var observed = Number(turned.observed) || 0
     var tTotal = Math.max(1, observed)
-    // 第三条以前算 `observed - turned.total`，但前两条只画了 verify / search ——
-    // 转到 read / edit / method 的那些既不在前两条、又已经被 turned.total 减掉，
-    // 于是三条之和永远小于 observed（实测 77.5%），看着像有 22% 的动作消失了。
-    // 现在每一类都单独画一条，最后一条兜住真正没转向的，之和恒等于 observed。
     var tbc = turned.byClass || {}
     var turnedSum = (tbc.verify || 0) + (tbc.search || 0) + (tbc.read || 0) + (tbc.edit || 0) +
       (tbc.shell || 0) + (tbc.method || 0) + (tbc.other || 0)
     $('turn-bars').innerHTML = observed === 0
-      ? '<div class="empty">这段日志早于 v0.2 埋点，还没有可统计的窗口数据。</div>'
-      : bar('窗口内转到 verify', tbc.verify || 0, tTotal, 'd') +
-        bar('窗口内转到 search', tbc.search || 0, tTotal, 'c') +
-        bar('窗口内转到 read', tbc.read || 0, tTotal, 'h') +
-        bar('窗口内转到 edit / shell / method / 其它', (tbc.edit || 0) + (tbc.shell || 0) + (tbc.method || 0) + (tbc.other || 0), tTotal, 'a') +
-        bar('窗口内没有转向', Math.max(0, observed - turnedSum), tTotal, 'b')
+      ? '<div class="empty">暂无可统计的窗口数据</div>'
+      : bar('转去测量', tbc.verify || 0, tTotal, 'd', '窗口内转到 verify 测量') +
+        bar('转去搜索', tbc.search || 0, tTotal, 'c', '窗口内转到 search 搜索') +
+        bar('转去读文件', tbc.read || 0, tTotal, 'h', '窗口内转到 read 读文件') +
+        bar('其它动作', (tbc.edit || 0) + (tbc.shell || 0) + (tbc.method || 0) + (tbc.other || 0), tTotal, 'a', '窗口内转到 edit / shell / method / 其它') +
+        bar('未转向', Math.max(0, observed - turnedSum), tTotal, 'b', '窗口内没有转向取得新事实')
     $('turn-note').textContent = observed === 0
-      ? '埋点上线前的注入不计入（那时还没有 change 行），现在说「没转向」是编数。'
-      : (turned.total || 0) + '/' + observed + ' 次在窗口内转去取得新事实' +
-        (turned.medianSteps !== null && turned.medianSteps !== undefined
-          ? ' · 中位 ' + turned.medianSteps + ' 步' : '')
+      ? ''
+      : (turned.total || 0) + '/' + observed + ' 转向' +
+        (turned.medianSteps !== null && turned.medianSteps !== undefined ? ' · 中位 ' + turned.medianSteps + ' 步' : '')
 
     var rows = d.recent || []
-    // 表格只保留最近 40 条（累加器为了常驻内存做的裁剪）。不说出来，
-    // 用户会拿表格里数出来的行数当总数，跟上面「闸门触发次数」对不上就以为算错了。
-    $('recent-note').textContent = rows.length === 0
-      ? '暂无记录'
-      : '只显示最近 ' + rows.length + ' 条（共 ' + fmt(inj.total || 0) + ' 条触发；' +
-        '更早的不在表里，但上面的统计全部计入）'
+    $('recent-note').textContent = rows.length === 0 ? '' : '近 ' + rows.length + ' / 共 ' + fmt(inj.total || 0)
     if (rows.length === 0) {
       $('recent').innerHTML = '<tr><td colspan="9" class="empty">暂无记录</td></tr>'
     } else {
@@ -887,81 +871,73 @@
           '<td class="mono" title="' +
             '最热文件本 turn 累计 ' + esc(r.worstEdits || 0) + ' 次 · ' +
             '自上次测量起连续 ' + esc(r.worstStreak || 0) + ' 次（A 的判据）；' +
-            '全 turn 累计变更 ' + esc(r.blind || 0) + ' 处（C 的判据：字节变了就算，跨文件相加；分不清是模型敲的还是工具敲的）">' +
+            '全 turn 累计变更 ' + esc(r.blind || 0) + ' 处（C 的判据：字节变了就算，跨文件相加）">' +
             esc(r.worstEdits > 0 ? '×' + r.worstEdits : '—') +
             (r.worstStreak > 0 ? ' <span class="tag a">盲×' + esc(r.worstStreak) + '</span>' : '') + '</td>' +
           '<td class="mono">' + esc(r.worstErrors > 0 ? '×' + r.worstErrors : '—') + '</td>' +
-          '<td>' + (r.searched === true ? '是' : r.searched === false ? '否' : '<span class="num" title="这一条注入的 outcome 行早于 v0.3.7，没有记录是否搜过">—</span>') + '</td>' +
+          '<td>' + (r.searched === true ? '是' : r.searched === false ? '否' : '<span class="num" title="这一条注入的 outcome 行较早，没有记录是否搜过">—</span>') + '</td>' +
           '<td>' + (r.cited === true
             ? '<span class="tag verify" title="模型自己写的话里复现了这条注入的独有片段">是</span>'
             : r.cited === false
-              ? '<span class="num" title="模型说话了，但没有复现这条注入的任何独有片段（只提了插件、或完全没提）">否</span>'
-              : '<span class="num" title="这一条还没有可判定的助手消息（cite 行早于 v0.3.8，或模型还没开口）">—</span>') + '</td>' +
+              ? '<span class="num" title="模型说话了，但没有复现这条注入的任何独有片段">否</span>'
+              : '<span class="num" title="这一条还没有可判定的助手消息">—</span>') + '</td>' +
           '<td class="mono">' + measuredCell + '</td>' +
           '</tr>'
       }).join('')
     }
 
-    // 横幅只说「现在」：只数最后一次 apply 之后发生的失败。
-    // 历史里挂过一次、修好之后仍永久染红，会让面板说「插件当前被关闭」
-    // 而它明明在跑 —— 那比没有面板更坏。全量计数仍留在 log.disabled 等字段，
-    // 并在页脚如实写成「历史日志里记过」。
-    var cur = lg.current || {}
+    // 横幅只报「当前世代」的故障；历史关闭 / 失败与口径风险单独进数据提示条。
     var curDisabled = Number(cur.disabled) || 0
     var curSkillFailed = Number(cur.skillFailed) || 0
     var curPanelFailed = Number(cur.panelFailed) || 0
-    var sincePrefix = cur.since ? '最后一次加载（' + esc(cur.since) + '）之后，' : ''
-    // 老 API（没有 current 段）只能退回全量口径：宁可多报，也不把真实故障咽下去。
+    var sincePrefix = cur.since ? '本次加载（' + esc(cur.since) + '）后：' : ''
     if (lg.current === undefined || lg.current === null) {
       curDisabled = Number(lg.disabled) || 0
       curSkillFailed = Number(lg.skillFailed) || 0
       curPanelFailed = Number(lg.panelFailed) || 0
-      sincePrefix = '日志里有 '
+      sincePrefix = '日志记录：'
     }
 
+    var errBox = $('error')
     if (curDisabled) {
-      $('error').hidden = false
-      $('error').textContent = sincePrefix + '记了 ' + curDisabled + ' 条 disabled by config —— 插件当前被关闭。'
+      errBox.hidden = false
+      errBox.textContent = sincePrefix + '插件已被配置关闭（disabled by config × ' + curDisabled + '）。'
     } else if (curSkillFailed) {
-      $('error').hidden = false
-      $('error').textContent = sincePrefix + '记了 ' + curSkillFailed + ' 次技能注册失败，闸门本身不受影响。'
+      errBox.hidden = false
+      errBox.textContent = sincePrefix + '技能注册失败 × ' + curSkillFailed + '（闸门本身不受影响）。'
     } else if (curPanelFailed) {
-      $('error').hidden = false
-      $('error').textContent = sincePrefix + '记了 ' + curPanelFailed + ' 次面板路由挂载失败 —— 闸门可能仍在工作，但读数面板没挂上。'
+      errBox.hidden = false
+      errBox.textContent = sincePrefix + '面板路由挂载失败 × ' + curPanelFailed + '（闸门可能仍在工作，面板未挂上）。'
     }
 
-    // 历史归历史：不染红，但要如实说明它存在，否则「0」会被读成「从来没出过事」。
     var stale = (Number(lg.disabled) || 0) - curDisabled +
       (Number(lg.skillFailed) || 0) - curSkillFailed +
       (Number(lg.panelFailed) || 0) - curPanelFailed
     var notes = []
     if (stale > 0) {
-      notes.push('另外，历史日志里还记着 ' + stale + ' 条更早的关闭 / 挂载失败（都在最后一次加载之前），已被当前这次加载取代；它们不代表现在的状态。')
+      notes.push('历史日志里另有 ' + stale + ' 条更早的关闭/挂载失败，均发生在本次加载之前，不代表当前状态')
     }
-    // markers=0：日志里既没有 apply 也没有 disabled，读到的只是一段片段。
-    // 这时候「没有红条」不等于「现在健康」，得说出来，不能默认绿灯。
     if (lg.current === undefined || lg.current === null) {
-      // 页面是每次请求现读的，插件模块不是。改完代码但还没重启时，
-      // 新页面会拿到旧 API（没有 current 段）—— 说出来，别让它看起来像健康。
-      notes.push('这个页面比插件新：API 还没有 <code>log.current</code> 段（插件需要重载才会用上新代码）。上面的红条按老口径判断，可能误报。')
+      notes.push('这个页面比插件新（API 尚无 log.current 段）：请重载插件；上方状态按旧口径判断')
     } else if ((Number(cur.markers) || 0) === 0) {
-      notes.push('这份日志里没有 <code>apply</code> 行，认不出是哪一次加载之后的记录 —— 上面这些数字只是读到的片段，不能当作「现在健康」。')
+      notes.push('日志里没有 apply 行（认不出是哪一次加载之后的记录），上方数字只是片段，不能当作「现在健康」')
     }
-    // 测试夹具污染：会话名是 `s1` / 五字符短名的那批（2026-11-28 那次的指纹）。
-    // 只提示、不剔除 —— 上面的统计仍然含它们，所以要说清楚「数字里有水分」。
     var testSessions = lg.testSessions || []
     if (testSessions.length > 0) {
-      notes.push('这份日志里有 ' + testSessions.length + ' 个会话名像测试夹具（<code>' +
-        esc(testSessions.slice(0, 3).join(', ')) + (testSessions.length > 3 ? ' …' : '') +
-        '</code>）。它们已计入上面的统计，读数会因此偏移；用 <code>BETTER_DEBUG_TEST=1</code> 跑测试可以从源头避免。')
+      notes.push('日志混入 ' + testSessions.length + ' 个疑似测试会话（' +
+        testSessions.slice(0, 3).join(', ') + (testSessions.length > 3 ? ' …' : '') +
+        '），已计入统计；测试请带 BETTER_DEBUG_TEST=1')
     }
-    $('hist-note').innerHTML = notes.length > 0 ? ' ' + notes.join(' ') : ''
+    var hn = $('hist-note')
+    hn.hidden = notes.length === 0
+    hn.textContent = notes.join('；')
+    hn.title = ''
   }
 
   function fail(message) {
     var box = $('error')
     box.hidden = false
-    box.innerHTML = '读不到数据：<code>' + esc(message) + '</code><br>可能原因：<code>logFile</code> 指向的目录不可写，或 profile 的 <code>cordis.patch.yml</code> 里 better-debug 这一条被 <code>enabled: false</code> 关掉了。DSH 日志里若有 <code>better-debug: 写不进日志</code> 的 warn，就是前者。'
+    box.innerHTML = '读取数据失败：<code>' + esc(message) + '</code><br>请检查日志文件是否可写，以及配置中 better-debug 是否被禁用。'
   }
 
   function load() {
@@ -977,11 +953,9 @@
       .catch(function (e) { fail(e && e.message ? e.message : String(e)) })
   }
 
-  // 重置：POST 一行标记，成功后立刻用响应体里的新数字重画，不等 5 秒轮询。
-  // 二次确认是必要的 —— 按钮就在页面顶部，误点会让正在观察的一次事故现场
-  // 从数字里消失（虽然日志还在）。确认框里写清「不删日志」，避免用户以为会丢证据。
+  // 重置只追加标记、不删日志；二次确认写清后果，防止误点抹掉正在观察的现场。
   $('reset').addEventListener('click', function () {
-    if (!window.confirm('把面板上的计数归零？\n\n日志文件不会被删除或截断：会追加一行 reset 标记，之后的统计从零开始，旧记录仍然留在文件里可以 grep。')) return
+    if (!window.confirm('把面板上的计数归零？\n\n日志文件不会被删除或截断：只追加一行 reset 标记，旧记录仍可查。')) return
     var btn = $('reset')
     btn.disabled = true
     fetch('/better-debug/reset', { method: 'POST', cache: 'no-store' })
