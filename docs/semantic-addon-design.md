@@ -1,0 +1,261 @@
+# 语义判据边界与可选语义增强扩展设计定稿
+
+> **状态**：设计定稿（2026-12-25，基于 v0.5.2 代码与当日本机真机日志全量实测）。
+> **效力**：本文是「机械化判据 vs 语义模型」相关后续实现的唯一依据。此前讨论与本文冲突之处（包括讨论中被数据推翻的早期建议），一律以本文为准。
+> **范围说明**：本文包含两部分——（A）主包内纯机械判据的收口改进；（B）可选「语义检测增强扩展」（独立下载、默认关闭、默认安装不带）。第一部分不依赖第二部分。
+
+---
+
+## 一、范围与不变量（不可突破的红线）
+
+1. **默认安装形态完全不变**：主 npm 包保持纯 ESM、零模型运行时与模型权重依赖，默认配置下行为与现役纯机械判据一致；默认不调外部 LLM、不读模型输出做判据、不发起推理网络请求。
+2. **「默认下载不带」的实现纪律**：语义扩展及其运行时**严禁**写进主包 `dependencies` 或 `optionalDependencies`（`optionalDependencies` 在默认 `npm install` 时同样会尝试拉取）。只能由用户显式安装到独立目录，主包在开关打开时用运行时动态 `import()` 从约定本地路径加载。
+3. **验证与清账永远归机械事实**：任何语义模型（句向量 / cross-encoder / NLI）的输出**一律不得**修改 `blindWrites`、`verifies`、`settled`、`measureArmed`，不得清零 P / M / O 的计数或补丁链。语义信号只允许影响「叫不叫 / 催不催 / 候选轮过滤 / 只读计量」。
+4. **三态回退契约**：扩展未安装、未加载完成、推理超时、抛异常或返回非法向量时，一律按「无证据（`null`）」处理并**静默回退纯机械路径**。不抛错到事件链、不阻塞 `pre-step`、不消耗任何闸门预算。
+5. **离散化后才进状态机**：向量相似度在主包纯函数里换算成确定的离散判定（含模糊沉默带），状态机只读布尔或枚举值，不存浮点状态。测试用固定桩向量即可 100% 覆盖状态分支。
+6. **文案与证据同口径**：注入文案只声称当前判据实际测到的事实。若失败前提放宽为「非零退出码失败」，文案不得再写死「失败面没有缩小」；随附的 `targets` / `sample` 证据字段必须对应真实观测。
+7. **沿用 `KNOWN-ISSUES.md` 纪律**：每项行为改动带先红后绿的回归测试；新口径一律先 `shadow` 攒真机样本并人工核精度，达标后才讨论开启；不在缺少回放依据时改判据阈值。
+
+---
+
+## 二、讨论定稿的方法论结论
+
+### 2.1 「机械化拟合语义」错在哪一层
+
+在「不调 LLM、不改 agent loop、判据不读模型输出」的非目标下，用机械谓词逼近语义是既定前提。**问题不在机械化本身，而在「代理变量层级错置」**：把只在特定条件下成立的机械代理，当成语义结论交给硬闸门去清账、解武装或清链。
+
+代码中已经做对、必须保持的做法：
+- `obtains` / `verifies` 两轴拆分，`settled` 补 `checked`（`--fix`、只打印探针不再洗白验证）；
+- 内联 Python `assert` 只给 `obtained` / medium（承认语法有 `assert` ≠ 断言真执行且覆盖改动）；
+- `injectionQuoteRatio` 从判据降为只读计量；`selfReport` 因观察效应默认关闭；M 默认 `metaGate: 'shadow'`；
+- 同轮 `watch-settled` 保守丢弃、`errorTargetFromArgs` 抽不出目标就不进族（「沉默是安全方向」）。
+
+### 2.2 「纯机械更稳吗」要分三种稳定
+
+| 稳定的含义 | 纯机械判据 | 句向量 / NLI |
+|---|---|---|
+| 同一份输入每次结果一致（可复现、可回归测试） | **绝对稳定**，`rule=` 可解释、测试毫秒级钉死 | 基本稳定但有边界浮点抖动（量化精度、模型版本、阈值边上的样本会翻面） |
+| 输入换种措辞/包装但本质没变，结果是否不变（抗表面扰动） | **确定性地脆**（换管道、换包装串就稳定地判错，且不报错） | **平滑稳定**（对换词复述天然鲁棒，这正是它的价值） |
+| 语义细微差异能否敏感区分、退化是否可观测 | 对关键字/语法敏感；随工具文案漂移但 `rule` 匹配率/`opaque` 可观测、可补规则修复 | 对同话题细粒度差异钝感（`mutex` vs `CAS`、否定词）；分布漂移平滑且静默 |
+
+**定稿架构 = 确定性机械骨架 + 可插拔软传感器**。软传感器只提供向量，离散化阈值、模糊沉默带、超时回退、状态机流转全部在主包，使外层骨架仍保持可测与可复现。
+
+### 2.3 M 的本质分工与模型选型
+
+- **M 本来就是「闹钟 + 外包给模型自省」架构**：`metaMessageText`（`lib/text.js`）让模型自己写「共享假设清单 + 机制不同的方案 + 缺什么现场」。插件负责的是**前一步何时叫醒**；叫醒后的语义自省由宿主 LLM 自己完成，插件与 NLI 都不替它找假设。
+- **第一期模型选型只用 bi-encoder 句向量**：
+  - 文本只编码一次、向量可缓存，历史比对是微秒级余弦点积；cross-encoder 每对重算且不可缓存向量，成本高一个量级；
+  - NLI 的 `entailment/neutral/contradiction` 标签不适合「共享假设是否改变」（`neutral` 几乎无区分力，且 entailment ≠ 同一根因）；
+  - M 前一步的「方案意图是否重合」与引用率的「语义复述匹配」**复用同一个 bi-encoder 模型**，第一期扩展只需分发一份小权重，不下载 cross-encoder 或 NLI 权重。
+
+### 2.4 外部 LLM API judge 定为非目标
+
+读 reasoning 文本本身零 API 费用（`lib/index.js` 处理 `assistant/message` 时已在读取 `reasoning` block 供 `cite` / `selfReport` 使用），但调外部 LLM API 做默认判官存在四个硬障碍，**定稿不实现**：
+1. 每步全量调用 token 成本 O(步数²) 增长，延迟追不上 `pre-step`；
+2. 撞 `package.json` / README「不调 LLM」的产品声明，以及市场 `awesome-dsh-plugin` 的 `dsh-trust-check` / 能力申报审查；
+3. reasoning 自述会诱发 Goodhart「自述洗白」（与当年 `description-intent` 自述「测试一下」被降权的教训同构）；
+4. 用户 reasoning 外发隐私与配额消耗需额外知情授权，破坏「装了就离线管用」的信任契约。
+
+---
+
+## 三、真机实测依据（2026-12-25 本机回归现实）
+
+### 3.1 样本与方法
+
+- **宿主会话语料**：`~/.dsh/sessions/` 下全部 **1,619** 个 `.zstd` 会话事件文件（Node `zlib` 多帧解压全部成功），按 `会话ID + callId` 去重分叉/种子会话后共 **179,457 次工具调用**、**112,176 条带 `command` 的 shell 命令**。
+- **判据版本**：直接调用本仓 v0.5.2 的 `measureVerdict`（传入原样 `DEFAULT_MEASURE_COMMANDS`、`measureIntent`、`measureScripts` 默认正则）、`errorFingerprint`、`failureSetOf`、`isOpaqueFailSet`、`exitCodeOf`。
+- **生产插件日志**：`~/.dsh/logs/better-debug.log`、`.log.1`、`.log.baseline`，用项目 `parseLog()` 解析（裸正则会被载荷里的 `status=` 污染，复现了 `lib/panel.js` 已记录的「缺陷 F」教训，不采用裸正则结果）。
+- **口径局限**：语料以本机 Windows / Node / DSH 插件开发生态为主，外推到其他语言生态前需重新抽样；下文「核心测试目标键」的离线统计使用近似提取规则，正式实施以带回归测试的解析函数为准。
+
+### 3.2 关键实测数字
+
+| 指标 | 实测值 | 说明 |
+|---|---|---|
+| 全部 shell 命令的 `measureVerdict` 分布（112,176 条） | `not-measurement` 89.1%（99,928）；`description-intent` 3.9%（4,403）；`masked-exit` 3.1%（3,473）；`probe-script` 2.0%（2,246）；`command-whitelist` 1.9%（2,093）；**`partial-scope` 0.02%（22 条）** | `command-whitelist` 即 `verifies=true` 主力来源 |
+| 测试 runner 提示子集（5,060 条，正则匹配测试命令/入口，不含仅 `node --check`） | **`masked-exit` 60.5%（3,059）**；`not-measurement` 18.0%（909）；`command-whitelist` **16.9%（853）**；`probe-script` 3.0%；`partial-scope` **0.4%（21 条）** | 测试命令里约六成被管道/重定向遮蔽退出码 |
+| 连续测试类命令（含 `--check` 提示子集，6,561 对） | 整串完全相同 **1.3%**；剥 `cd` 与管道尾后相同 **3.8%**；指向同一测试目标 **31.6%** | 同一回路大量重跑，但命令包装串几乎次次不同 |
+| 干净 `verifies=true` 序列（1,995 对相邻项，来自 83 个含 ≥2 次干净验证的会话） | 整串相同 **0.8%**；会话内命令串去重后唯一占比均值 **98.1%** | 字符串 `measureKey` 在真机里近乎每轮新建系列 |
+| 同目标连续失败重试对（106 对，23 个会话） | **95.3%（101 对）命令包装串改变**；`failureSetKey` 完全相同 **0 对**（剥 PowerShell 回显行后仅 1 对相同）；`errorFingerprint` 相同仅 1 对 | 换的是 `tail` 行数、`Select-String` 过滤词、重定向文件等管道包装，每次漏出的可见摘要行不同 |
+| 失败测试输出的失败集合可解析性（394 次失败） | `opaque`（空失败集合标记）**25.9%（102 次）**；满足 `!opaque && failSet.size > 0` 仅 **48.2%（190/394）** | 管道截断使失败详情物理丢失，非文字修辞变化 |
+| 当前生产日志（主文件 + `.1` 的 1,137 次 `execution`） | `ordinary-execution` 95.5%；`command-whitelist` 仅 **9 次**，`masked-exit` **12 次**；注入仅 `A` 5、`C` 2 | 近期真机里干净白名单验证本身很稀少 |
+| 含 `.baseline` 的长窗口注入分布 | `C` 56、`A` 44、`B` 15、`M` 6（旧口径）、`P` 2，`O` / `F` 为 0；`meta-shadow` 为 **0** | O / F 与 M 的 shadow 在现存日志窗口几乎无到达 |
+| `bash` 管道 `masked-exit` 抽查 | 如 `node test/panel.mjs 2>&1 \| tail -25`，末尾宿主报 `[Command finished with exit code 0]` | bash 未开 `pipefail` 时管道退出码物理上就是 `tail` 的 0——判 `masked-exit` **不是误判，是防线** |
+| reasoning 数据可得性（165,661 条 assistant 消息） | **74.4%** 含 >30 字符 `reasoning` block（有 reasoning 时平均约 2,545 字符），覆盖 **61.2%** 的会话 | 读 reasoning 有数据基础，但仅在显式开启扩展后用于判据 |
+
+### 3.3 被数据推翻或收回的早期假设（留档防回潮）
+
+1. **「`partial-scope` 误伤精准局部测试是首要矛盾」——降级**。实测在测试命令中占 0.4%、全部 shell 中占 0.02%，远非主要矛盾。精准测试局部清账只作为 P-M3 清账半径观测后的附属议题。
+2. **「`measureKey` 用句向量相似度连续分数归并」——收回**。实测反例：`node --check lib/panel.js && node test/panel.mjs ... | tail -5` 与 `node --check lib/index.js && node test/sim.mjs ... | tail -8` 字符串相似度达 **0.904**，但测的是不同测试文件。相似度阈值会把不同测试并入同一回路，直接制造 O（振荡）误报。改走纯机械结构键（见 P-M1）。
+3. **「用 NLI 判『本次改动已被验证』替代 `inPlace`」——否决**。测试是否覆盖改动是运行时因果事实（mock、恒真断言、`import dist`、未执行分支），NLI 只能按文本表面相似给高置信伪判断。`inPlace` 的真问题是一次清账的爆炸半径过大（全清 `blindWrites`），用收窄清账半径解决，不换概率判官。
+4. **「报错同根因 NLI / cross-encoder 优先做」——推迟为后期可选实验**。实测重试指纹分裂的主因是**管道截断丢失失败正文**（premise 里根本没有失败行），不是措辞改写；被切掉的信息 NLI 也读不回来。且代码中 `errorFingerprint` 已做多轮包装清洗，通用 NLI 做 stderr 同根因还需句式包装且 `entailment` 不等于同根因。
+5. **「读 reasoning 每步调外部 LLM judge / 默认语义判官」——定为非目标**（见 §2.4）。
+
+---
+
+## 四、主包纯机械改进（不依赖扩展，独立交付）
+
+### P-M1 新增核心测试目标键 `measureTargetKey`（不动 O/P 现役 `measureKey`）
+
+- **影响面约束**：现役 `measureKey(tool, args, cwd)`（`lib/index.js`）同时被 O（振荡系列 `s.measureSeries`）、P（`repairSeriesKey` 补丁链归属）与 M 使用。直接改它的返回值会在无回放的情况下同时放大 O 与 P 的触发率，**不在本批顺带改动**。
+- **定稿方案**：新增独立纯函数 `measureTargetKey(tool, args, cwd)`，只供 M 新观测口径使用（O/P 继续用旧 `measureKey`）：
+  - 提取对象：命令中的测试执行头（对齐 `MEASURE_HEAD` 覆盖的 runner 形态：`npm/pnpm/yarn/bun` 的 `test|verify`、直接测试 runner、`python -m pytest|unittest`、`node --test`、`node test/...`、`go test`、`cargo test` 等；`node --check` 若参与单列前缀）。
+  - 机械剥离：前导 `cd` / `pushd` 段（目录另存 `scope` 归一化后参与拼键）、`2>&1` 重定向、末尾 `| tail ...` / `| head ...` / `| Select-Object ...` 等纯输出截断管道与临时文件重定向。
+  - 拼键格式：`${toolClass}|${runnerKey}|${normTarget}|${scope}`。对「同一 runner 同一测试目标但参数或管道尾不同」返回相同键。
+  - **不并键红线**：`node test/panel.mjs` 与 `node test/sim.mjs`、`npm test` 与 `pytest` 必须返回不同键；抽不出明确测试目标时返回空串（表示不适用该键），**禁止退化成「整个目录所有命令一把合并」的粗键**。
+
+### P-M2 M 的 `meta-shadow-v2` 宽口径并行观测（只落盘，不开口）
+
+- **目标**：验证「放宽脆入口后能否解决 M 的样本饥荒」，同时测精度，不改现役 M 判据与现役 `meta-shadow` 行。
+- **观测口径**：在 `metaGate: 'shadow'` 开启时（或显式配置 `metaShadowV2: true` 默认跟随 `metaGate === 'shadow'`），并行计算两组候选并落日志行 `meta-shadow-v2`：
+  1. **目标回路键**：用 P-M1 的 `measureTargetKey`（替代整串命令 `measureKey`），同时记录 `target` 与 `scope`。
+  2. **失败事实分两种对照口径写在同一行**：`exitOk=0/1`（本轮该回路工具结果为失败，取非零退出码 / `isError` 事实，**不受管道截断后文本内容影响**）与 `setOk=0/1`（同时满足旧 `!opaque && failSet.size > 0` 且集合不收缩）。两种口径各自维护候选轮计数（`exitRounds` / `setRounds`），一行同时落出便于离线对比。
+  3. **写入关联修正（修全局 `writeSeq` 粗口径）**：现役 M 用 `s.writeSeq > series.mWriteSeq` 判「这轮改过东西」，而 `s.writeSeq` 在任何写入时都 +1（改无关 README 也算进原失败的试错轮）。`meta-shadow-v2` 统计「轮间有写入」时，只统计**写入路径与目标回路关联目录匹配（或同会话根目录下非排除路径，由 `watchPaths` / `noteWrite` 记录提供）**的轮次；若实现期关联成本过高，第一期可先同时落 `anyWriteRounds` 与 `localWriteRounds` 两个计数用于离线对照，不预设哪一个直接上线。
+- **面板与解析兼容（必做）**：
+  - `lib/panel.js` `parseLine()` 对未识别行型兜底返回 `{ kind: 'other', text }`，而 `aggregate` 的 `push` 对非 reset 行会执行 `total += 1`（计入 `log.lines`）。若不给 `meta-shadow-v2` 显式分支，影子行会被面板当成普通 `other` 日志行计入行数。
+  - 因此必须在 `parseLine()` 为 `meta-shadow-v2`（顺带补上现役漏解析的 `meta-shadow`，若改动会影响既有行数测试则只给新行加分支并在测试中固定预期）加显式解析分支，并在 `push` 开头对 `meta-shadow` / `meta-shadow-v2` 显式 `return`（与 `reset` 行同样不计 `total`、不进任何其它指标桶），配回归测试断言「喂入 N 条 shadow 行后 `log.lines` 不变、所有指标不变」。
+  - 同步检查 `compactLogLine`：非 execution 行原样进 `.baseline`，shadow 行本身较小且重放后同样走 `push` 跳过，计数不受影响；`readTrialRecords` 只读 `trial`/`execution`/`inject`，天然忽略新行型。
+
+### P-M3 验证清账的「爆炸半径」观测先行（本批不改默认清账行为）
+
+- **现状与风险**：`settled = ok && checked && (cleared > 0 || s.ptcWrites > 0 || inPlace)` 一旦为真执行 `s.blindWrites = 0`（`lib/index.js` `settleMeasure`）。一次与改动无关的 cwd 全量绿测试可能把多文件盲改一笔勾销；但放宽 `masked-exit` 或给语义模型清账权是绝对禁止的替代方向。
+- **定稿（只做观测与后续评估依据）**：
+  - 绿测量触发 `settled` 清零时，在 `measure` 行追加可选字段 `blindBefore=<N>` 与 `amnesty=<inPlace|dirs|ptc|mixed>`（记录清账前的盲改计数与走通的哪条分支），不改任何清零逻辑与既有字段解析（`scanFields` 对额外键值兼容，`measure` 在 `parseLine` 中按固定键提取，需回归测试确认新键不破坏 `measure` 字段解析）。
+  - 攒真机数据回答「`inPlace` 清账中 `blindBefore` 分布与后续短期内原文件是否继续失败」，有回放依据后再另立「按覆盖范围局部清账」的行为变更提案，不在本文默认行为里预授权。
+
+---
+
+## 五、可选「语义检测增强扩展」工程契约
+
+### 5.1 分发、目录与模型权重
+
+- **独立交付**：扩展做成独立 npm 包（建议名 `dsh-better-debug-semantic`），包含适配器入口、推理运行时依赖（优先 WASM 路线避免原生 `.node` 编译与 postinstall 二进制下载失败）与安装/校验脚本。它有自己的 `package.json` 与依赖，与主包依赖完全隔离。
+- **安装方式（二选一，效果等价）**：
+  1. 官方安装命令把扩展 `npm install --prefix <extDir>` 到约定目录；或
+  2. 从 GitHub Release 下载扩展打包压缩包解压到 `<extDir>`。
+  约定 `<extDir>` 为 `process.env.DSH_HOME || join(homedir(), '.dsh')` 下的 `better-debug-semantic/`（即 `<DSH_HOME>/better-debug-semantic/`），主包约定唯一入口文件为 `<extDir>/adapter.mjs`（由安装器/包安装脚本放置或链接）。主包只认这一个本地绝对路径。
+- **模型权重**：第一期只分发/下载一个 int8 多语句向量模型（目标权重体积 **30–60 MB 级**，具体型号经 Phase 0 金标实测中英混排余弦分布后确定并钉死版本与 SHA-256）。权重落在 `<extDir>/models/<modelId>/`，下载先写临时文件、SHA-256 校验通过后再 `rename` 原子落盘，失败删除临时文件。模型绝不打进主包 `files` 或扩展 JS 的 npm 代码包里（可用扩展的 postinstall 或显式 `install-model` 脚本下载；注意 postinstall 下载国内网络可能失败，推荐**显式安装模型命令**而非静默 postinstall，失败可重试）。
+- **主包依赖声明**：主包 `package.json` 不出现任何扩展包或 ONNX 依赖（含 `optionalDependencies`）。
+
+### 5.2 配置与主包加载契约
+
+- 配置归一化进 `normalizeConfig`（沿用现有 `num` 钳制风格）：
+
+```js
+// config.semantic（默认全关）
+semantic: {
+  enabled: rawSemantic.enabled === true,           // 默认 false：不做任何扩展文件 IO，不读 reasoning 进判据
+  mode: rawSemantic.mode === 'assist' ? 'assist' : 'shadow', // 默认 'shadow'；'assist' 须扩展加载成功且显式指定
+  dir: typeof rawSemantic.dir === 'string' ? rawSemantic.dir.trim() : '', // '' = 默认 <extDir>
+  timeoutMs: num(rawSemantic.timeoutMs, 1500, 100, 10000)   // 单次扩展推理超时上限
+}
+```
+
+- 非布尔 `enabled`、非法 `mode` 值等显式传入但非法的配置，按现有告警惯例收集到 `apply` 时 warn 一次并回默认（不静默忽略让人以为生效）。
+- 主包新增薄封装模块 `lib/semantic.js`（位于 `lib/` 内，自动被 `files: ["lib/"]` 覆盖）：
+  - 仅当 `cfg.semantic.enabled === true` 时，用 `pathToFileURL(<entryAbsPath>).href` 动态 `import()`，并调用导出工厂 `createSemanticEngine({ modelDir, threads: 1, timeoutMs })`。
+  - 模块不存在、`import()` 失败、`createSemanticEngine` 抛错或超时：进程内标记本次不可用，落一条 `semantic-unavailable reason=<code>` 诊断行（每进程一次），此后全部走纯机械路径，**不在每次 `pre-step` 反复重试 `import()`**。
+  - 引擎就绪前（模型加载中）：接口调用一律立即视为未命中返回 `null`（后台预加载，不阻塞任何调用方）。
+
+### 5.3 最小接口契约：扩展只产向量，余弦与判据全留主包
+
+**职责划分**：扩展只做「一批短文本 → 一批向量」。切句、模板剔除、质心、余弦相似度、阈值离散化、向量缓存全部在主包纯函数中实现。这样主包测试只需桩 `embed` 返回固定向量即可 100% 覆盖判据分支，无需扩展在场。
+
+```js
+// <extDir>/adapter.mjs 约定导出（JSDoc 契约）
+/**
+ * @param {{ modelDir: string, threads: number, timeoutMs: number }} options
+ * @returns {Promise<{
+ *   embed: (texts: string[]) => Promise<Array<number[]> | null>,
+ *   dispose?: () => Promise<void>
+ * }>}
+ */
+export async function createSemanticEngine(options) { /* ... */ }
+```
+
+- **主包侧调用纪律**：
+  - 所有 `embed` 调用经主包一个串行 Promise 队列与超时计时器（`Promise.race` + `timeoutMs`）包裹；超时/异常结果统一归一为 `null`。迟到的结果被丢弃（按单调 `requestId` 校验），不写回缓存覆盖新结果。
+  - 向量在主包做 L2 归一化后以 `Map<contentHash, Float32Array>` 缓存（上限 512 条，超上限按插入序淘汰最老项），历史余弦比对直接用缓存向量点积。
+  - **同步路径绝不 await 推理**：在 `pre-step` 等同步判据点，只读取已缓存向量算余弦；缓存未命中时返回 `unknown` 并把文本投给后台异步预编码，供后续步骤使用。
+
+### 5.4 扩展内部运行时约束（实现侧硬要求）
+
+- 使用 `worker_threads` 单 worker（扩展模块级单例，多个引擎请求复用同一 worker，模型只加载一次），主包层同样保证全进程只 `createSemanticEngine` 一次。
+- 推理线程限制为 1（ONNX `intraOpNumThreads: 1`；WASM `numThreads: 1`），避免占满用户多核。
+- worker 崩溃（`exit` 非 0）或通道断开时，后续 `embed` 全部 resolve 为 `null` 并停止重连风暴（最多后台重试 1 次后永久停用至下次进程启动）。
+- 扩展入口按纯 ESM 编写（`.mjs`），Node >= 20 兼容。
+
+### 5.5 第一期用途 A：M 前一步语义轴（A 轴）
+
+- **reasoning 读取前提**：只有 `cfg.semantic.enabled === true` 时才从 `assistant/message` 的 `reasoning` blocks 提取文本；`enabled: false` 时主包维持现状（仅在有 pending 注入时按原 `cite`/`selfReport` 逻辑处理），判据层完全不读 reasoning。
+- **输入清洗（主包纯函数，带单测）**：
+  1. 拼接该条消息的 `reasoning` blocks 文本；
+  2. **剔除模板复述行**：剔除与 `HEADER`、`SIGNAL_TEXT`、`metaMessageText(0)` 等模板行相同或高度字面重合的行（防止模型复述注入把不同 reasoning 的向量人为拉高到虚假重合）；
+  3. 机械切句，只取**尾部 1–2 句**作为「当前方案打算句」参与编码（剥掉背景铺垫和中间已被否定的分支）。
+- **向量比较与离散化（主包纯函数，返回三态）**：
+  - 以本轮候选回路开始时的方案向量均值作为**锚点质心**，计算当前打算句与锚点质心的余弦 `simAnchor` 与相邻打算句余弦 `simPrev`；
+  - 返回三态：`stay`（持续高重合，仅高阈值区采信）/ `shift`（连续 2 段显著低于离开阈值）/ `unknown`（模糊中间带、向量不足或推理未命中，一律视同无证据）；
+  - 具体 `θ_high` / `θ_low` 数值**不在本文拍脑袋写死**，由 Phase 0 金标分布实测定稿后写为主包常量并配注释与测试；第一期不对用户开放阈值微调配置（防未标定乱调）。
+- **权限与动作边界（用函数签名物理隔离写权限）**：
+  - 语义辅助逻辑实现为**纯函数**：输入只给「状态只读快照 + 离散化语义三态」，返回建议对象 `{ skipRound?: boolean, suggestCandidate?: boolean }`；**函数签名根本不接收会话状态对象 `s`**，从代码结构上封死它直接改 `blindWrites` / `verifies` / `mRounds` 的可能。
+  - `mode: 'shadow'`：把离散化结果作为 `sem=stay|shift|unknown` 字段追加到 §P-M2 的 `meta-shadow-v2` 行（另加 `mTimeMs=<主包本轮向量比较耗时>` 或加载状态），只落盘不改任何行为。
+  - `mode: 'assist'`（仅在 `shadow` 真机精度人工核达标后允许用户显式开启）：
+    - `skipRound` 只允许作用于 M 的候选轮计数：当候选轮为 `shift` 时**挂起该轮（不计入也不清零既有计数）**；`unknown` 不触发挂起也不主动加票。
+    - `suggestCandidate` 只允许在「机械非零失败（C）+ 语义持续重合（`stay`）+ 机械代码改动幅度小（B，用该轮 hunk/文件改动集中度或字符变更量阈值判定）」三路同时成立时提出候选；即使建议开口，仍必须经过现役 M 的所有预算、幂等、`fired` 与 `deliver` 检查，且注入文案使用与证据一致的措辞（不得虚构 `failSet` 收缩信息）。
+    - **永不触碰**：`blindWrites` 清零、`verifies` 改写、`measureArmed` 解除、P/O 的任何计数。
+
+### 5.6 第一期用途 B：引用率向量口径对照（只读计量）
+
+- 复用同一个 `embed` 引擎，对「待引用注入的观察句」与「模型该次回复中剔除模板复述后的文本」分别编码算余弦，得到向量口径的引用判定建议。
+- 落盘方式：`cite` 行追加**可选无空格字段**（如 `semQuoted=yes|no|unknown` 与 `semScore=<三位小数>` 或缺省 `-`）；在 `lib/panel.js` `parseLine` 的 `cite` 分支解析为可选属性（老日志没有则为 `undefined`，绝不伪造成 `false`），加 `parseLog` 回归测试。
+- 第一阶段**不改变**面板现有 `citation` 比率的分母与展示口径，只作为日志附加列供离线对比；验证它能明显修复「79.5% 独有 gram 不可达」且误把无关话判为引用后再另立面板展示提案。
+- 注意时效：向量可能在模型下一轮消息到达时尚未编码完成——对 `cite` 这种事后计量可以**异步计算后补写一行 `cite-sem` 或在落盘队列里延迟补齐**，但**同样必须先给 `cite-sem` 加 `parseLine` 分支并在 `push` 跳过**，不污染面板 `total`。若不愿增加行型，则只对同步缓存已命中的样本写 `cite` 附加字段（未命中写 `semQuoted=unknown`），实现更简单且无后补乱序问题——**定稿采用后者（同步读缓存，未命中写 `unknown`），不做迟到补写行**。
+
+### 5.7 后期可选预留（第一期不实现、不下载权重）
+
+- cross-encoder 报错同源精排：仅在将来能稳定拿到未截断完整报错正文、且扩展明确增加独立开关与独立模型目录时再评估；优先专用相似度/重复对训练 cross-encoder，不直接用通用 NLI `entailment` 判同根因。
+- 本地句向量做「动作向量的几何相似度」辅助 diff 判断：非必需，第一期代码动作轴（B）用纯机械 diff 指标即可。
+
+---
+
+## 六、合规、隐私与市场分发
+
+- **本地推理、零运行时外发**：扩展只在用户显式安装扩展包与下载模型权重时访问钉死的包源/Release URL；运行期不上传任何文本、reasoning、日志，不消耗任何模型 API token。
+- **文档表述**：主包默认形态继续完全符合「不调 LLM、不读模型输出做判据」。在 README 增加一小节「可选本地语义增强扩展（默认关闭）」说明：它只在本机跑向量模型、需要显式安装扩展并设 `semantic.enabled: true`、语义信号不参与验证清账。`package.json` 顶层 description 保持不动（描述默认产品形态依然准确）。
+- **市场条目**：`awesome-dsh-plugin` 的 `data/plugins/Leonlee114514__dsh-better-debug.yml` 主条目 `tarball` 只指向主包 Release 附件，与扩展独立发版互不影响；扩展若上架市场则走它自己的独立条目与信任审查。若用户在安装扩展后遇到市场 `dsh-trust-check` 或宿主能力审计问题，优先确保扩展自身 `package.json` 如实声明下载行为与网络来源。
+
+---
+
+## 七、分阶段实施与验收
+
+### Phase 0：离线模型选型与阈值实测（不改线上代码）
+- 选 2 个候选 int8 多语小模型（30–60 MB 目标档）在 Node/WASM 或临时原型里实测：1 线程下单句编码 p50/p95 耗时、冷启动耗时、RSS 增量（含向量缓存）。
+- 建金标集（≥120 对）：① 同义换词复述同一打算；② 明显话题/方向切换；③ 细粒度换方案（`mutex`↔`CAS` 等）与深钻同一难题的专注推理（难负例）。剔除模板句后测余弦分布，确认 `θ_high` 高置信重合区能把 ① 与 ②③ 分开；若重叠区间过大，缩减语义轴职责（只用于 `cite` 只读或 M `shadow` 观察），不强行定阈值。
+
+### Phase 1：主包纯机械项落地（无扩展依赖）
+- P-M1 `measureTargetKey` + 回归测试（剥 `cd`/管道尾/重定向同键；`panel.mjs` vs `sim.mjs` 不并键；无目标返回空串）。
+- P-M2 `meta-shadow-v2`（含 `exitRounds` / `setRounds` 双口径与写入关联计数）+ `parseLine` / `aggregate` `push` 兼容与 `total` 不污染测试。
+- P-M3 `measure` 行 `blindBefore` / `amnesty` 观测字段 + `parseLine` 兼容测试。
+- 验收：先红后绿，`npm run verify` exit 0；离线脚本在 1,619 个真机会话上回放 `meta-shadow-v2` 候选到达点数量（对比现役个位数水平），并人工抽查至少 30–50 个到达样本估算误报率，结果写入实施 PR/commit 说明。
+
+### Phase 2：主包语义接口骨架与纯函数判据（默认全关，桩测试）
+- `lib/semantic.js`（动态 `import()`、单例、超时/异常回退、每进程一次不可用诊断行）、`semantic` 配置归一化与 `apply` 行状态位、`cite` 可选 `semQuoted`/`semScore` 字段解析、用途 A 的纯函数清洗与离散化/建议函数（不接收 `s` 写权限）。
+- 桩测试覆盖：默认 `enabled: false` 零文件 IO 零 `reasoning` 判据读取；扩展目录不存在/超时/reject/返回畸形向量均回退；模糊带归 `unknown`；建议函数任何输入下都不改变传入快照；`cite` 老日志字段为 `undefined`。
+- 验收：`npm run check && npm run lint && npm run pack-check && npm test`（或完整 `npm run verify`）全绿，测试过程无网络、无模型下载。
+
+### Phase 3：独立扩展实现与安装器（独立包 `dsh-better-debug-semantic`）
+- WASM + `worker_threads` 单例、`threads=1`、显式模型下载命令与 SHA-256 原子落盘、worker 崩溃回退 `null`。
+- 扩展独立测试（不进主包 `npm test`）：真实小模型冒烟（加载成功、向量维度一致、归一化正确）、模型哈希不符拒绝落盘、worker 崩溃回退。
+
+### Phase 4：真机 `shadow` 观察与 `assist` 准入评审
+- 用户显式安装扩展并开 `semantic.enabled: true`（默认 `mode: 'shadow'`）收集真机 `meta-shadow-v2` 与 `cite.semQuoted` 数据。
+- 准入 `assist` 的硬条件：候选到达样本不再是个位数饥荒（具体目标样本量在 Phase 1 回放基数出来后定），人工核 `assist` 候选误报率在用户可接受范围内，且 A+B+C 叉乘相比「仅 C 机械口径」的 `shadow` 对照组在「换机制探索误报」上确有可量化改善——**若 A 轴在真机对照中增量不显著，就保留纯机械 Phase 1 成果，语义 M 辅助不进入 `assist`**。
+
+---
+
+## 附：关键代码锚点（以符号名为准，行号随版本漂移）
+
+- `lib/index.js`：`MEASURE_HEAD` / `DEFAULT_MEASURE_COMMANDS`、`measureVerdict`、`measureKey`、`settleMeasure`（`inPlace` / `settled` / `blindWrites = 0` / `verifiedOk` 清 P 链与 `series.mRounds`）、M 候选评估（`metaGate !== 'off' && s.fired.M < 1` 与 `meta-shadow` 落盘）、`s.writeSeq` 全局递增、`createLogWriter`（`record` 串行写与 `watchInternalPaths` 排除日志自身）。
+- `lib/text.js`：`metaMessageText`（M 三段式自省文案）、`injectionQuoteRatio` 与 `gramsOfLines`（8-gram 独有片段分母）、`HEADER` / `SIGNAL_TEXT` 模板常量。
+- `lib/panel.js`：`parseLine`（`execution` 的 JSON 遮罩 `fieldAfter` 与 `masked`、`meta-shadow` 无分支落 `other` 兜底）、`aggregate` 的 `push`（`total` 计数与 `kind` 分派）、`compactLogLine`（轮转 `.baseline` 压缩）。
+- `lib/execution.js`：`classifyExecution`（`python-stdin-script` medium/obtained、`description-intent` low）、`ExecutionLedger`（v0.5.2 起完成审计副本大字段截断至 512 字符，`finish` 返回值完整）。
+- `scripts/pack-check.mjs`：只扫 `pkg.scripts` 中的仓库路径 token 与静态必需项；`docs/*.md` 不在扫描范围，`package.json` `files` 已包含 `"lib/"` 与 `"docs/"`。
