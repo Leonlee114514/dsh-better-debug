@@ -1484,7 +1484,7 @@ function check(label, pass, detail) {
   const ctx = { logger: { warn: (m) => warns.push(m) } }
   const cfg = { logFile, logMaxBytes: 1, logKeep: 2 }
   const writer = createLogWriter({ cfg, ctx })
-  const th = { logKeep: 2, logMaxBytes: 1, repeatEditThreshold: 4, repeatErrorThreshold: 2, noVerifyWrites: 4, maxInjectsPerTurn: 3, metaAfterFutile: 2 }
+  const th = { logKeep: 2, logMaxBytes: 1, repeatEditThreshold: 4, repeatErrorThreshold: 2, noVerifyWrites: 4, maxInjectsPerTurn: 3, metaNoProgressRounds: 3 }
   const payload = 'P'.repeat(400)
   const injectOf = (i) =>
     'inject session=s1 turn=1 step=1 signals=C chars=10 tokens=3 files=1 worstEdits=0 worstStreak=0 worstErrors=0 searched=false measured=no inj=b' + i + ' sample="' + payload + '"'
