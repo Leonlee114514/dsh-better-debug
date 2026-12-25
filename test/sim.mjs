@@ -38,6 +38,14 @@ import {
 } from '../lib/index.js'
 import { messageText, injectionQuoteRatio } from '../lib/text.js'
 import { trialArmFor, readTrialRecords } from '../lib/trial.js'
+import {
+  LABEL_KINDS,
+  summarizeLabels,
+  evaluateOnlineGate,
+  buildContextWindow,
+  parseReviewArgs,
+  summarizeAmnesty
+} from '../scripts/review-shadow.mjs'
 
 // 大小写折叠是平台语义的一部分，不是巧合：win32 与 darwin 的文件系统不区分大小写，
 // 所以 errorTargetOf / measureDirs 会把路径折成小写；Linux 上路径区分大小写，原样保留。
@@ -7893,6 +7901,79 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     diag1?.blindBefore === 4 && diag1.amnesty === 'inPlace' &&
       sDiag.lastSettleDiag?.amnesty === 'none' && sDiag.blindWrites === 0,
     `diag1=${JSON.stringify(diag1)} afterFix=${JSON.stringify(sDiag.lastSettleDiag)} blind=${sDiag.blindWrites}`
+  )
+}
+
+// ── 93. 真机回顾工具 review-shadow 纯函数（labels / gate / 上下文窗口 / 清账汇总）
+{
+  const cands = [
+    { id: 'c1', session: 's1', metrics: ['exit', 'local'] },
+    { id: 'c2', session: 's1', metrics: ['exit'] },
+    { id: 'c3', session: 's2', metrics: ['exit', 'set'] },
+    { id: 'c4', session: 's3', metrics: ['exit'] }
+  ]
+  const labels = { c1: 'stuck', c2: { label: 'tdd-progress', note: '换用例' }, c3: 'wrapper-noise' }
+  const sum = summarizeLabels(cands, labels)
+  check(
+    'review summarizeLabels：按候选 metrics 各自统计标注数与 stuck 精度，未标注不进分母',
+    sum.total === 4 && sum.labeled === 3 &&
+      sum.labelCounts.stuck === 1 && sum.labelCounts['tdd-progress'] === 1 && sum.labelCounts['wrapper-noise'] === 1 &&
+      sum.byMetric.exit.total === 4 && sum.byMetric.exit.labeled === 3 && sum.byMetric.exit.precision === 1 / 3 &&
+      sum.byMetric.local.labeled === 1 && sum.byMetric.local.precision === 1 &&
+      sum.byMetric.set.labeled === 1 && sum.byMetric.set.precision === 0 &&
+      sum.unlabeledIds.length === 1 && sum.unlabeledIds[0] === 'c4',
+    JSON.stringify(sum.byMetric)
+  )
+
+  const online = Array.from({ length: 10 }, (_, i) => ({ id: `o${i}`, session: `s${i % 4}` }))
+  const g1 = evaluateOnlineGate(online, {}, { minCandidates: 10, minSessions: 4, minLabeledRatio: 0.8 })
+  const fewLabels = {}
+  for (let i = 0; i < 7; i += 1) fewLabels[`o${i}`] = 'stuck'
+  const g2 = evaluateOnlineGate(online, fewLabels, { minCandidates: 10, minSessions: 4, minLabeledRatio: 0.8 })
+  const fullLabels = { ...fewLabels, o7: 'stuck', o8: 'other' }
+  const g3 = evaluateOnlineGate(online, fullLabels, { minCandidates: 10, minSessions: 4, minLabeledRatio: 0.8 })
+  check(
+    'review evaluateOnlineGate：样本数、会话数、标注完成率三门同时满足才 ready',
+    g1.ready === false && g1.reasons.length >= 1 &&
+      g2.ready === false && Math.abs(g2.labeledRatio - 0.7) < 1e-9 &&
+      g3.ready === true && g3.reasons.length === 0,
+    `g1=${g1.reasons.length} g2ratio=${g2.labeledRatio} g3=${g3.ready}`
+  )
+
+  const tl = Array.from({ length: 20 }, (_, i) => ({ seq: i + 1, label: `e${i + 1}` }))
+  const wMid = buildContextWindow(tl, 10, 2)
+  const wStart = buildContextWindow(tl, 1, 3)
+  check(
+    'review buildContextWindow：按 seq 找中心切 ±radius，首尾不越界',
+    wMid.map((e) => e.seq).join(',') === '8,9,10,11,12' &&
+      wStart.map((e) => e.seq).join(',') === '1,2,3,4' &&
+      buildContextWindow(tl, 99, 1).at(-1).seq === 20,
+    `mid=${wMid.map((e) => e.seq).join(',')} start=${wStart.map((e) => e.seq).join(',')}`
+  )
+
+  const parsedArgs = parseReviewArgs(['--label', 'a,b', 'tdd-progress', '--note', '剥洋葱'])
+  let badThrew = false
+  try { parseReviewArgs(['--label', 'a', 'bogus-label']) } catch { badThrew = true }
+  check(
+    'review parseReviewArgs：label 支持逗号多 id 与备注，非法标签拒绝',
+    parsedArgs.mode === 'label' && parsedArgs.labelIds.join(',') === 'a,b' &&
+      parsedArgs.labelValue === 'tdd-progress' && parsedArgs.note === '剥洋葱' && badThrew &&
+      LABEL_KINDS.length === 5,
+    JSON.stringify(parsedArgs)
+  )
+
+  const amn = summarizeAmnesty([
+    { kind: 'measure', amnesty: 'inPlace', blindBefore: 4 },
+    { kind: 'measure', amnesty: 'inPlace', blindBefore: 2 },
+    { kind: 'measure', amnesty: 'none', blindBefore: 1 },
+    { kind: 'measure' }
+  ])
+  check(
+    'review summarizeAmnesty：统计各清账路径次数与平均清前盲改，老日志无字段单独记 missing',
+    amn.total === 4 && amn.withObs === 3 && amn.amnestyCounts.inPlace === 2 &&
+      amn.amnestyCounts.none === 1 && amn.missing === 1 &&
+      amn.avgBlindBefore.inPlace === 3 && amn.avgBlindBefore.none === 1,
+    JSON.stringify(amn)
   )
 }
 
