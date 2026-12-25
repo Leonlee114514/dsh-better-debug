@@ -7439,6 +7439,94 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   }
 }
 
+// ── 90. ENG-2：多会话并发隔离与 session/disposed 状态释放
+{
+  const preStepTexts = async (ctx, session, turn, step) => {
+    const decision = await ctx.emitWaterfall(
+      'agent/pre-step',
+      { agent: { session }, turn, step, signal: { aborted: false } },
+      () => ({ kind: 'enter', messages: [] })
+    )
+    return decision.messages
+      .filter((m) => m.source?.kind === 'dsh-better-debug')
+      .map((m) => m.content[0].text)
+  }
+  const cfgBase = { logFile: '', panel: false, watchWorkspace: false, metaGate: 'off' }
+
+  // 90a 两个会话在同一 ctx 上交替跑：A 的写入账、预算与 fired 都不能串到 B 身上。
+  {
+    const ctx = makeCtx()
+    apply(ctx, { ...cfgBase, repeatEditThreshold: 3, repeatErrorThreshold: 20, noVerifyWrites: 20 })
+    const sa = makeSession({ id: 's-iso-a' })
+    const sb = makeSession({ id: 's-iso-b' })
+    await ctx.emitPlain('session/event', sa, { type: 'turn/start', data: { turn: 1 } })
+    await ctx.emitPlain('session/event', sb, { type: 'turn/start', data: { turn: 1 } })
+    const pa = 'C:/work/src/iso-a.js'
+    const pb = 'C:/work/src/iso-b.js'
+    for (let step = 1; step <= 3; step += 1) {
+      await edit(pa)(sa, ctx, step)
+    }
+    const aFirst = await preStepTexts(ctx, sa, 1, 4)
+    const bEarly = await preStepTexts(ctx, sb, 1, 4)
+    // B 随后写够自己的 3 次，也必须照常开口（A 开口没有消耗掉 B 的 fired / 预算）。
+    for (let step = 5; step <= 7; step += 1) {
+      await edit(pb)(sb, ctx, step)
+    }
+    const bLater = await preStepTexts(ctx, sb, 1, 8)
+    check(
+      'ENG-2 多会话并发：A 的盲改只触发 A；B 不被带着开口，也不丢自己的额度与触发机会',
+      aFirst.some((t) => t.includes('同一个文件')) &&
+        bEarly.length === 0 &&
+        bLater.some((t) => t.includes('同一个文件')),
+      `a=${aFirst.length} bEarly=${bEarly.length} bLater=${bLater.length}`
+    )
+  }
+
+  // 90b session/disposed 必须释放 state（本轮预算随之归零）与 seen（同 id 新会话不谎报「第 2 次」）。
+  {
+    const ctx = makeCtx()
+    apply(ctx, { ...cfgBase, maxInjectsPerTurn: 1, repeatErrorThreshold: 2, repeatEditThreshold: 3, noVerifyWrites: 20 })
+    const redA = 'Error: ENOENT open C:/work/da.js:1:1'
+    const s1 = makeSession({ id: 's-dispose-budget' })
+    await ctx.emitPlain('session/event', s1, { type: 'turn/start', data: { turn: 1 } })
+    await fail('d1', redA)(s1, ctx, 1)
+    await fail('d2', redA)(s1, ctx, 2)
+    const firedOnce = await preStepTexts(ctx, s1, 1, 3)
+    await ctx.emitPlain('session/disposed', s1)
+    // 不经过 turn/end、沿用原 turn=1：先跑一次 pre-step 让 state 建立 turn 号（若已删则是全新 state），
+    // 再喂新错误 —— 旧 state 若没删，injectionsThisTurn=1 会把新 B 拦下。
+    await preStepTexts(ctx, s1, 1, 4)
+    await fail('d3', redA)(s1, ctx, 5)
+    await fail('d4', redA)(s1, ctx, 6)
+    const afterDispose = await preStepTexts(ctx, s1, 1, 7)
+    check(
+      'ENG-2 session/disposed：释放 state（单 turn 预算不残留，同 turn 内可重新触发）',
+      firedOnce.some((t) => t.includes('同一个操作重复报错')) &&
+        afterDispose.some((t) => t.includes('同一个操作重复报错')),
+      `firedOnce=${firedOnce.length} afterDispose=${afterDispose.length}`
+    )
+
+    const redB = 'Error: ENOENT open C:/work/seen.js:1:1'
+    const s2 = makeSession({ id: 's-dispose-seen' })
+    await ctx.emitPlain('session/event', s2, { type: 'turn/start', data: { turn: 1 } })
+    await fail('e1', redB)(s2, ctx, 1)
+    await fail('e2', redB)(s2, ctx, 2)
+    const beforeDispose = await preStepTexts(ctx, s2, 1, 3)
+    await ctx.emitPlain('session/disposed', s2)
+    const s3 = makeSession({ id: 's-dispose-seen' })
+    await ctx.emitPlain('session/event', s3, { type: 'turn/start', data: { turn: 1 } })
+    await fail('e3', redB)(s3, ctx, 1)
+    await fail('e4', redB)(s3, ctx, 2)
+    const freshReminder = await preStepTexts(ctx, s3, 1, 3)
+    check(
+      'ENG-2 session/disposed：seen 随会话释放，同 id 的新会话首条提醒不标「本会话第 2 次」',
+      beforeDispose.some((t) => t.includes('同一个操作重复报错') && !t.includes('本会话第')) &&
+        freshReminder.some((t) => t.includes('同一个操作重复报错') && !t.includes('本会话第')),
+      `before=${beforeDispose[0]?.slice(-30)} after=${freshReminder[0]?.slice(-30)}`
+    )
+  }
+}
+
 // ── 29. 导出形状
 check('导出 name', name === 'dsh-better-debug', name)
 const failed = results.filter((r) => !r.pass)

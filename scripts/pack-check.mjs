@@ -27,15 +27,29 @@ function covered(entry, target) {
 
 const entries = Array.isArray(pkg.files) ? pkg.files : []
 const referenced = new Set()
+const nonexistent = new Set()
 for (const command of Object.values(pkg.scripts ?? {})) {
   if (typeof command !== 'string') continue
   for (const token of command.split(/[\s&|;]+/)) {
     const clean = token.replace(/^['"]|['"]$/g, '')
     if (!clean.includes('/')) continue
     if (clean.startsWith('-')) continue
-    if (!existsSync(join(ROOT, clean))) continue
+    // 只把「仓库内路径形态」的 token 当本地文件查：带脚本/JSON 扩展名，或以 ./ ../ 开头。
+    // 包加载器子路径（如 ts-node/register）含 '/' 但不是仓库文件，维持跳过（TOOL-3）。
+    const looksRepoFile = clean.startsWith('./') || clean.startsWith('../') || /\.(?:mjs|cjs|js|json)$/.test(clean)
+    if (!looksRepoFile) continue
+    if (!existsSync(join(ROOT, clean))) {
+      nonexistent.add(clean)
+      continue
+    }
     referenced.add(relative(ROOT, join(ROOT, clean)).replace(/\\/g, '/'))
   }
+}
+
+if (nonexistent.size > 0) {
+  console.error('[pack-check] scripts 引用了仓库里不存在的路径（多半是打错文件名）：')
+  for (const path of nonexistent) console.error('  - ' + path)
+  process.exit(1)
 }
 
 
