@@ -29,11 +29,20 @@
 ### 测试
 
 - sim 550/550：新增组 86（SIG-2 目标回落，含「不带任何目标不得塌进同一族」反例）、组 33/63/69/84c 按轨迹语义重写、16 条 A/C 双账本断言改成单账本（含仲裁矩阵：C 不再让 A/B，P 压 F 压 B 不变）。
+- 外部深评 P0 补丁后：sim 559/559（组 88 新增 9 条 P0 回归）、panel 196/196（15h 并发写轮转回归，slow 197/197）。
 - `npm run verify` exit 0（check / lint / pack-check / sim / trial / execution / watch / panel / client / posix / linux / slow / probe）。
+
+### 外部深评 P0 修复（2026-12-25 追加）
+
+- **假绿洗白**：无方括号 `[exit code: N]` 时正文回显的 `exit status: 0` 不再压过尾部真实失败；`looksLikeFailure` 补上 `failing`，`tailLooksFailed` / `hasFailureEvidence` 不再把非零统计（`2 failing` / `3 failures`）当普通聚合行跳过；方括号退出码优先级不变（取最后一条）。`execution` 与 `measure` 日志共用同一个 `ok` 判定。
+- **验证范围绕过**：Ruff `--show-files` / `--show-settings` 移出 safe 白名单（只列文件/打印配置，不跑 lint）；`script_path` 命中 `script-whitelist` 时也过 `verificationLimitReason`（`npm test || true` 降级为 `masked-exit` 不验证）。
+- **`npm ERR!` 断链**：`npm ERR!` 输出在 `hasFailureEvidence` 层识别为失败证据、返回 `FAILSET_OPAQUE`（不造恒定 hash 假条目推进补丁链）；P/M 结算分支额外要求 `failSet.size > 0` 才更新失败面账本，非 opaque 的空集也不再被读成「收缩清零」。
+- **并发写日志串行化**：`createLogWriter` 内部用 Promise 队列串行执行落盘与轮转，`await record()` 仍等到真实写盘完成；修复并发写同时看到旧 `logBytes` 一起轮转导致同一归档重复压入 `.baseline`（实测 30 次）与丢行的问题。
+- **QUIET 误静音**：`别搜` 加 lookahead `(?!索)`，「分别搜索 / 别搜索」不再命中静音祈使句，「别搜了」照常静音。
 
 ### 边界
 
-- **A/C 的批次边界（条件二）试做后撤除**：设计原意是「改到下一个非写入动作才判定」，开发中曾按原设计实现成硬闸，随后撤回 —— 原因不是「晚了一步」而是「整批哑了」：`blindWrites` / `streakEdits` / `edits` 都按 turn 重置，turn 以写入收尾时后续 pre-step 全部处于「批次未闭合」，硬闸把末班车整批静音且下个 turn 接不回来；而末班车恰是最大的一类现场（VAL-1：纯 C 注入 112/174 = 64.4%）。现行判据是每个 pre-step 都判定并开口。重做的前提写在 KNOWN-ISSUES 的 A/C-1（先按 shadow 记到达率与推迟分布）。
+- **A/C 的批次边界（条件二）试做后撤除**：设计原意是「改到下一个非写入动作才判定」，开发中曾按原设计实现成硬闸，随后撤回 —— 原因不是「晚了一步」而是「整批哑了」：`blindWrites` / `streakEdits` / `edits` 都按 turn 重置，turn 以写入收尾时后续 pre-step 全部处于「批次未闭合」，硬闸把末班车整批静音且下个 turn 接不回来；而末班车恰是最大的一类现场（VAL-1：纯 C 注入 112/174 = 64.4%）。现行判据是每个 pre-step 都判定并开口。2026-12-25 复核后已明确否决重做（Won't do，见 KNOWN-ISSUES 的 A/C-1：pre-step 下闭合收益窗口窄、末班车代价不可逆，且痛点已由 A/C 合一覆盖）。
 - M 在 `shadow` 档不产生注入，`meta-shadow` 行只进日志与面板指标，不影响任何普通信号。
 - F 的族键对同一文件的不同写法敏感，命中率要用真机一周数据看 —— 本版只证明「抽得到目标」这件事，不证明 F 值得保留。
 - **L1-4 结论修正**：0.5.0 记的「同一步先写后测洗不白」只覆盖了**非就地**测量的想象。就地跑（`dirs` 只有会话 cwd）时 `inPlace` 让 `settled=true`、`blindWrites=0`，7c4 实测步 3 只有 `watch-settled`、没有盲改 —— 这一形态本来就不误报。仍保守丢弃的是「同一步测量**之后**又改」那一次写入（`lastSettleStep` 闸，方向安全：C 只晚一步响）。反方向的漏报才要守：`cd sub && npm test` 这类没覆盖那批写入的测量不得借绿洗白，新增 7c5 钉住。

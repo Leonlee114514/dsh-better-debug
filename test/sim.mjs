@@ -4,7 +4,7 @@
 //   · 语义层 —— 「什么算测量」「什么算同一个 episode」「C 什么时候才开口」，
 //     这些是 2026-11-14 评审指出的漏报/误报根源，每条都有正例 + 反例。
 //   · 结构层 —— 阈值可调、开关可回滚、子会话跳过、技能注册、导出形状。
-import { readFileSync, existsSync, unlinkSync } from 'node:fs'
+import { readFileSync, existsSync, unlinkSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -7111,6 +7111,165 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     has(bare, '种不同报错') === void 0,
     'signals=' + injections(bare)
   )
+}
+
+// ── 88. 外部深评 P0 回归：假绿洗白 / 范围绕过 / opaque 断链 / QUIET 误静音
+{
+  const p0Cfg = { measureCommands: DEFAULT_MEASURE_COMMANDS }
+
+  // 88a P0-2：ruff --show-files / --show-settings 只列文件或打印配置就退出，不执行 lint。
+  const ruffPurePrints = ['ruff check --show-files', 'ruff check --show-files .', 'ruff check --show-settings .']
+  const ruffBad = ruffPurePrints.filter((cmd) => measureVerdict('ops_bash', { command: cmd }, p0Cfg).verifies === true)
+  const ruffReal = measureVerdict('ops_bash', { command: 'ruff check .' }, p0Cfg)
+  check(
+    'P0 Ruff：--show-files / --show-settings 不算验证，普通 ruff check . 仍是高置信验证',
+    ruffBad.length === 0 && ruffReal.verifies === true,
+    `误判为验证=${ruffBad.join(', ') || '无'}；ruff check . verifies=${ruffReal.verifies}`
+  )
+
+  // 88b P0-2：script_path 白名单同样要过范围/遮蔽检查，`npm test || true` 会吞掉失败退出码。
+  const scriptMasked = measureVerdict('ops_bash', { script_path: 'npm test || true' }, p0Cfg)
+  const scriptPlain = measureVerdict('ops_bash', { script_path: 'npm test' }, p0Cfg)
+  check(
+    'P0 script-whitelist：script_path 带 || true 降级不验证，纯 npm test 仍命中 script-whitelist',
+    scriptMasked.verifies === false && scriptPlain.rule === 'script-whitelist' && scriptPlain.verifies === true,
+    `masked verifies=${scriptMasked.verifies} rule=${scriptMasked.rule}；plain=${scriptPlain.rule}`
+  )
+
+  // 88c P0-1：正文回显的 `exit status: 0` 不能压过尾部真实失败；mocha `2 failing` 尾行不能被聚合跳过。
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'bd-p0-fakegreen-'))
+    const logFile = join(dir, 'dbg.log')
+    try {
+      const ctx = makeCtx()
+      apply(ctx, { logFile, panel: false, watchWorkspace: false, noVerifyWrites: 4 })
+      const agent = { session: makeSession({ id: 's-p0-fakegreen' }) }
+      await runTurn(ctx, agent, {
+        turn: 1,
+        steps: [
+          [edit('C:/work/src/p0-a.js')],
+          [edit('C:/work/src/p0-b.js')],
+          [edit('C:/work/src/p0-c.js')],
+          [edit('C:/work/src/p0-d.js')],
+          [
+            tool('fg-echo', 'ops_bash', {
+              args: { command: 'npm test' },
+              text: 'child exit status: 0\nFAIL test/a.test.js\nAssertionError: real failure\n2 failing'
+            }),
+            tool('fg-mocha', 'ops_bash', {
+              args: { command: 'npm test' },
+              text: '  1 passing (3ms)\n  2 failing'
+            }),
+            tool('fg-bracket', 'ops_bash', {
+              args: { command: 'npm test' },
+              text: '2 failing\n全部历史输出里打印过旧失败\n[exit code: 0]'
+            }),
+            tool('fg-green', 'ops_bash', {
+              args: { command: 'npm test' },
+              text: 'PASS test/a.test.js\nTests: 3 passed, 3 total\n[exit code: 0]'
+            })
+          ]
+        ]
+      })
+      let logText = ''
+      for (let wait = 0; wait < 40; wait += 1) {
+        logText = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+        if (['fg-echo', 'fg-mocha', 'fg-bracket', 'fg-green'].every((id) => logText.split('\n').some((line) => line.includes(' measure ') && line.includes(`callId=${id} `)))) break
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      const measureLine = (id) => logText.split('\n').find((line) => line.includes(`measure `) && line.includes(`callId=${id} `)) ?? ''
+      const okOf = (id) => (/\bok=(true|false)\b/.exec(measureLine(id))?.[1] ?? 'missing')
+      check(
+        'P0 假绿：正文回显 exit status 0 + 尾部断言失败/failing，measure 结算 ok=false',
+        okOf('fg-echo') === 'false',
+        `line=${measureLine('fg-echo')}`
+      )
+      check(
+        'P0 假绿：无退出码、尾部仅 mocha「2 failing」汇总行，measure 结算 ok=false',
+        okOf('fg-mocha') === 'false',
+        `line=${measureLine('fg-mocha')}`
+      )
+      check(
+        'P0 退出码优先级对照：方括号 [exit code: 0] 仍压过正文回显的旧 2 failing，ok=true',
+        okOf('fg-bracket') === 'true',
+        `line=${measureLine('fg-bracket')}`
+      )
+      check(
+        'P0 真绿对照：正常 PASS + [exit code: 0] 仍 ok=true',
+        okOf('fg-green') === 'true',
+        `line=${measureLine('fg-green')}`
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // 88d P0-3：`npm ERR!` 是失败但解析不出条目身份 → FAILSET_OPAQUE，P/M 账本保持不动。
+  {
+    const npmErr = 'npm ERR! code ELIFECYCLE\nnpm ERR! errno 1'
+    const f = failureSetOf(npmErr)
+    check(
+      'P0 npm ERR!：failureSetOf 返回 FAILSET_OPAQUE 空集合，不是普通空集',
+      isOpaqueFailSet(f) && f.size === 0,
+      `size=${f.size} opaque=${isOpaqueFailSet(f)}`
+    )
+
+    const s = settlerState()
+    const runSettle = (text, writeSeq, atStep) => {
+      s.writeSeq = writeSeq
+      return settler(s, {
+        tool: 'ops_bash',
+        args: { command: 'npm test' },
+        ok: false,
+        exit: 1,
+        verifies: true,
+        obtains: true,
+        atStep,
+        text,
+        cwd: 'C:/work'
+      })
+    }
+    runSettle('src/a.ts(12,9): error TS2322: Type x is not assignable.\n[exit code: 1]', 1, 1)
+    runSettle('src/a.ts(12,9): error TS2304: Cannot find name foo.\n[exit code: 1]', 2, 3)
+    const before = {
+      repairChain: s.repairChain,
+      lastSize: s.lastFailSet.size,
+      mRounds: [...s.measureSeries.values()][0]?.mRounds
+    }
+    runSettle(npmErr, 3, 5)
+    const seriesAfter = [...s.measureSeries.values()][0]
+    check(
+      'P0 断链：补丁链中途夹一次 npm ERR!（opaque），P repairChain / lastFailSet 与 M mRounds 均保持原状',
+      before.repairChain === 2 && before.mRounds === 2 &&
+        s.repairChain === before.repairChain &&
+        s.lastFailSet.size === before.lastSize &&
+        seriesAfter?.mRounds === before.mRounds,
+      `before=${JSON.stringify(before)} after=${JSON.stringify({ repairChain: s.repairChain, lastSize: s.lastFailSet.size, mRounds: seriesAfter?.mRounds })}`
+    )
+  }
+
+  // 88e P0-5：QUIET_PATTERN 不能把「分别搜索」里的子串「别搜」当祈使句静音。
+  {
+    const ctx = makeCtx()
+    apply(ctx, { logFile: '', panel: false, watchWorkspace: false, repeatEditThreshold: 3, noVerifyWrites: 3 })
+    const agent = { session: makeSession({ id: 's-p0-quiet-fenbie' }) }
+    const injected = await runTurn(ctx, agent, {
+      turn: 1,
+      steps: [
+        [edit('C:/work/src/q.js')],
+        [edit('C:/work/src/q.js')],
+        [edit('C:/work/src/q.js')],
+        [edit('C:/work/src/q.js')],
+        []
+      ],
+      quietText: '请分别搜索这几个模块的实现'
+    })
+    check(
+      'P0 QUIET：「请分别搜索这几个模块的实现」照常开口，不被「别搜」误静音',
+      injected.length > 0,
+      `injections=${injected.length}`
+    )
+  }
 }
 
 // ── 29. 导出形状

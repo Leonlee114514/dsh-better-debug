@@ -1333,6 +1333,29 @@ function check(label, pass, detail) {
   await bad.record(line(11))
   check('createLogWriter: 持续写失败只 warn 一次', badWarns.length === 1, 'warns=' + badWarns.length)
 
+  // 15h 并发 record 必须串行化：预填主文件超阈值 + .1 一份带 marker 的归档，
+  // 同时打 30 条大日志（并发进入 stat → 全部触发轮转）。未串行时同一归档会被反复
+  // 压进 .baseline，且并发轮转互相 rename 会丢掉后写进的行。
+  const concDir = join(base, 'conc')
+  mkdirSync(concDir, { recursive: true })
+  const concLog = join(concDir, 'dbg.log')
+  writeFileSync(concLog, 'x'.repeat(70000) + '\n')
+  writeFileSync(concLog + '.1', '2026-01-01T00:00:00.000Z measure session=m1 turn=1 ok=true\n')
+  const conc = createLogWriter({ cfg: { logFile: concLog, logMaxBytes: 65536, logKeep: 1 }, ctx })
+  await Promise.all(
+    Array.from({ length: 30 }, (_, i) =>
+      conc.record('concurrent line ' + i + ' ' + 'y'.repeat(2000))
+    )
+  )
+  const baseline = existsSync(concLog + '.baseline') ? readFileSync(concLog + '.baseline', 'utf8') : ''
+  const markerCount = (baseline.match(/session=m1/g) ?? []).length
+  const mainLines = readFileSync(concLog, 'utf8').split('\n').filter((row) => row.includes('concurrent line '))
+  check(
+    'createLogWriter: 30 个并发写触发轮转时串行执行——baseline 只归档一次且 30 行全在主日志不丢',
+    markerCount === 1 && mainLines.length === 30,
+    `marker=${markerCount} mainConcurrent=${mainLines.length}`
+  )
+
   rmSync(base, { recursive: true, force: true })
 }
 
