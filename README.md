@@ -90,6 +90,15 @@ A 与 C 是同一个检测器的两个措辞面（**集中** / **铺开**），�
 - 「引用」只是与注入原文的文本重合读数；「提示后首动作」「转向率」也只描述行为，不能证明因果。
 - 离线查看探索性对照：`npm run trial-report -- [日志路径] [--horizon N] [--json]`。
 
+## 可选本地语义增强扩展（默认关闭）
+
+主包默认形态保持纯机械判据、零模型依赖、不调任何外部 LLM。另有独立的可选扩展包 `dsh-better-debug-semantic`（仓库内 `packages/semantic/`，**不在主包默认安装范围内**），在本机用 WASM 句向量模型（`threads=1` worker，本地推理、零 API 费用、文本不外发）提供两类观测：
+
+- **M 前一步方向三态（A 轴）**：从 `reasoning` 尾部打算句编码向量，判断相对本轮锚点是持续重合（`stay`）、明显换方向（`shift`）还是证据不足（`unknown`）。`semantic.mode: 'shadow'`（默认模式）只在 `meta-shadow-v2` 行追加 `sem=` 字段，不改注入行为。
+- **引用率向量口径对照**：在原有 `cite` 行旁异步补一行 `cite-sem`（`semQuoted` / `semScore`），面板忽略这两类附加行、不改变 `citation` 指标口径。
+
+安装扩展（在 `packages/semantic` 下执行 `node scripts/install-local.mjs`）后，将配置设为 `semantic: { enabled: true, mode: 'shadow' }` 并重启/重载宿主生效。未安装扩展、模型未就绪、超时或崩溃时全部静默回退纯机械路径（每进程至多落一行 `semantic-unavailable`）。**语义信号永不参与验证清账**（不改 `blindWrites` / `verifies` / 补丁链 / P/O 计数）；`assist` 也仅在 `metaGate: 'inject'` 且显式配置 `semantic.mode: 'assist'` 时用于挂起 `shift` 的 M 候选轮（不清计数、不阻断其它信号）。完整契约见 [docs/semantic-addon-design.md](./docs/semantic-addon-design.md)。
+
 ## 边界
 
 面向编码调试校准，不做任务类型识别；写作、设计等没有可运行验证回路的任务里信号不可靠。白名单是静态启发式，不读 `package.json` 脚本内部、runner 配置或任意 shell 展开。字节指纹只说明「文件变了」，不区分模型编辑、格式化器、`git checkout` 或用户在 IDE 保存。实验性信号仅供参考。未关闭问题与实测限制在 [KNOWN-ISSUES.md](./KNOWN-ISSUES.md)。

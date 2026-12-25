@@ -2764,6 +2764,45 @@ function check(label, pass, detail) {
   } catch {}
 }
 
+// ── 语义扩展附加字段解析（可选属性，老日志 undefined，不污染面板口径）
+{
+  const citeOld = parseLine('2026-12-26T00:00:00.000Z cite session=s turn=1 step=3 inj=a1 after=C quoted=yes grams=8/9 ratio=0.889')
+  const csNew = parseLine('2026-12-26T00:00:00.000Z cite-sem session=s turn=1 step=3 inj=a1 after=C semQuoted=yes semScore=0.812')
+  const csUnknown = parseLine('2026-12-26T00:00:00.000Z cite-sem session=s turn=1 step=3 inj=a2 after=C semQuoted=unknown semScore=-')
+  const csBogus = parseLine('2026-12-26T00:00:00.000Z cite-sem session=s turn=1 step=3 inj=a3 after=C semQuoted=maybe semScore=abc')
+  const diagUn = parseLine('2026-12-26T00:00:00.000Z semantic-unavailable reason=entry-missing')
+  check(
+    'semantic cite-sem 解析：独立行型可选字段解析，非法值为 undefined（绝不伪造 false）',
+    citeOld.semQuoted === void 0 && csNew.kind === 'cite-sem' &&
+      csNew.semQuoted === 'yes' && csNew.semScore === 0.812 &&
+      csUnknown.semQuoted === 'unknown' && csUnknown.semScore === void 0 &&
+      csBogus.semQuoted === void 0 && csBogus.semScore === void 0 &&
+      diagUn.kind === 'semantic-unavailable' && diagUn.reason === 'entry-missing',
+    JSON.stringify({ new: [csNew.semQuoted, csNew.semScore], u: csUnknown.semQuoted, d: diagUn.kind })
+  )
+  const shNew = parseLine('2026-12-26T00:00:00.000Z meta-shadow-v2 session=s turn=1 step=6 target="a.mjs" scope="c:/w" exitRounds=3 localRounds=2 setRounds=1 sample="err" sem=shift')
+  const shOld = parseLine('2026-12-26T00:00:00.000Z meta-shadow-v2 session=s turn=1 step=6 target="a.mjs" scope="c:/w" exitRounds=3 localRounds=2 setRounds=1 sample="err"')
+  check(
+    'semantic meta-shadow-v2 解析：sem 字段显式解出，老行缺省 undefined 且不增 log.lines',
+    shNew.sem === 'shift' && shOld.sem === void 0,
+    `sem=${shNew.sem} old=${shOld.sem}`
+  )
+  const injL = '2026-12-26T00:00:00.000Z inject session=s turn=1 step=1 signals=C inj=s1-inj1 chars=20 tokens=10 blind=4 files=1 worstEdits=1 worstStreak=1 worstErrors=0 searched=false measured=no'
+  const aggBase = aggregate(parseLog(injL), {})
+  const aggSem = aggregate(parseLog([
+    injL,
+    '2026-12-26T00:00:00.000Z cite session=s turn=1 step=3 inj=s1-inj1 after=C quoted=no grams=0/9 ratio=0.000',
+    '2026-12-26T00:00:00.000Z cite-sem session=s turn=1 step=3 inj=s1-inj1 after=C semQuoted=yes semScore=0.950',
+    '2026-12-26T00:00:00.000Z semantic-unavailable reason=entry-missing'
+  ].join('\n')), {})
+  check(
+    'semantic cite-sem 旁路对照不改现役 citation 口径、不增 log.lines',
+    aggSem.log.lines === aggBase.log.lines + 1 && aggSem.citation.judged === 1 &&
+      aggSem.citation.quoted === 0 && aggSem.citation.rate === 0,
+    `quoted=${aggSem.citation.quoted} judged=${aggSem.citation.judged} lines=${aggSem.log.lines} vs ${aggBase.log.lines}`
+  )
+}
+
 const failed = results.filter((r) => !r.pass)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) {

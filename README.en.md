@@ -90,6 +90,15 @@ With `trialShadowPercent > 0`, each session is hashed once at its first candidat
 - “Citation” is only textual overlap with injected text. First action and redirection rates are behavioral descriptions, not causal evidence.
 - Offline exploratory report: `npm run trial-report -- [log path] [--horizon N] [--json]`.
 
+## Optional local semantic add-on (off by default)
+
+The main package stays pure mechanical logic with zero model dependencies and no external LLM calls. An optional, separately installed add-on (`dsh-better-debug-semantic`, `packages/semantic/` in this repo, **not bundled or pulled in by the main package**) runs a local bi-encoder sentence-embedding model in a single-threaded WASM worker (local inference, zero API cost, no text sent anywhere):
+
+- **Direction shift tri-state for M (Axis A)**: embeds the trailing plan sentences of `reasoning` into vectors to classify `stay` / `shift` / `unknown` relative to the episode anchor. With the default `semantic.mode: 'shadow'`, it only appends `sem=` to `meta-shadow-v2` lines and never changes injection behavior.
+- **Semantic citation readout**: asynchronously appends a separate `cite-sem` line (`semQuoted` / `semScore`) alongside the untouched `cite` line. Dashboard aggregation skips both auxiliary line types, so `citation` metrics and `log.lines` are unaffected.
+
+After installing the add-on (`node scripts/install-local.mjs` inside `packages/semantic`), enable it with `semantic: { enabled: true, mode: 'shadow' }` and reload the host. Missing add-on, loading model, timeout, or worker crash all fall back silently to pure mechanical logic (at most one `semantic-unavailable` line per process). **Semantic signals never clear verification or ledger state** (`blindWrites`, `verifies`, patch chains, or P/O counters are untouched). Full contract: [docs/semantic-addon-design.md](./docs/semantic-addon-design.md).
+
 ## Limits
 
 Calibrated for coding/debugging; task type is not classified, and tasks without a runnable validation loop are poor fits. The command whitelist is a static heuristic: it does not read inside `package.json` scripts, runner configs, or arbitrary shell expansion. File-byte changes prove that a file changed, not who changed it: model edits, formatters, `git checkout`, and a user saving in an IDE look alike. Experimental signals are advisory. See [KNOWN-ISSUES.md](./KNOWN-ISSUES.md) for unresolved issues and measured limits.

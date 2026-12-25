@@ -8,6 +8,16 @@
 
 ---
 
+## Unreleased（未发布，仅在本地 main）
+
+> 本批为观测先行与可选扩展骨架：M 现役默认仍是 `shadow` 不开口，语义扩展默认 `semantic.enabled: false`；不改验证清账、不改现役 O/P `measureKey`、不引入任何主包运行时依赖。
+
+### 新增
+
+- **M 纯机械观测三项（Phase 1）**：核心测试目标键 `measureTargetKey`（剥 `cd`/管道尾/重定向，同测试不同包装同键、不同测试目标不并键）；并行旁路观测 `meta-shadow-v2`（`exitRounds` / `localRounds` / `setRounds` 与清洗后 `sample`）；`measure` 行在清账时记录 `blindBefore` / `amnesty`（面板显式解析并跳过所有 shadow 行，不污染 `log.lines` 与指标）。
+- **真机回顾工具 `scripts/review-shadow.mjs`**：只读宿主 `.zstd` 会话回放与线上 `meta-shadow` / `meta-shadow-v2` 回链，支持 `--label`（含批量与 `--note`）持久化标注、`--summary` 按口径算 `stuck` 精度与 Gate 1 沉淀门汇总；产物落在仓库外 `<DSH_HOME>/logs/shadow-review/`。
+- **可选本地语义增强扩展（默认全关）**：主包 `lib/semantic.js`（动态 `import()` 独立扩展、串行队列 + 超时 + 向量缓存、冷加载 `ready()` 等待、`stay`/`shift`/`unknown` 三态离散化纯函数、`shift` 挂起 M 候选仅在 `assist` + `metaGate: 'inject'` 生效）与独立扩展包 `packages/semantic`（`dsh-better-debug-semantic`，WASM `threads=1` worker 单例、`paraphrase-multilingual-MiniLM-L12-v2` int8 模型显式安装 + SHA-256 原子落盘、worker 崩溃重连 1 次后永久停用回退）。语义对照引用走异步 `cite-sem` 旁路行，不改 `cite` 原行与 `citation` 口径。
+
 ## 0.5.2 — 2026-12-25 — 审查收尾：L1 跨轮水位、多实例写队列共享与日志/账本载荷截断
 
 > 四条都来自代码审查确认的边界与并发缺陷，各带先红后绿的回归测试；不改判据阈值，不改闸门与审计契约。

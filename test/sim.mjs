@@ -46,6 +46,20 @@ import {
   parseReviewArgs,
   summarizeAmnesty
 } from '../scripts/review-shadow.mjs'
+import {
+  SEM_DEFAULT_THRESHOLDS,
+  cleanPlanReasoning,
+  planSnippetOf,
+  l2Normalize,
+  cosineSim,
+  meanUnitVector,
+  evalSemanticTrack,
+  semanticRoundAdvice,
+  semanticQuoteVerdict,
+  createSemanticBridge,
+  resolveSemanticEntry
+} from '../lib/semantic.js'
+import { writeFileSync, mkdirSync } from 'node:fs'
 
 // 大小写折叠是平台语义的一部分，不是巧合：win32 与 darwin 的文件系统不区分大小写，
 // 所以 errorTargetOf / measureDirs 会把路径折成小写；Linux 上路径区分大小写，原样保留。
@@ -7975,6 +7989,381 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       amn.avgBlindBefore.inPlace === 3 && amn.avgBlindBefore.none === 1,
     JSON.stringify(amn)
   )
+}
+
+// ── 94. 语义增强扩展：主包纯函数与桥接契约（默认全关、桩测试、不碰网络与真实模型）
+{
+  const frameSamples = [
+    '[better-debug] 观察到的重复动作（只是观察，不是结论）：',
+    '自上次测量以来已经变更了 4 处，中间没有跑过任何验证。',
+    '恢复条件：拿到一条新的测量结果或一条外部事实后，继续动手即可。',
+    '这不是「再试一次」能解决的问题了。下一步之前先写三段话（总共不超过 12 行）：',
+    '1) 你已经试过的方案清单，以及它们共享的那个假设；'
+  ]
+  const cleaned = cleanPlanReasoning(frameSamples.join('\n') + '\n\n---\n背景调查已经完成了不少。\n最后决定改用无锁队列替代互斥锁')
+  check(
+    'semantic cleanPlanReasoning：剔除注入模板行、better-debug 行与纯分隔线',
+    !cleaned.includes('[better-debug]') && !cleaned.includes('恢复条件') &&
+      !cleaned.includes('共享的那个假设') && !cleaned.includes('---') &&
+      cleaned.includes('最后决定改用无锁队列替代互斥锁'),
+    cleaned
+  )
+  const snippet = planSnippetOf(
+    '第一段背景铺垫讲了很多已经排除的细节，这不应该进打算句。\n' +
+      '中间一度想退回重试老方案但已经否定了。\n' +
+      '现在准备先写一个最小复现脚本跑通报错路径。接着把退出码从管道里解出来单独检查。'
+  )
+  check(
+    'semantic planSnippetOf：只保留尾部 1–2 句当前打算，剥掉前部铺垫',
+    !snippet.includes('第一段背景铺垫') && !snippet.includes('中间一度想退回') &&
+      snippet.includes('最小复现脚本') && snippet.includes('退出码'),
+    snippet
+  )
+
+  const v1 = l2Normalize([3, 4]), v2 = l2Normalize([1, 0]), v3 = l2Normalize([0, 1])
+  const meanV = meanUnitVector([[1, 0], [0, 1]])
+  check(
+    'semantic 向量工具：l2Normalize/cosineSim/meanUnitVector 处理非法与边界输入',
+    l2Normalize([0, 0]) === null && l2Normalize([]) === null && l2Normalize([NaN, 1]) === null &&
+      cosineSim([1, 2], [1]) === null && Math.abs(cosineSim(v1, l2Normalize([6, 8])) - 1) < 1e-6 &&
+      meanV !== null && Math.abs(meanV[0] - Math.SQRT1_2) < 1e-5 && meanUnitVector([[1, 0], 'bad']) === null,
+    `v1=${Array.from(v1 ?? [])} mean=${Array.from(meanV ?? [])}`
+  )
+
+  // 固定向量桩：a0/a1/a2 同向（锚点区），near 靠近 a，far 与 a 正交，mid 成 45 度
+  const anchorVec = new Float32Array([1, 0])
+  const stubVecs = new Map([
+    ['h0', new Float32Array([0.98, 0.2])],
+    ['h1', new Float32Array([0.99, 0.14])],
+    ['h2', new Float32Array([0.97, 0.24])],
+    ['stay', new Float32Array([0.96, 0.28])],
+    ['mid', new Float32Array([0.3, 0.954])],
+    ['low1', new Float32Array([0.05, 1])],
+    ['low2', new Float32Array([0, 1])],
+    ['far', new Float32Array([0, 1])]
+  ])
+  const getVec = (h) => stubVecs.get(h) ?? null
+  const tStay = evalSemanticTrack(['h0', 'h1', 'stay'], getVec)
+  const tOneLow = evalSemanticTrack(['h0', 'h1', 'low1'], getVec)
+  const tShift = evalSemanticTrack(['h0', 'h1', 'low1', 'low2'], getVec)
+  const tMid = evalSemanticTrack(['h0', 'h1', 'mid'], getVec)
+  const tMissing = evalSemanticTrack(['h0', 'h1', 'nope'], getVec)
+  const tShort = evalSemanticTrack(['h0'], getVec)
+  check(
+    'semantic evalSemanticTrack：stay 需高重合、shift 需连续 2 段低于 leave 阈值，其余全 unknown',
+    tStay.state === 'stay' && tOneLow.state === 'unknown' &&
+      tShift.state === 'shift' && tShift.lowStreak >= 2 &&
+      tMid.state === 'unknown' && tMissing.state === 'unknown' && tShort.state === 'unknown',
+    `stay=${tStay.state} oneLow=${tOneLow.state} shift=${tShift.state}(${tShift.lowStreak}) mid=${tMid.state}`
+  )
+
+  const frozenSnap = Object.freeze({ tri: 'shift', mechFailRounds: 4, smallChange: true })
+  const advShift = semanticRoundAdvice(frozenSnap)
+  const advStay = semanticRoundAdvice({ tri: 'stay', mechFailRounds: 3, smallChange: true })
+  const advUnknown = semanticRoundAdvice({ tri: 'unknown', mechFailRounds: 5, smallChange: true })
+  const qMiss = semanticQuoteVerdict(null, null)
+  const qHit = semanticQuoteVerdict(v1, l2Normalize([6, 8]))
+  check(
+    'semantic 建议与引用对照纯函数：不修改冻结输入，缓存未命中只回 unknown',
+    advShift.skipRound === true && advShift.suggestCandidate === false &&
+      advStay.skipRound === false && advStay.suggestCandidate === true &&
+      advUnknown.skipRound === false && advUnknown.suggestCandidate === false &&
+      frozenSnap.tri === 'shift' &&
+      qMiss.semQuoted === 'unknown' && qMiss.semScore === '-' &&
+      qHit.semQuoted === 'yes' && qHit.semScore === '1.000',
+    `advShift=${JSON.stringify(advShift)} qHit=${JSON.stringify(qHit)}`
+  )
+  check(
+    'semantic resolveSemanticEntry：默认落 <DSH_HOME>/better-debug-semantic/adapter.mjs，dir 支持目录或 .mjs',
+    resolveSemanticEntry({ dir: '' }, { DSH_HOME: 'D:/dsh-home' }).endsWith('adapter.mjs') &&
+      resolveSemanticEntry({ dir: 'D:/custom-ext' }, { DSH_HOME: 'D:/other' }).includes('custom-ext') &&
+      resolveSemanticEntry({ dir: 'D:/custom-ext/custom.mjs' }, { DSH_HOME: 'D:/other' }).endsWith('custom.mjs'),
+    resolveSemanticEntry({ dir: '' }, { DSH_HOME: 'D:/dsh-home' })
+  )
+
+  // 桥接：enabled=false 零 import、零文件 IO
+  let importCalls = 0
+  const offBridge = createSemanticBridge({
+    semanticCfg: { enabled: false, mode: 'shadow', timeoutMs: 100 },
+    deps: { importModule: async () => { importCalls += 1; throw new Error('should not import') } }
+  })
+  offBridge.start()
+  offBridge.submitTexts(['hello world'])
+  await offBridge.whenIdle()
+  check(
+    'semantic bridge enabled=false：start/submit/track 全部零 import、直接回 unknown',
+    importCalls === 0 && offBridge.trackFor(['a', 'b']).state === 'unknown' &&
+      offBridge.vecByText('hello world') === null,
+    `importCalls=${importCalls}`
+  )
+
+  // 桥接：正常 stub 引擎 + 畸形/reject/超时混入同一串行队列后队列不死
+  const engineCalls = { create: 0, threads: [], batches: [] }
+  const normalBridge = createSemanticBridge({
+    semanticCfg: { enabled: true, mode: 'shadow', timeoutMs: 80 },
+    deps: {
+      importModule: async (url) => ({
+        createSemanticEngine: async (opts) => {
+          engineCalls.create += 1
+          engineCalls.threads.push(opts.threads)
+          return {
+            embed: async (texts) => {
+              engineCalls.batches.push(texts)
+              if (texts[0].includes('BOOM')) throw new Error('infer exploded')
+              if (texts[0].includes('BADSHAPE')) return [[1, 'x', NaN]]
+              if (texts[0].includes('HANG')) return new Promise(() => {})
+              return texts.map((t) => (t.includes('far') ? [0, 1] : [1, 0]))
+            },
+            dispose: async () => {}
+          }
+        }
+      })
+    }
+  })
+  normalBridge.start()
+  normalBridge.submitTexts(['base snippet', 'stay snippet'])
+  await normalBridge.whenIdle()
+  normalBridge.submitTexts(['BOOM crash', 'BADSHAPE bad'])
+  await normalBridge.whenIdle()
+  normalBridge.submitTexts(['HANG forever'])
+  await normalBridge.whenIdle()
+  normalBridge.submitTexts(['far topic alpha', 'far topic beta'])
+  await normalBridge.whenIdle()
+  check(
+    'semantic bridge：串行队列超时/reject/畸形向量回退 null 且不卡死后续批次，缓存命中可读',
+    engineCalls.create === 1 && engineCalls.threads[0] === 1 &&
+      normalBridge.vecByText('base snippet') !== null &&
+      normalBridge.vecByText('far topic beta') !== null &&
+      normalBridge.vecByText('BOOM crash') === null &&
+      normalBridge.vecByText('BADSHAPE bad') === null &&
+      normalBridge.vecByText('HANG forever') === null,
+    `create=${engineCalls.create} cachedFar=${normalBridge.vecByText('far topic beta') !== null}`
+  )
+  await normalBridge.dispose()
+
+  // 桥接：扩展声明 ready() 且模型后台加载中（前 2 次 false）时，桥接在后台队列等待就绪后编码，不丢文本
+  {
+    let readyPolls = 0
+    const lazyBridge = createSemanticBridge({
+      semanticCfg: { enabled: true, mode: 'shadow', timeoutMs: 1000 },
+      deps: {
+        importModule: async () => ({
+          createSemanticEngine: async () => ({
+            ready: () => { readyPolls += 1; return readyPolls > 2 },
+            embed: async (texts) => texts.map(() => [1, 0])
+          })
+        })
+      }
+    })
+    lazyBridge.start()
+    lazyBridge.submitTexts(['启动早期提交的打算句'])
+    await lazyBridge.whenIdle()
+    check(
+      'semantic bridge 模型冷加载窗口：ready() 未就绪时后台队列等待而不丢弃早期文本',
+      lazyBridge.vecByText('启动早期提交的打算句') !== null && readyPolls > 2,
+      `readyPolls=${readyPolls}`
+    )
+    await lazyBridge.dispose()
+  }
+
+  // 桥接：模块 import 失败只报一次诊断，后续永不重试 import
+  let failImports = 0
+  const diags = []
+  const failBridge = createSemanticBridge({
+    semanticCfg: { enabled: true, mode: 'shadow', timeoutMs: 50 },
+    onDiag: (reason) => diags.push(reason),
+    deps: { importModule: async () => { failImports += 1; throw new Error('ENOENT: no such file or directory') } }
+  })
+  failBridge.start()
+  failBridge.submitTexts(['x'.repeat(20), 'y'.repeat(20)])
+  failBridge.start()
+  await failBridge.whenIdle()
+  await new Promise((r) => setTimeout(r, 60))
+  failBridge.submitTexts(['z'.repeat(20)])
+  await failBridge.whenIdle()
+  check(
+    'semantic bridge 模块加载失败：静默回退 null、每桥只落一次 semantic-unavailable 诊断',
+    failImports === 1 && diags.length === 1 && typeof diags[0] === 'string' && diags[0].length > 0 &&
+      failBridge.vecByText('x'.repeat(20)) === null,
+    `imports=${failImports} diags=${JSON.stringify(diags)}`
+  )
+
+  // 主包配置归一化与 apply 行：默认 off、非法值告警回默认
+  {
+    const logFile = join(tmpdir(), `sem-cfg-${process.pid}-${Date.now()}.log`)
+    const ctxA = makeCtx({ skills: false })
+    apply(ctxA, { logFile, panel: false, watchWorkspace: false })
+    const logFileB = join(tmpdir(), `sem-cfg-b-${process.pid}-${Date.now()}.log`)
+    const warnsB = []
+    const ctxB = makeCtx({ skills: false })
+    ctxB.logger.warn = (m) => warnsB.push(String(m))
+    apply(ctxB, {
+      logFile: logFileB, panel: false, watchWorkspace: false,
+      semantic: { enabled: 'yes', mode: 'bogus', timeoutMs: -5 }
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    const txtA = readFileSync(logFile, 'utf8')
+    const txtB = readFileSync(logFileB, 'utf8')
+    check(
+      'semantic 配置默认全关：apply 行 sem=off，非法 enabled/mode 显式告警并回默认',
+      txtA.includes(' sem=off') && !txtA.includes('semantic-unavailable') &&
+        txtB.includes(' sem=off') && warnsB.some((w) => /semantic/.test(w)),
+      `warnsB=${JSON.stringify(warnsB.slice(-2))}`
+    )
+    for (const f of [logFile, logFileB]) for (const s of ['', '.1', '.baseline']) rmSync(f + s, { force: true })
+  }
+
+  // 端到端 1：真实临时 adapter.mjs + shadow 模式 → meta-shadow-v2 带 sem=shift，cite 带 semQuoted
+  const e2eDir = mkdtempSync(join(tmpdir(), 'sem-e2e-'))
+  // stub 模型规则：
+  // - 文本含「第 0 句」→ 锚点向量 [1,0]；含「第 1 句」→ [0.99,0.1]；其余含「第 N 句」→ [0,1]（与锚点正交，余弦 0）
+  // - 其它所有文本（注入原文 / 模型正文）→ [1,0]，保证 cite 两侧同向余弦 ≈ 1
+  const adapterCode = [
+    'export async function createSemanticEngine(opts) {',
+    '  if (!opts || opts.threads !== 1) throw new Error("threads must be 1")',
+    '  return {',
+    '    async embed(texts) {',
+    '      return texts.map((t) => {',
+    '        if (t.includes("第 1 句")) return [0.995, 0.0995]',
+    '        if (/第 \\d+ 句/.test(t) && !t.includes("第 0 句")) return [0, 1]',
+    '        return [1, 0]',
+    '      })',
+    '    },',
+    '    async dispose() {}',
+    '  }',
+    '}'
+  ].join('\n')
+  writeFileSync(join(e2eDir, 'adapter.mjs'), adapterCode, 'utf8')
+
+  async function runSemSession({ semanticCfg, metaGate }) {
+    const logFile = join(e2eDir, `run-${Math.random().toString(36).slice(2)}.log`)
+    const ctx = makeCtx({ skills: false })
+    apply(ctx, {
+      logFile, panel: false, watchWorkspace: false,
+      metaGate, metaNoProgressRounds: 2, metaShadowV2: true,
+      repeatEditThreshold: 99, noVerifyWrites: 99, repeatErrorThreshold: 99,
+      maxInjectsPerTurn: 10,
+      semantic: semanticCfg
+    })
+    const session = makeSession({ id: 'sess-sem-' + Math.random().toString(36).slice(2, 7) })
+    const agent = { session, status: 'running' }
+    await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+    const pre = (n) => ctx.emitWaterfall('agent/pre-step', { agent, turn: 1, step: n, signal: { aborted: false } }, () => ({ kind: 'enter', messages: [] }))
+    let stepNo = 0
+    const sayReason = async (text) => {
+      await ctx.emitPlain('session/event', session, {
+        type: 'assistant/message',
+        data: { turn: 1, step: stepNo, message: { role: 'assistant', content: [{ type: 'reasoning', text }] } }
+      })
+    }
+    await pre(1)
+    await sayReason('背景分析很多已经排除掉的路径细节。第 0 句：先沿着互斥锁这条思路继续改提交顺序。')
+    await sayReason('再看一遍锁的粒度。第 1 句：还是给互斥锁加细粒度分桶。')
+    const runTool = async (command, text) => {
+      stepNo += 1
+      const callId = `sem-${stepNo}`
+      await ctx.emitPlain('session/event', session, { type: 'tool/call', data: { turn: 1, step: stepNo, callId, name: 'ops_bash', arguments: { command } } })
+      await ctx.emitPlain('session/event', session, {
+        type: 'tool/result',
+        data: { turn: 1, step: stepNo, message: { id: `m-${callId}`, role: 'tool', toolCallId: callId, isError: false, source: { kind: 'tool', callId }, content: [{ type: 'text', text }] } }
+      })
+    }
+    for (let round = 0; round < 4; round += 1) {
+      await runTool('node test/panel.mjs', 'FAIL C:/work/test/panel.mjs > suite case\nAssertionError: expected 1 to be 2\n[exit code: 1]')
+      await ctx.emitWaterfall('fs/write-intent', 'C:/work/src/a.js', { agent: { session } }, () => ({ ok: true }))
+      await sayReason(`第 ${round + 2} 句：完全换成别的排查方向，去研究网关 DNS 解析配置。`)
+    }
+    let decision = { messages: [] }
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 40))
+      decision = await pre(30 + i)
+      const txtNow = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+      if (metaGate === 'inject' && /signals=M inj=/.test(txtNow)) break
+      if (metaGate === 'shadow' && txtNow.includes(' sem=shift') && txtNow.includes('meta-shadow-v2')) break
+    }
+    await new Promise((r) => setTimeout(r, 80))
+    const txt = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
+    const mInjections = txt.split('\n').filter((l) => /signals=M inj=/.test(l))
+    for (const suffix of ['', '.1', '.baseline']) rmSync(logFile + suffix, { force: true })
+    return { txt, decision, mInjections }
+  }
+
+  const shRun = await runSemSession({ semanticCfg: { enabled: true, mode: 'shadow', dir: e2eDir }, metaGate: 'shadow' })
+  const shLine = shRun.txt.split('\n').find((l) => l.includes('meta-shadow-v2') && l.includes(' sem=shift'))
+  check(
+    'semantic 端到端 shadow：真实动态 import 扩展后 meta-shadow-v2 落 sem=shift，且默认不注入 M',
+    shLine !== void 0 && shRun.mInjections.length === 0 && shRun.txt.includes(' sem=shadow') &&
+      !shRun.txt.includes('semantic-unavailable'),
+    `shLine=${shLine ? shLine.slice(-180) : 'none'} mInj=${shRun.mInjections.length}`
+  )
+
+  const ctrlRun = await runSemSession({ semanticCfg: { enabled: true, mode: 'shadow', dir: e2eDir }, metaGate: 'inject' })
+  const assistRun = await runSemSession({ semanticCfg: { enabled: true, mode: 'assist', dir: e2eDir }, metaGate: 'inject' })
+  check(
+    'semantic assist 对照：同序列 shadow 模式 M 真注入（正对照），assist 遇 sem=shift 挂起 M 且不动其它状态',
+    ctrlRun.mInjections.length >= 1 && assistRun.mInjections.length === 0 &&
+      assistRun.txt.includes(' sem=assist') && !assistRun.txt.includes('semantic-unavailable'),
+    `ctrlM=${ctrlRun.mInjections.length} assistM=${assistRun.mInjections.length}`
+  )
+
+  // cite 向量对照集成：开启 semantic 后注入文本提前入缓存，模型回复同义向量时 cite 带 semQuoted=yes
+  {
+    const citeDir = mkdtempSync(join(tmpdir(), 'sem-cite-'))
+    writeFileSync(join(citeDir, 'adapter.mjs'), [
+      'export async function createSemanticEngine() {',
+      '  return { async embed(texts) { return texts.map(() => [1, 0]) }, async dispose() {} }',
+      '}'
+    ].join('\n'), 'utf8')
+    const logFile = join(citeDir, 'cite.log')
+    const ctx = makeCtx({ skills: false })
+    apply(ctx, {
+      logFile, panel: false, watchWorkspace: false, metaGate: 'off', repeatEditThreshold: 3,
+      semantic: { enabled: true, mode: 'shadow', dir: citeDir }
+    })
+    const session = makeSession({ id: 'sess-sem-cite' })
+    const agent = { session, status: 'running' }
+    await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+    const pre = (n) => ctx.emitWaterfall('agent/pre-step', { agent, turn: 1, step: n, signal: { aborted: false } }, () => ({ kind: 'enter', messages: [] }))
+    await pre(1)
+    for (let i = 1; i <= 3; i += 1) {
+      await ctx.emitPlain('session/event', session, {
+        type: 'tool/call',
+        data: { turn: 1, step: i, callId: `ce-${i}`, name: 'edit', arguments: { path: 'C:/work/src/a.js' } }
+      })
+      await ctx.emitWaterfall('fs/write-intent', 'C:/work/src/a.js', { agent: { session } }, () => ({ ok: true }))
+      await pre(i + 1)
+    }
+    await new Promise((r) => setTimeout(r, 150))
+    await ctx.emitPlain('session/event', session, {
+      type: 'assistant/message',
+      data: { turn: 1, step: 4, message: { role: 'assistant', content: [{ type: 'reasoning', text: '改变一下思路，先跑测试看看结果。' }] } }
+    })
+    let txt = ''
+    for (let i = 0; i < 25; i += 1) {
+      await new Promise((r) => setTimeout(r, 40))
+      txt = readFileSync(logFile, 'utf8')
+      if (txt.includes(' cite-sem ')) break
+    }
+    const parsedCites = txt.split('\n').filter((l) => l.includes(' cite-sem ')).map((l) => ({ raw: l, sem: l.match(/ semQuoted=(\S+)/)?.[1], score: l.match(/ semScore=(\S+)/)?.[1] }))
+    check(
+      'semantic cite 对照：异步补写 cite-sem 行带 semQuoted=yes 与三位小数 semScore，原 cite 行不加字段',
+      parsedCites.some((c) => c.sem === 'yes' && /^0\.\d{3}$|^1\.000$/.test(String(c.score))) &&
+        !txt.split('\n').some((l) => l.includes(' cite ') && l.includes('semQuoted')),
+      `cites=${JSON.stringify(parsedCites.map((c) => [c.sem, c.score]))}`
+    )
+    for (const suffix of ['', '.1', '.baseline']) rmSync(logFile + suffix, { force: true })
+    try { rmSync(citeDir, { recursive: true, force: true }) } catch {}
+  }
+
+  const offRun = await runSemSession({ semanticCfg: { enabled: false }, metaGate: 'shadow' })
+  check(
+    'semantic 默认关闭端到端：meta-shadow-v2 不带 sem 字段，不读 reasoning 进判据、无 semantic-unavailable',
+    offRun.txt.includes('meta-shadow-v2') && !/meta-shadow-v2[^\n]* sem=/.test(offRun.txt) &&
+      offRun.txt.includes(' sem=off') && !offRun.txt.includes('semantic-unavailable'),
+    `offHasSem=${/meta-shadow-v2[^\n]* sem=/.test(offRun.txt)}`
+  )
+
+  try { rmSync(e2eDir, { recursive: true, force: true }) } catch {}
 }
 
 // ── 29. 导出形状

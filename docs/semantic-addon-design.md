@@ -280,3 +280,48 @@ export async function createSemanticEngine(options) { /* ... */ }
   - 结论修正：这 12 条**不是**「包装器报错冒充测试失败」的假阳性到达（S0b 前「包装器非零」猜测不成立）；真实问题只剩两个：① `sample` 首行取到了包装器 PTY 回显残留噪声而非断言本体（展示质量问题，可在后续观察项里把 `rite-Output` 类包装残留行也排除，或直接优先抓 `AssertionError`/`FAIL`/`Error` 行，非本轮改判据范围）；② `vitest` 那 1 个会话的候选（在 `metrics` 合并去重后计 1 条候选）确属同 spec 不同用例依次失败的剥洋葱推进。
   - 计数差异说明：S1 工具按「同一目标键 + 同一达阈值口径组合」去重（同一决策点不拆成 3 个候选膨胀分母，但按 `metrics` 数组分别计入各口径精度分母），故去重后独立候选数为 **12**（含旧口径 `old` 2 条独立会话样本，v2 为 10 条独立候选；`exit` 10、`local` 10、`set` 9），与此前按 `(目标, 口径, mark)` 分别计数的 12 mark / 8 会话口径不同，两者不矛盾。全量 1,621 个 `.zstd` 会话回放耗时约 2 分钟，`settleErrors=0`；存量线上插件日志中 `meta-shadow`/`meta-shadow-v2` 为 **0** 条，`measure` 行 166 条均为 Phase 1 前格式（`amnesty` 记 `missing`）。
 - **Phase 0 模型机器开销预实验（未测成，环境网络受限）**：`registry.npmjs.org` 与 `huggingface.co` 的 HEAD/元数据请求可达（200/302），但实际拉取 `onnxruntime-web` tarball（60s 超时 `curl` exit 28）与 npm 安装阶段均因大文件下载超时未完成。按时间盒纪律未继续循环重试，临时目录已清理。Phase 0 需在可正常拉取 HF LFS 与 npm tarball 的网络下（或手动备好离线 tarball + `model_quantized.onnx` + `tokenizer.json`）再做，主仓代码与 `package.json` 未引入任何运行时依赖。
+
+---
+
+## 附：Phase 0 / Phase 2 / Phase 3 实测与实施记录（2026-12-26 凌晨，已落地未发布）
+
+### 1. Phase 0 选型与阈值标定（真实 ONNX WASM 实测）
+
+- **候选与下载**：网络对 HF 官方 LFS CDN 握手受限（`curl` TLS error 35），改用 ModelScope 上的 `Xenova` 官方同步仓下载并以官方 LFS 元数据钉死 SHA-256 校验，四个文件全部哈希一致。
+- **分词器选型**：这两个模型均为 XLM-R SentencePiece **Unigram**（含 Precompiled NFKC charsmap），不是 BERT WordPiece；手写分词风险高，扩展采用官方 `@huggingface/tokenizers@0.3.0`（Transformers.js 同款纯 JS 分词器，零依赖、直接吃 `tokenizer.json` + `tokenizer_config.json`），推理用 `onnxruntime-web@1.23.2` 纯 WASM 构建（`dist/ort.wasm.min.mjs`，`numThreads=1`、session `intraOpNumThreads=1`）。
+- **权重体积修正说明**：`paraphrase-multilingual-MiniLM-L12-v2` 的 `model_quantized.onnx` 实测 **118.3 MB**（250k 多语词表嵌入表在 int8 下本身就占约 96 MB），高于早期 30–60 MB 粗估档；但其在 worker 内的真实机器开销可接受（见下），故钉死此型号（384 维，mean pooling + L2 归一化，maxLen=128 截断）。
+- **两个候选的对比结论**：
+  - `multilingual-e5-small`（带官方 `query: ` 前缀做对称短句比对）：四类余弦全部压在 **0.82–0.98** 窄带（`topic-shift` 均值 0.861 vs `paraphrase` 均值 0.953，大量重叠），不适合直接拿阈值切 `shift`，**淘汰**。
+  - `paraphrase-multilingual-MiniLM-L12-v2`（无前缀对称比对，133 对金标 `packages/semantic/bench/gold.json`）：
+
+    | 类别 | 对数 | 均值 | p50 | p90 | 最低 | 最高 |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | 同义复述 `paraphrase` | 44 | 0.765 | 0.787 | 0.870 | 0.381 | 0.926 |
+    | 明显话题/方向切换 `topic-shift` | 44 | 0.179 | 0.138 | 0.358 | -0.078 | 0.575 |
+    | 细粒度换方案 `fine-shift`（mutex↔CAS 等） | 20 | 0.546 | 0.564 | 0.702 | 0.248 | 0.776 |
+    | 深钻同一难题 `deep-dive-stay`（难负例） | 25 | 0.686 | 0.722 | 0.802 | 0.434 | 0.849 |
+
+  - **机器开销实测**（WASM、单线程）：会话冷加载约 **4.5–4.8 s**（在 worker 线程后台完成，主线程零阻塞）；短打算句热编码 **p50 ≈ 17.6 ms / p95 ≈ 24.7 ms**（128 token 满长句 p50 ≈ 161 ms / p95 ≈ 175 ms）；worker RSS 净增量约 **340–445 MB**（含 WASM 堆与模型张量）。细粒度换方案（mutex↔CAS）与同义复述/深钻有明显重叠——**再次印证定稿分工：bi-encoder 只负责前一步「明显话题/方向切换」过滤，「机制/共享假设是否不同」交给注入后模型自省，不靠向量硬判细粒度换机制**。
+- **钉死阈值（写入 `lib/semantic.js` `SEM_DEFAULT_THRESHOLDS`，不对用户开放乱调）**：
+  - `thetaLow = 0.40`：`topic-shift` 命中 `< 0.40` 达 **43/44（97.7%）**，`deep-dive-stay` 低于 0.40 为 **0/25（0%）**；再叠加连续 **2** 段低于才判 `shift`（`minLowStreak = 2`）。
+  - `thetaHigh = 0.68`：`stay` 要求当前段与锚点质心、与上一段余弦**同时** ≥0.68；`topic-shift` 在 ≥0.68 区间 **0/44** 误判。
+  - `quoteThreshold = 0.42`（`cite-sem` 对照用）：实测把同义改写复述（≈0.65）与「插件提醒不用管」类元评论（≈0.17）、无关回复（≈0.25）分开；带部分观察词的混合句落在 0.30–0.50 模糊带属已知局限，只作只读对照。
+  - 复现脚本：`packages/semantic/bench/phase0-gold.mjs`（默认单模型约 20 秒复跑出上表与阈值指标）。
+
+### 2. Phase 2 / Phase 3 实现要点与对原稿的三处实证修正
+
+1. **用途 B 改用异步补写 `cite-sem` 行，放弃在 `cite` 行写 `semQuoted` 附加字段**（原 §5.6 第二选项被实测推翻）：
+   - 原稿首选「同步读缓存，未命中写 `unknown`」有个结构性死结：`said` 是模型**本条新到达消息**里的文本，第一次出现时不存在任何预编码机会，同步读缓存会让真机 `semQuoted` **100% 是 `unknown`**（Phase 2 集成测试当场证实）。
+   - 现实现保持 `cite` 原行与 `citation` 指标**逐字节不动**，在 `assistant/message` 判定后异步调用 `bridge.quoteAsync` 算完向量余弦，补写独立 `cite-sem` 行（`semQuoted=yes|no|unknown semScore=0.xxx|-`）。`lib/panel.js` 为 `cite-sem` 与 `semantic-unavailable` 加了显式 `parseLine` 分支并在 `aggregate` 的 `push` 跳过，测试断言不增 `log.lines`、不改 `citation` 分母与比率。真实 ONNX 端到端验收（`bench/e2e-smoke.mjs`）实测拿到 `cite-sem` 余弦 0.568、`semQuoted=yes`。
+2. **模型冷加载窗口不丢文本（可选 `ready()` 协议）**：模型在 worker 里后台加载约 4.5 s，期间扩展 `embed` 按契约立即返回 `null`。若桥接把这段时间的批次当普通失败丢弃，最早的两段锚点句会永久缺缓存，导致后续 `trackFor` 永远 `unknown`（联调实证复现）。因此扩展在引擎句柄上暴露 `ready()`，主包桥接在后台串行队列里最多等待 20 s 直到就绪再编码（`pre-step` 全程只同步读缓存，绝不等待）；早期文本全部保留并正常出 `shift`。真机端到端结果：早期为模糊带 `unknown`，明显换话题后 `meta-shadow-v2` 落 `sem=shift`。
+3. **具体离散化与隔离边界钉死**：
+   - 锚点质心取传入轨道前 **2** 段缓存向量均值；`s.semSnippets` 只存内容 hash 字符串环（最多 16 条，连续相同 hash 不重复入环），不在会话状态里存浮点向量/余弦；`mode: 'shadow'` 给 `meta-shadow-v2` 追加 ` sem=stay|shift|unknown`，不开 `metaShadowV2` 或 `enabled=false` 时该行完全没有 ` sem=` 字段。
+   - `assist` 的 M 挂起条件进一步收紧为「`semantic.enabled: true` + `semantic.mode: 'assist'` + `metaGate: 'inject'` 且 `semTrack.state === 'shift'`」三者同时成立：跳过本步 M 候选投递但**不扣 `fired.M`、不清 `mRounds`、不提前 `return`**（其它信号照常评估）；带正对照测试证明同一失败序列在 `shadow` 下 M 会真注入（1 次）而 assist 为 0 次。
+   - `suggestCandidate`（A+B+C 叉乘）以纯函数 `semanticRoundAdvice` 提供并测试（不接收 `s`），但**尚未接入任何投递路径**——等 Gate 1/Phase 4 真机 `shadow` 数据达标后再讨论是否启用。
+   - 扩展单 worker 生命周期用**引用计数**：单个 engine 句柄 `dispose()` 只释放自己，最后一个句柄 `dispose()` 才回收共享 worker（修复自测抓到的「短超时会话 dispose 误杀其它句柄共享 worker」缺陷）；worker 第一次崩溃自动后台重连 1 次并恢复推理，第二次崩溃永久回 `null`（实测两项均通过）。
+
+### 3. 安装位置与验收状态
+
+- 扩展已通过 `node packages/semantic/scripts/install-local.mjs` 安装到本机默认扩展目录 `C:\Users\Lyonl\.dsh\better-debug-semantic\`（模型复用已校验哈希的缓存，运行时依赖 `npm install` 4 秒完成）。主包 `package.json` 的 `dependencies` / `optionalDependencies` 保持为空，`files` 不含 `packages/semantic`。
+- 独立扩展测试 `packages/semantic/test/run.mjs`：4/4 通过（哈希原子回滚、幂等 cached、缺模型拒绝、真实模型 384 维单位向量/多句柄共享/超时回退/worker 两次崩溃契约）。
+- 主包测试基线：`sim 608/608`、`panel 217/217`，完整 `npm run verify` 结果见 commit 记录。
