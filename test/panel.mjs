@@ -2634,6 +2634,136 @@ function check(label, pass, detail) {
   )
 }
 
+// ── 语义扩展 Phase 1：meta-shadow-v2 与 measure 清账观测字段的解析与聚合兼容
+{
+  const stamp = '2026-12-25T12:00:00.000Z'
+  const baseLines = [
+    `${stamp} apply pid=1 logFile=x A=4 B=2 C=4 F=4/3 O=3 P=3 M=3/3`,
+    `${stamp} measure session=s-p1 turn=1 inj=- callId=c1 status=confirmed confidence=high rule=command-whitelist tool=ops_bash ok=false exit=1 cleared=0 blindBefore=3 amnesty=none`,
+    `${stamp} inject session=s-p1 turn=1 step=4 signals=C inj=i1 chars=100 files=1 worstEdits=1 worstStreak=1 worstErrors=0 searched=false measured=no`
+  ]
+  const oldMeasure = `${stamp} measure session=s-old turn=1 inj=- callId=c0 status=confirmed confidence=high rule=command-whitelist tool=ops_bash ok=true exit=0 cleared=2`
+  const parsedBase = parseLog(baseLines.join('\n'))
+  const parsedWithOld = parseLog([...baseLines, oldMeasure].join('\n'))
+  const mRec = parsedBase.find((r) => r.kind === 'measure')
+  const mOld = parsedWithOld.filter((r) => r.kind === 'measure')[1]
+  check(
+    'P-M3 解析：measure 新字段 blindBefore/amnesty 可读，老日志缺字段为 undefined',
+    mRec?.blindBefore === 3 && mRec?.amnesty === 'none' &&
+      mOld !== void 0 && mOld.blindBefore === void 0 && mOld.amnesty === void 0,
+    `new=${JSON.stringify({ b: mRec?.blindBefore, a: mRec?.amnesty })} old=${JSON.stringify({ b: mOld?.blindBefore, a: mOld?.amnesty })}`
+  )
+
+  const shadowLines = [
+    `${stamp} meta-shadow session=s-p1 turn=1 step=5 rounds=3 targets=a.js sample="x"`,
+    `${stamp} meta-shadow-v2 session=s-p1 turn=1 step=6 target=${JSON.stringify('c:/work/test/panel.mjs')} scope="c:/work" exitRounds=3 localRounds=2 setRounds=1 sample=${JSON.stringify('AssertionError: expected true (case A) to be false')}`
+  ]
+  const pAll = parseLog([...baseLines, ...shadowLines].join('\n'))
+  const shRec = pAll.find((r) => r.kind === 'meta-shadow-v2')
+  const aggBase = aggregate(parseLog(baseLines.join('\n')), { logFile: '', exists: true, bytes: 10 })
+  const aggAll = aggregate(pAll, { logFile: '', exists: true, bytes: 10 })
+  check(
+    'P-M2 解析：meta-shadow-v2 正确解析带空格/引号的 target 与 sample',
+    shRec !== void 0 && shRec.target === 'c:/work/test/panel.mjs' && shRec.scope === 'c:/work' &&
+      shRec.exitRounds === 3 && shRec.localRounds === 2 && shRec.setRounds === 1 &&
+      shRec.sample === 'AssertionError: expected true (case A) to be false',
+    JSON.stringify(shRec ?? null).slice(0, 220)
+  )
+  check(
+    'P-M2 聚合：meta-shadow 与 meta-shadow-v2 不污染 log.lines 或任何统计指标',
+    aggAll.log.lines === aggBase.log.lines &&
+      aggAll.injects.total === aggBase.injects.total &&
+      aggAll.measures.total === aggBase.measures.total &&
+      aggAll.log.reset.discarded === aggBase.log.reset.discarded,
+    `lines=${aggAll.log.lines}/${aggBase.log.lines}`
+  )
+}
+
+// ── Phase 1 端到端：apply 在 shadow 下写 meta-shadow-v2 且不开口，measure 行带清账观测
+{
+  const logFile = join(tmpdir(), `better-debug-pm-e2e-${process.pid}-${Date.now()}.log`)
+  const listeners = new Map()
+  const ctx = {
+    on(evt, cb) {
+      if (!listeners.has(evt)) listeners.set(evt, [])
+      listeners.get(evt).push(cb)
+    },
+    async emitPlain(evt, ...args) {
+      for (const cb of listeners.get(evt) ?? []) await cb(...args)
+    },
+    async emitWaterfall(evt, ...args) {
+      const cbs = listeners.get(evt) ?? []
+      const next = args.pop()
+      const step = async (i) => (i >= cbs.length ? next() : cbs[i](...args, () => step(i + 1)))
+      return step(0)
+    }
+  }
+  apply(ctx, {
+    logFile, panel: false, watchWorkspace: false,
+    metaGate: 'shadow', metaNoProgressRounds: 2,
+    repeatEditThreshold: 99, noVerifyWrites: 99, repeatErrorThreshold: 99
+  })
+  const session = { id: 'sess-pm-e2e', header: { cwd: 'C:/work', origin: 'user', delegationDepth: 0 } }
+  const agent = { session, status: 'running' }
+  const pre = async (n) =>
+    ctx.emitWaterfall('agent/pre-step', { agent, turn: 1, step: n, signal: { aborted: false } }, () => ({ kind: 'enter', messages: [] }))
+  let stepNo = 0
+  const runTool = async (command, text) => {
+    stepNo += 1
+    const callId = `pmc-${stepNo}`
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/call',
+      data: { turn: 1, step: stepNo, callId, name: 'ops_bash', arguments: { command } }
+    })
+    await ctx.emitPlain('session/event', session, {
+      type: 'tool/result',
+      data: {
+        turn: 1, step: stepNo,
+        message: {
+          id: `m-${callId}`, role: 'tool', toolCallId: callId, isError: false,
+          source: { kind: 'tool', callId },
+          content: [{ type: 'text', text }]
+        }
+      }
+    })
+  }
+
+  await ctx.emitPlain('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+  await pre(1)
+  await runTool('node test/panel.mjs 2>&1 | tail -20', 'AssertionError: expected 1 to be 2\n[exit code: 1]')
+  await ctx.emitWaterfall('fs/write-intent', 'C:/work/src/a.js', { agent: { session } }, () => ({ ok: true }))
+  await runTool('node test/panel.mjs 2>&1 | tail -5', 'AssertionError: expected 1 to be 3\n[exit code: 1]')
+  await ctx.emitWaterfall('fs/write-intent', 'C:/work/src/a.js', { agent: { session } }, () => ({ ok: true }))
+  await runTool('node --check lib/x.js && node test/panel.mjs 2>&1 | tail -8', 'AssertionError: expected 1 to be 4\n[exit code: 1]')
+  await pre(6) // 触发 shadow 落盘点（threshold metaNoProgressRounds=2，第二次失败即 exitRounds=1，第三次=2）
+  // 再补一条 verifies=true 的红测量以产出 measure 行
+  await runTool('npm test', 'FAIL 1 test\n[exit code: 1]')
+  await pre(8)
+
+  const ready = await readLogWhenReady(logFile, ['meta-shadow-v2', 'measure'], 4000)
+  const records = parseLog(ready.text)
+  const sh = records.filter((r) => r.kind === 'meta-shadow-v2' && r.session === 'sess-pm-e2e')
+  const ms = records.filter((r) => r.kind === 'measure' && r.session === 'sess-pm-e2e')
+  const lastSh = sh.at(-1)
+  const mWithBlind = ms.find((r) => r.blindBefore !== void 0)
+  check(
+    'P-M2 端到端：不同管道包装的失败重试攒出 meta-shadow-v2，且 shadow 不注入 M',
+    lastSh !== void 0 && lastSh.exitRounds >= 2 && lastSh.localRounds >= 2 &&
+      String(lastSh.target).includes('panel.mjs') &&
+      ms.length >= 1,
+    `sh=${JSON.stringify(lastSh ? { exit: lastSh.exitRounds, local: lastSh.localRounds, target: lastSh.target } : null)} missing=${ready.missing}`
+  )
+  check(
+    'P-M3 端到端：measure 行带 blindBefore 与 amnesty，老解析字段保持完整',
+    mWithBlind !== void 0 && typeof mWithBlind.amnesty === 'string' &&
+      typeof mWithBlind.rule === 'string' && mWithBlind.exit === 1,
+    JSON.stringify(ms.map((m) => ({ b: m.blindBefore, a: m.amnesty, ok: m.ok })))
+  )
+  try {
+    for (const suffix of ['', '.1', '.2', '.baseline']) rmSync(logFile + suffix, { force: true })
+  } catch {}
+}
+
 const failed = results.filter((r) => !r.pass)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) {

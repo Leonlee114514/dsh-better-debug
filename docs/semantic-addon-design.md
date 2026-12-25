@@ -259,3 +259,17 @@ export async function createSemanticEngine(options) { /* ... */ }
 - `lib/panel.js`：`parseLine`（`execution` 的 JSON 遮罩 `fieldAfter` 与 `masked`、`meta-shadow` 无分支落 `other` 兜底）、`aggregate` 的 `push`（`total` 计数与 `kind` 分派）、`compactLogLine`（轮转 `.baseline` 压缩）。
 - `lib/execution.js`：`classifyExecution`（`python-stdin-script` medium/obtained、`description-intent` low）、`ExecutionLedger`（v0.5.2 起完成审计副本大字段截断至 512 字符，`finish` 返回值完整）。
 - `scripts/pack-check.mjs`：只扫 `pkg.scripts` 中的仓库路径 token 与静态必需项；`docs/*.md` 不在扫描范围，`package.json` `files` 已包含 `"lib/"` 与 `"docs/"`。
+
+---
+
+## 附：Phase 1 离线回放记录（2026-12-25，Phase 1 实施后实测）
+
+- **方法**：同一批 1,619 个宿主会话事件流按 `seq` 顺序回放现役 `createMeasureSettler`（`metaNoProgressRounds = 3`，`settleErrors = 0`）；写事件取 `EDIT_TOOLS` 工具调用（含路径参数）。`localRounds` 写路径按 `CASE_INSENSITIVE` 与 `normDir` 同口径归一。回放核对 `pre-step` 的 `meta-shadow` 到达 mark 与 `mShadowV2` 三种计数到达 mark。
+- **到达点结果**：
+  - 现役旧 M（`meta-shadow`）：到达 mark **0**、覆盖会话 **0**（在这 1,619 个历史会话上完全 0 到达；代码注释里「93 会话 1 条」来自更早期的另一批样本，说明旧口径在不同历史窗口上都处于近乎不触发的饥饿态）。
+  - 新 v2：`exitRounds >= 3` 到达 **12** 个 mark / **8** 个会话（maxRounds 4）；`localRounds >= 3` **12** 个 / **8** 个；`setRounds >= 3` **12** 个 / **8** 个（本批语料上三种口径结果重合）。
+- **全量 12 个到达样本人工核查结论**：
+  1. **绝对到达量仍是小样本（12 个到达 / 8 会话），不是爆发式增长**：真实历史会话里「同目标连续 ≥3 轮非零失败且中间夹写入」本来就是低频事件。`shadow` 解饥荒有效但有限，上线后仍需长时间攒样本，不能据此直接开 `assist`。
+  2. **12 条中 10 条集中在 `test/sim.mjs` / `test/client.mjs`**，其 `sample` 字段多被 PowerShell `Invoke-Expression "$LASTEXITCODE..."` 包装器回显占据，部分片段还含 `PASS` 行——疑似红测通过后被判非零或包装器回显污染 `mSample`（退出码口径本身只看 `ok=false`，但样本展示行抓错了文本窗口）。这些更像「修测试脚本本身的反复红绿开发循环 / 包装器非零」而非典型死磕。
+  3. **2 条来自真实外部任务**（`npx vitest run tests/issue118-dsml-residue.spec.ts`，连续 3–4 轮失败）：能看到同一 spec 下不同用例名（`retries the turn once...` vs `gives up after one retry...`）——属于 TDD 逐用例推进 / 剥洋葱形态，恰是语义 A 轴（判断「改动意图/方案是否真的在换」）需要防误伤的重点对象。
+- **对后续阶段的约束**：Phase 2/4 若评估 `meta-shadow-v2` 进入候选，需先给 `sample` 提取加一条「跳过 `$LASTEXITCODE` / `Invoke-Expression` 包装器回显行」的过滤（小改进，未在 Phase 1 预做以免扩范围），并在更长时间窗的线上 `shadow` 日志里验证；同时外部 `vitest` 那 2 条证明单靠 `exitRounds` 仍会把 TDD 逐用例推进算成无进展，A+B 叉乘（语义意图重合 + diff 改动幅度）确有必要继续验证而非摆设。

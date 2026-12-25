@@ -23,6 +23,7 @@ import {
   isOpaqueFailSet,
   failureTargetsOf,
   measureKey,
+  measureTargetKey,
   createMeasureSettler,
   createDeliverer,
   arbitrateSignals,
@@ -7767,6 +7768,115 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       `verifies=${s.lastMeasure?.verifies} blindWrites=${s.blindWrites}`
     )
   }
+}
+
+// ── 92. P-M1 measureTargetKey：核心测试目标键（命令包装变不碎、不同测试不并）
+{
+  const k = (command, extra = {}, cwd = 'c:/work') => measureTargetKey('bash', { command, ...extra }, cwd)
+  check(
+    'P-M1：剥 cd / 管道截断 / 重定向后同一条测试目标同键',
+    k('npm test') !== '' &&
+      k('npm test') === k('cd "c:/work" && npm test 2>&1 | tail -20') &&
+      k('npm test | tail -5') === k('npm test | tail -8'),
+    `${k('npm test')} | ${k('cd "c:/work" && npm test 2>&1 | tail -20')}`
+  )
+  check(
+    'P-M1：不同测试目标绝不并键（panel.mjs vs sim.mjs），./ 前缀归一',
+    k('node test/panel.mjs') !== k('node test/sim.mjs') &&
+      k('node test/panel.mjs') === k('node ./test/panel.mjs'),
+    `${k('node test/panel.mjs')} vs ${k('node test/sim.mjs')}`
+  )
+  check(
+    'P-M1：串联检查不影响主测试键；单独 node --check 按被检文件区分',
+    k('node --check lib/a.js && node test/panel.mjs | tail -5') ===
+      k('node --check lib/b.js; node test/panel.mjs | Select-Object -Last 3') &&
+      k('node --check lib/a.js') !== k('node --check lib/b.js') &&
+      k('node --check lib/a.js') !== '',
+    `${k('node --check lib/a.js && node test/panel.mjs | tail -5')}`
+  )
+  check(
+    'P-M1：pytest / python -m pytest 同目标同键，flag 差异不碎键',
+    k('pytest -q test/test_a.py') === k('python -m pytest test/test_a.py'),
+    `${k('pytest -q test/test_a.py')} vs ${k('python -m pytest test/test_a.py')}`
+  )
+  check(
+    'P-M1：非测试命令与 heredoc 补丁脚本返回空串，不兜底成目录粗键',
+    k('ls -la') === '' &&
+      k('echo "npm test"') === '' &&
+      k("cat > test/x.mjs <<'EOF'\n// npm test\nEOF\nnode patch.mjs") === '' &&
+      k('npm test') !== k('npm test', { workdir: 'c:/other' }),
+    `ls=${k('ls -la')} heredoc=${k("cat > test/x.mjs <<'EOF'\n// npm test\nEOF\nnode patch.mjs")}`
+  )
+}
+
+// ── 92b. P-M2 settler 的 meta-shadow-v2 候选计数与 P-M3 清账诊断 ──
+{
+  const shCfg = { decayEditsOnVerify: true, familyMinFingerprints: 3, repeatFamilyThreshold: 4, oscillationThreshold: 3, metaNoProgressRounds: 3 }
+  const runSh = (s, command, ok, writeSeq, text = 'AssertionError: expected true to be false\n[exit code: 1]') =>
+    createMeasureSettler({ cfg: shCfg })(s, {
+      tool: 'bash', args: { command, workdir: 'c:/work/pkg' }, ok, exit: ok ? 0 : 1,
+      verifies: false, obtains: true, atStep: 1, text, cwd: 'c:/work/pkg'
+    })
+
+  const s = settlerState({ blindWrites: 0 })
+  runSh(s, 'node test/panel.mjs | tail -20', false, 0)
+  const baselineEntry = s.mShadowV2 && s.mShadowV2.size === 1 ? [...s.mShadowV2.values()][0] : void 0
+  const baseline = { exitRounds: baselineEntry?.exitRounds ?? -1, localRounds: baselineEntry?.localRounds ?? -1 }
+  // 轮间只改了 scope 外的无关文件：任意写入口径 +1，本地写入口径不动
+  s.writeSeq = 1
+  ;(s.writePathLog ??= []).push({ seq: 1, path: 'c:/other/readme.md' })
+  runSh(s, 'node test/panel.mjs | tail -5', false, 1)
+  // 轮间改了 scope 内的文件
+  s.writeSeq = 2
+  ;(s.writePathLog ??= []).push({ seq: 2, path: 'c:/work/pkg/src/a.js' })
+  runSh(s, 'node --check lib/x.js && node test/panel.mjs | tail -8', false, 2)
+
+  const entry = s.mShadowV2 ? [...s.mShadowV2.values()][0] : void 0
+  check(
+    'P-M2：masked-exit（verifies=false）同目标换包装重试仍归入同一 shadow 条目',
+    baseline !== void 0 && baseline.exitRounds === 0 && s.mShadowV2.size === 1,
+    `baseline=${JSON.stringify(baseline)} size=${s.mShadowV2?.size}`
+  )
+  check(
+    'P-M2：区分任意写入口径与本地写入口径（改无关文件只进 exitRounds）',
+    entry !== void 0 && entry.exitRounds === 2 && entry.localRounds === 1,
+    `entry=${JSON.stringify(entry ? { exitRounds: entry.exitRounds, localRounds: entry.localRounds, setRounds: entry.setRounds } : null)}`
+  )
+
+  // 非测试命令失败不建 shadow 条目
+  const sNon = settlerState({ blindWrites: 0 })
+  createMeasureSettler({ cfg: shCfg })(sNon, {
+    tool: 'bash', args: { command: 'ls /nonexistent' }, ok: false, exit: 2,
+    verifies: false, obtains: true, atStep: 1, text: 'No such file\n[exit code: 2]', cwd: 'c:/work/pkg'
+  })
+  check('P-M2：非测试命令失败不进 meta-shadow-v2 候选', !sNon.mShadowV2 || sNon.mShadowV2.size === 0, `size=${sNon.mShadowV2?.size ?? 0}`)
+
+  // 同目标绿测试清掉 shadow 计数（与包装管道无关）
+  runSh(s, 'node test/panel.mjs | tail -3', true, 2, '1 passed\n[exit code: 0]')
+  check(
+    'P-M2：同目标绿测量清掉对应 shadow 计数，其它回路不受影响',
+    !s.mShadowV2 || s.mShadowV2.size === 0,
+    `size=${s.mShadowV2?.size ?? 0}`
+  )
+
+  // P-M3：lastSettleDiag 记录清账前 blindWrites 与清账路径，未清账时 amnesty=none
+  const sDiag = settlerState({ blindWrites: 4 })
+  const dSettler = createMeasureSettler({ cfg: { ...shCfg, decayEditsOnVerify: true } })
+  dSettler(sDiag, {
+    tool: 'bash', args: { command: 'npm test' }, ok: true, exit: 0,
+    verifies: true, obtains: true, atStep: 2, text: 'ok\n[exit code: 0]', cwd: 'c:/work'
+  })
+  const diag1 = sDiag.lastSettleDiag
+  dSettler(sDiag, {
+    tool: 'bash', args: { command: 'eslint --fix .' }, ok: true, exit: 0,
+    verifies: false, obtains: true, measure: false, atStep: 3, text: '', cwd: 'c:/work'
+  })
+  check(
+    'P-M3：settled 清账记录 blindBefore 与 amnesty，obtains-only 不清账记 none',
+    diag1?.blindBefore === 4 && diag1.amnesty === 'inPlace' &&
+      sDiag.lastSettleDiag?.amnesty === 'none' && sDiag.blindWrites === 0,
+    `diag1=${JSON.stringify(diag1)} afterFix=${JSON.stringify(sDiag.lastSettleDiag)} blind=${sDiag.blindWrites}`
+  )
 }
 
 // ── 29. 导出形状
