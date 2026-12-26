@@ -84,7 +84,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   installLocal(parseArgs(process.argv.slice(2))).then(
     (r) => {
       console.log(`扩展已安装到：${r.target}`)
-      console.log(`主包插件配置：{ "semantic": { "enabled": true, "mode": "shadow", "dir": ${JSON.stringify(r.target)} } }`)
+      console.log(`主包插件配置：{ "semanticEnabled": true${r.target.endsWith('better-debug-semantic') ? '' : `, "semanticDir": ${JSON.stringify(r.target)}`} }`)
     },
     (err) => { console.error(`本地扩展安装失败：${err.message}`); process.exitCode = 1 }
   )

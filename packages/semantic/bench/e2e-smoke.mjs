@@ -44,7 +44,7 @@ apply(ctx, {
   repeatEditThreshold: 3,
   noVerifyWrites: 4,
   repeatErrorThreshold: 99,
-  semantic: { enabled: true, mode: 'shadow' }
+  semanticEnabled: true
 })
 
 const session = { id: 'sess-real-onnx-e2e', header: { cwd: 'C:/work', origin: 'user', delegationDepth: 0 } }

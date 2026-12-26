@@ -8188,7 +8188,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     `imports=${failImports} diags=${JSON.stringify(diags)}`
   )
 
-  // 主包配置归一化与 apply 行：默认 off、非法值告警回默认
+  // 主包配置归一化与 apply 行：单一全局布尔开关 semanticEnabled，默认 false
   {
     const logFile = join(tmpdir(), `sem-cfg-${process.pid}-${Date.now()}.log`)
     const ctxA = makeCtx({ skills: false })
@@ -8199,18 +8199,32 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     ctxB.logger.warn = (m) => warnsB.push(String(m))
     apply(ctxB, {
       logFile: logFileB, panel: false, watchWorkspace: false,
-      semantic: { enabled: 'yes', mode: 'bogus', timeoutMs: -5 }
+      semanticEnabled: 'yes'
+    })
+    const logFileC = join(tmpdir(), `sem-cfg-c-${process.pid}-${Date.now()}.log`)
+    const warnsC = []
+    const ctxC = makeCtx({ skills: false })
+    ctxC.logger.warn = (m) => warnsC.push(String(m))
+    apply(ctxC, {
+      logFile: logFileC, panel: false, watchWorkspace: false,
+      semanticDir: join(tmpdir(), `sem-empty-legacy-${process.pid}`),
+      semantic: { enabled: true, mode: 'shadow' }
     })
     await new Promise((r) => setTimeout(r, 60))
     const txtA = readFileSync(logFile, 'utf8')
     const txtB = readFileSync(logFileB, 'utf8')
+    const txtC = readFileSync(logFileC, 'utf8')
     check(
-      'semantic 配置默认全关：apply 行 sem=off，非法 enabled/mode 显式告警并回默认',
+      'semantic 单一开关配置：默认 sem=off，非法布尔值告警回 false，旧 semantic.mode 对象告警合并到 semanticEnabled',
       txtA.includes(' sem=off') && !txtA.includes('semantic-unavailable') &&
-        txtB.includes(' sem=off') && warnsB.some((w) => /semantic/.test(w)),
-      `warnsB=${JSON.stringify(warnsB.slice(-2))}`
+        txtB.includes(' sem=off') && warnsB.some((w) => /semanticEnabled/.test(w)) &&
+        txtC.includes(' sem=on') && warnsC.some((w) => /mode|semanticEnabled/.test(w)),
+      `warnsB=${JSON.stringify(warnsB.slice(-1))} warnsC=${JSON.stringify(warnsC.slice(-1))}`
     )
-    for (const f of [logFile, logFileB]) for (const s of ['', '.1', '.baseline']) rmSync(f + s, { force: true })
+    await ctxA.emitPlain('dispose')
+    await ctxB.emitPlain('dispose')
+    await ctxC.emitPlain('dispose')
+    for (const f of [logFile, logFileB, logFileC]) for (const s of ['', '.1', '.baseline']) rmSync(f + s, { force: true })
   }
 
   // 端到端 1：真实临时 adapter.mjs + shadow 模式 → meta-shadow-v2 带 sem=shift，cite 带 semQuoted
@@ -8235,7 +8249,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   ].join('\n')
   writeFileSync(join(e2eDir, 'adapter.mjs'), adapterCode, 'utf8')
 
-  async function runSemSession({ semanticCfg, metaGate }) {
+  async function runSemSession({ semanticEnabled, semanticDir = '', metaGate }) {
     const logFile = join(e2eDir, `run-${Math.random().toString(36).slice(2)}.log`)
     const ctx = makeCtx({ skills: false })
     apply(ctx, {
@@ -8243,7 +8257,8 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       metaGate, metaNoProgressRounds: 2, metaShadowV2: true,
       repeatEditThreshold: 99, noVerifyWrites: 99, repeatErrorThreshold: 99,
       maxInjectsPerTurn: 10,
-      semantic: semanticCfg
+      semanticEnabled,
+      semanticDir
     })
     const session = makeSession({ id: 'sess-sem-' + Math.random().toString(36).slice(2, 7) })
     const agent = { session, status: 'running' }
@@ -8278,32 +8293,40 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       await new Promise((r) => setTimeout(r, 40))
       decision = await pre(30 + i)
       const txtNow = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
-      if (metaGate === 'inject' && /signals=M inj=/.test(txtNow)) break
-      if (metaGate === 'shadow' && txtNow.includes(' sem=shift') && txtNow.includes('meta-shadow-v2')) break
+      if (semanticEnabled === false && /signals=M inj=/.test(txtNow)) break
+      if (txtNow.includes(' sem=shift') && txtNow.includes('meta-shadow-v2')) {
+        // 再跑几步确认后续 pre-step 在 shift 持续期间也不注入 M（而非撞一次漏网）
+        for (let k = 1; k <= 3; k += 1) await pre(50 + i + k)
+        break
+      }
     }
     await new Promise((r) => setTimeout(r, 80))
     const txt = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
     const mInjections = txt.split('\n').filter((l) => /signals=M inj=/.test(l))
+    await ctx.emitPlain('dispose')
     for (const suffix of ['', '.1', '.baseline']) rmSync(logFile + suffix, { force: true })
     return { txt, decision, mInjections }
   }
 
-  const shRun = await runSemSession({ semanticCfg: { enabled: true, mode: 'shadow', dir: e2eDir }, metaGate: 'shadow' })
+  const shRun = await runSemSession({ semanticEnabled: true, semanticDir: e2eDir, metaGate: 'shadow' })
   const shLine = shRun.txt.split('\n').find((l) => l.includes('meta-shadow-v2') && l.includes(' sem=shift'))
   check(
-    'semantic 端到端 shadow：真实动态 import 扩展后 meta-shadow-v2 落 sem=shift，且默认不注入 M',
-    shLine !== void 0 && shRun.mInjections.length === 0 && shRun.txt.includes(' sem=shadow') &&
+    'semantic 开关开启（M 仍 shadow）：真实动态 import 扩展后 meta-shadow-v2 落 sem=shift，M 不注入',
+    shLine !== void 0 && shRun.mInjections.length === 0 && shRun.txt.includes(' sem=on') &&
       !shRun.txt.includes('semantic-unavailable'),
     `shLine=${shLine ? shLine.slice(-180) : 'none'} mInj=${shRun.mInjections.length}`
   )
 
-  const ctrlRun = await runSemSession({ semanticCfg: { enabled: true, mode: 'shadow', dir: e2eDir }, metaGate: 'inject' })
-  const assistRun = await runSemSession({ semanticCfg: { enabled: true, mode: 'assist', dir: e2eDir }, metaGate: 'inject' })
+  // 核心契约：同 metaGate='inject' 下，唯一差别是 semanticEnabled 关/开（用不用 encoder）
+  const offCtrlRun = await runSemSession({ semanticEnabled: false, metaGate: 'inject' })
+  const onRun = await runSemSession({ semanticEnabled: true, semanticDir: e2eDir, metaGate: 'inject' })
   check(
-    'semantic assist 对照：同序列 shadow 模式 M 真注入（正对照），assist 遇 sem=shift 挂起 M 且不动其它状态',
-    ctrlRun.mInjections.length >= 1 && assistRun.mInjections.length === 0 &&
-      assistRun.txt.includes(' sem=assist') && !assistRun.txt.includes('semantic-unavailable'),
-    `ctrlM=${ctrlRun.mInjections.length} assistM=${assistRun.mInjections.length}`
+    'semanticEnabled 全局开关对照：关时纯机械 M 照常在 inject 模式开口，开时 encoder 判 shift 挂起 M 候选',
+    offCtrlRun.mInjections.length >= 1 && onRun.mInjections.length === 0 &&
+      offCtrlRun.txt.includes(' sem=off') && onRun.txt.includes(' sem=on') &&
+      onRun.txt.split('\n').some((l) => l.includes('meta-shadow-v2') && l.includes(' sem=shift')) &&
+      !onRun.txt.includes('semantic-unavailable'),
+    `offM=${offCtrlRun.mInjections.length} onM=${onRun.mInjections.length}`
   )
 
   // cite 向量对照集成：开启 semantic 后注入文本提前入缓存，模型回复同义向量时 cite 带 semQuoted=yes
@@ -8318,7 +8341,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     const ctx = makeCtx({ skills: false })
     apply(ctx, {
       logFile, panel: false, watchWorkspace: false, metaGate: 'off', repeatEditThreshold: 3,
-      semantic: { enabled: true, mode: 'shadow', dir: citeDir }
+      semanticEnabled: true, semanticDir: citeDir
     })
     const session = makeSession({ id: 'sess-sem-cite' })
     const agent = { session, status: 'running' }
@@ -8351,11 +8374,12 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
         !txt.split('\n').some((l) => l.includes(' cite ') && l.includes('semQuoted')),
       `cites=${JSON.stringify(parsedCites.map((c) => [c.sem, c.score]))}`
     )
+    await ctx.emitPlain('dispose')
     for (const suffix of ['', '.1', '.baseline']) rmSync(logFile + suffix, { force: true })
     try { rmSync(citeDir, { recursive: true, force: true }) } catch {}
   }
 
-  const offRun = await runSemSession({ semanticCfg: { enabled: false }, metaGate: 'shadow' })
+  const offRun = await runSemSession({ semanticEnabled: false, metaGate: 'shadow' })
   check(
     'semantic 默认关闭端到端：meta-shadow-v2 不带 sem 字段，不读 reasoning 进判据、无 semantic-unavailable',
     offRun.txt.includes('meta-shadow-v2') && !/meta-shadow-v2[^\n]* sem=/.test(offRun.txt) &&

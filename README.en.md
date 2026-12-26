@@ -92,12 +92,16 @@ With `trialShadowPercent > 0`, each session is hashed once at its first candidat
 
 ## Optional local semantic add-on (off by default)
 
-The main package stays pure mechanical logic with zero model dependencies and no external LLM calls. An optional, separately installed add-on (`dsh-better-debug-semantic`, `packages/semantic/` in this repo, **not bundled or pulled in by the main package**) runs a local bi-encoder sentence-embedding model in a single-threaded WASM worker (local inference, zero API cost, no text sent anywhere):
+The main package stays pure mechanical logic with zero model dependencies and no external LLM calls. An optional, separately installed add-on (`dsh-better-debug-semantic`, `packages/semantic/` in this repo, **not bundled or pulled in by the main package**) runs a local bi-encoder sentence-embedding model in a single-threaded WASM worker (local inference, zero API cost, no text sent anywhere).
 
-- **Direction shift tri-state for M (Axis A)**: embeds the trailing plan sentences of `reasoning` into vectors to classify `stay` / `shift` / `unknown` relative to the episode anchor. With the default `semantic.mode: 'shadow'`, it only appends `sem=` to `meta-shadow-v2` lines and never changes injection behavior.
-- **Semantic citation readout**: asynchronously appends a separate `cite-sem` line (`semQuoted` / `semScore`) alongside the untouched `cite` line. Dashboard aggregation skips both auxiliary line types, so `citation` metrics and `log.lines` are unaffected.
+**There is one single global switch: `semanticEnabled` (boolean, default `false`)**, and its only difference is whether the encoder model is used:
 
-After installing the add-on (`node scripts/install-local.mjs` inside `packages/semantic`), enable it with `semantic: { enabled: true, mode: 'shadow' }` and reload the host. Missing add-on, loading model, timeout, or worker crash all fall back silently to pure mechanical logic (at most one `semantic-unavailable` line per process). **Semantic signals never clear verification or ledger state** (`blindWrites`, `verifies`, patch chains, or P/O counters are untouched). Full contract: [docs/semantic-addon-design.md](./docs/semantic-addon-design.md).
+- `false` (default): never loads the model, never spawns an inference worker, uses no model memory (~340–445 MB RSS saved), does not read `reasoning` for gates — pure mechanical path.
+- `true`: loads the encoder in a background worker and uses its output:
+  - **Direction tri-state for M**: classifies `stay` / `shift` / `unknown` against the episode anchor and records `sem=` on `meta-shadow-v2` lines. When `metaGate: 'inject'` (M allowed to inject), a `shift` suspends that step's M candidate (no counter resets, other signals unaffected) so you can directly experiment with semantic direction filtering. With `metaGate: 'shadow'`, M does not inject anyway and only `sem` data is collected.
+  - **Semantic citation readout**: asynchronously appends a separate `cite-sem` line alongside the untouched `cite` line. Dashboard aggregation skips auxiliary lines.
+
+Install with `node scripts/install-local.mjs` inside `packages/semantic`, set `semanticEnabled: true`, and reload the host (set `false` and reload to terminate the worker and release model memory; whether M itself speaks is still controlled by the existing `metaGate`). Optional `semanticDir` overrides a non-default install directory. Missing add-on, timeout, or crash silently falls back to pure mechanical logic (at most one `semantic-unavailable` line per process). **Semantic signals never clear verification or ledger state**. Full contract: [docs/semantic-addon-design.md](./docs/semantic-addon-design.md).
 
 ## Limits
 

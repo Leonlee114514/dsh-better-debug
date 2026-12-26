@@ -138,21 +138,19 @@
 
 ### 5.2 配置与主包加载契约
 
-- 配置归一化进 `normalizeConfig`（沿用现有 `num` 钳制风格）：
+- **2026-12-26 定稿修订**：取消原 `semantic.mode` 子开关，全扩展只有一个全局布尔开关 `semanticEnabled`（默认 `false`），唯一区别是「用不用 encoder 模型」（下文本节及 §5.5 / 第七节里出现的 `mode: 'assist'` / `assist` 均指 `semanticEnabled: true` 且 `metaGate: 'inject'`，`mode: 'shadow'` / `shadow` 观测指 `semanticEnabled: true` 且 `metaGate: 'shadow'`）。
+- 配置归一化进 `normalizeConfig`（扁平布尔键 + 可选安装目录路径键；单次推理超时固定 1500ms 内部常量，不开放用户乱调）：
 
 ```js
-// config.semantic（默认全关）
-semantic: {
-  enabled: rawSemantic.enabled === true,           // 默认 false：不做任何扩展文件 IO，不读 reasoning 进判据
-  mode: rawSemantic.mode === 'assist' ? 'assist' : 'shadow', // 默认 'shadow'；'assist' 须扩展加载成功且显式指定
-  dir: typeof rawSemantic.dir === 'string' ? rawSemantic.dir.trim() : '', // '' = 默认 <extDir>
-  timeoutMs: num(rawSemantic.timeoutMs, 1500, 100, 10000)   // 单次扩展推理超时上限
-}
+// 全局唯一开关（默认 false）：false=不加载模型、不起 worker、不占模型内存、不读 reasoning 进判据；
+// true=后台加载 encoder 并用三态参与 M 方向过滤（metaGate='inject' 时 shift 挂起 M 候选；'shadow' 时只落 sem 观测）
+semanticEnabled: raw.semanticEnabled === true,
+semanticDir: typeof raw.semanticDir === 'string' ? raw.semanticDir.trim() : '' // '' = 默认 <extDir>；非开关，仅自定义安装目录时填
 ```
 
-- 非布尔 `enabled`、非法 `mode` 值等显式传入但非法的配置，按现有告警惯例收集到 `apply` 时 warn 一次并回默认（不静默忽略让人以为生效）。
+- 非布尔 `semanticEnabled` 显式传入时按现有告警惯例收集到 `apply` 时 warn 一次并回 `false`（不静默忽略让人以为生效）。旧的 `semantic` 布尔/对象写法告警一次提示已合并到 `semanticEnabled` 并兼容映射 `enabled`（显式忽略 `mode`）。
 - 主包新增薄封装模块 `lib/semantic.js`（位于 `lib/` 内，自动被 `files: ["lib/"]` 覆盖）：
-  - 仅当 `cfg.semantic.enabled === true` 时，用 `pathToFileURL(<entryAbsPath>).href` 动态 `import()`，并调用导出工厂 `createSemanticEngine({ modelDir, threads: 1, timeoutMs })`。
+  - 仅当 `cfg.semanticEnabled === true` 时，用 `pathToFileURL(<entryAbsPath>).href` 动态 `import()`，并调用导出工厂 `createSemanticEngine({ modelDir, threads: 1, timeoutMs })`。
   - 模块不存在、`import()` 失败、`createSemanticEngine` 抛错或超时：进程内标记本次不可用，落一条 `semantic-unavailable reason=<code>` 诊断行（每进程一次），此后全部走纯机械路径，**不在每次 `pre-step` 反复重试 `import()`**。
   - 引擎就绪前（模型加载中）：接口调用一律立即视为未命中返回 `null`（后台预加载，不阻塞任何调用方）。
 
@@ -316,7 +314,7 @@ export async function createSemanticEngine(options) { /* ... */ }
 2. **模型冷加载窗口不丢文本（可选 `ready()` 协议）**：模型在 worker 里后台加载约 4.5 s，期间扩展 `embed` 按契约立即返回 `null`。若桥接把这段时间的批次当普通失败丢弃，最早的两段锚点句会永久缺缓存，导致后续 `trackFor` 永远 `unknown`（联调实证复现）。因此扩展在引擎句柄上暴露 `ready()`，主包桥接在后台串行队列里最多等待 20 s 直到就绪再编码（`pre-step` 全程只同步读缓存，绝不等待）；早期文本全部保留并正常出 `shift`。真机端到端结果：早期为模糊带 `unknown`，明显换话题后 `meta-shadow-v2` 落 `sem=shift`。
 3. **具体离散化与隔离边界钉死**：
    - 锚点质心取传入轨道前 **2** 段缓存向量均值；`s.semSnippets` 只存内容 hash 字符串环（最多 16 条，连续相同 hash 不重复入环），不在会话状态里存浮点向量/余弦；`mode: 'shadow'` 给 `meta-shadow-v2` 追加 ` sem=stay|shift|unknown`，不开 `metaShadowV2` 或 `enabled=false` 时该行完全没有 ` sem=` 字段。
-   - `assist` 的 M 挂起条件进一步收紧为「`semantic.enabled: true` + `semantic.mode: 'assist'` + `metaGate: 'inject'` 且 `semTrack.state === 'shift'`」三者同时成立：跳过本步 M 候选投递但**不扣 `fired.M`、不清 `mRounds`、不提前 `return`**（其它信号照常评估）；带正对照测试证明同一失败序列在 `shadow` 下 M 会真注入（1 次）而 assist 为 0 次。
+   - **2026-12-26 按用户定稿简化为单一全局开关 `semanticEnabled`（布尔，默认 `false`），取消 `mode` 子开关**：开关的唯一区别是「用不用 encoder 模型」。`false` 时完全不加载模型、不起 worker、不占模型内存（重载生效，`dispose` 终止 worker 释放 RSS）、不读 `reasoning` 进判据；`true` 时启动 worker 加载模型并直接让三态参与 M 方向过滤——`metaGate: 'inject'` 时 `sem=shift` 挂起本步 M 候选（不扣 `fired.M`、不清 `mRounds`、不提前 `return`），`metaGate: 'shadow'` 时只把 `sem` 落进 `meta-shadow-v2` 供实验对比。配置归一化为扁平的 `semanticEnabled` 与可选路径参数 `semanticDir`（旧的 `semantic` 对象或布尔写法告警一次并做兼容映射，显式忽略 `mode`）。带同 `metaGate: 'inject'` 下 `semanticEnabled` 关（M 真注入）vs 开（M 被 `shift` 挂起为 0）的对照测试证明开关真实驱动模型判断生效。
    - `suggestCandidate`（A+B+C 叉乘）以纯函数 `semanticRoundAdvice` 提供并测试（不接收 `s`），但**尚未接入任何投递路径**——等 Gate 1/Phase 4 真机 `shadow` 数据达标后再讨论是否启用。
    - 扩展单 worker 生命周期用**引用计数**：单个 engine 句柄 `dispose()` 只释放自己，最后一个句柄 `dispose()` 才回收共享 worker（修复自测抓到的「短超时会话 dispose 误杀其它句柄共享 worker」缺陷）；worker 第一次崩溃自动后台重连 1 次并恢复推理，第二次崩溃永久回 `null`（实测两项均通过）。
 
@@ -324,4 +322,4 @@ export async function createSemanticEngine(options) { /* ... */ }
 
 - 扩展已通过 `node packages/semantic/scripts/install-local.mjs` 安装到本机默认扩展目录 `C:\Users\Lyonl\.dsh\better-debug-semantic\`（模型复用已校验哈希的缓存，运行时依赖 `npm install` 4 秒完成）。主包 `package.json` 的 `dependencies` / `optionalDependencies` 保持为空，`files` 不含 `packages/semantic`。
 - 独立扩展测试 `packages/semantic/test/run.mjs`：4/4 通过（哈希原子回滚、幂等 cached、缺模型拒绝、真实模型 384 维单位向量/多句柄共享/超时回退/worker 两次崩溃契约）。
-- 主包测试基线：`sim 608/608`、`panel 217/217`，完整 `npm run verify` 结果见 commit 记录。
+- 主包测试基线：`sim 608/608`（原生 / posix / linux 三环境一致）、`panel 217/217`、`slow 218/218`，完整 `npm run verify` exit 0。另修一处测试泄漏：宿主卸载监听改为返回 `semanticBridge.dispose()` 的 Promise（`ctx.on('dispose', () => semanticBridge.dispose())`），保证重载/卸载时宿主能等到 worker 真正终止、模型内存真正释放后才完成清理；配置兼容测试不再误指向本机默认扩展目录拉起真实模型 worker。

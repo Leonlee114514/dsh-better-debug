@@ -92,12 +92,16 @@ A 与 C 是同一个检测器的两个措辞面（**集中** / **铺开**），�
 
 ## 可选本地语义增强扩展（默认关闭）
 
-主包默认形态保持纯机械判据、零模型依赖、不调任何外部 LLM。另有独立的可选扩展包 `dsh-better-debug-semantic`（仓库内 `packages/semantic/`，**不在主包默认安装范围内**），在本机用 WASM 句向量模型（`threads=1` worker，本地推理、零 API 费用、文本不外发）提供两类观测：
+主包默认形态保持纯机械判据、零模型依赖、不调任何外部 LLM。另有独立的可选扩展包 `dsh-better-debug-semantic`（仓库内 `packages/semantic/`，**不在主包默认安装范围内**），在本机用 WASM 句向量模型（`threads=1` worker，本地推理、零 API 费用、文本不外发）做方向判断与引用对照。
 
-- **M 前一步方向三态（A 轴）**：从 `reasoning` 尾部打算句编码向量，判断相对本轮锚点是持续重合（`stay`）、明显换方向（`shift`）还是证据不足（`unknown`）。`semantic.mode: 'shadow'`（默认模式）只在 `meta-shadow-v2` 行追加 `sem=` 字段，不改注入行为。
-- **引用率向量口径对照**：在原有 `cite` 行旁异步补一行 `cite-sem`（`semQuoted` / `semScore`），面板忽略这两类附加行、不改变 `citation` 指标口径。
+**只有一个全局开关 `semanticEnabled`（布尔，默认 `false`）**，开关的唯一区别就是「用不用 encoder 模型」：
 
-安装扩展（在 `packages/semantic` 下执行 `node scripts/install-local.mjs`）后，将配置设为 `semantic: { enabled: true, mode: 'shadow' }` 并重启/重载宿主生效。未安装扩展、模型未就绪、超时或崩溃时全部静默回退纯机械路径（每进程至多落一行 `semantic-unavailable`）。**语义信号永不参与验证清账**（不改 `blindWrites` / `verifies` / 补丁链 / P/O 计数）；`assist` 也仅在 `metaGate: 'inject'` 且显式配置 `semantic.mode: 'assist'` 时用于挂起 `shift` 的 M 候选轮（不清计数、不阻断其它信号）。完整契约见 [docs/semantic-addon-design.md](./docs/semantic-addon-design.md)。
+- `false`（默认）：完全不加载模型、不启动推理 worker、不占模型内存（实测约 340–445 MB RSS），不读 `reasoning` 进判据，纯机械路径。
+- `true`：后台 worker 加载 encoder 模型并用它的结果参与判断：
+  - M 方向三态：把本轮打算与初始方案锚点比对得到 `stay`（持续同向）/ `shift`（连续 2 段明显换方向）/ `unknown`（模糊带沉默）。`meta-shadow-v2` 行记录 `sem=`；当 `metaGate: 'inject'`（M 允许真注入）时，`shift` 会**挂起本步 M 候选**（不清计数、不阻断其它信号）——打开开关即可直接实验「语义方向判断能不能减少 M 误伤」；`metaGate: 'shadow'` 时 M 本就不注入，只落 `sem` 数据对比。
+  - 引用向量对照：在原 `cite` 行旁异步补一行 `cite-sem`（`semQuoted` / `semScore`），面板忽略附加行、不改 `citation` 口径。
+
+安装扩展（在 `packages/semantic` 下执行 `node scripts/install-local.mjs`）后，设 `semanticEnabled: true` 并重启/重载宿主生效（关掉开关并重载即终止 worker、释放模型内存；M 本身开不开口仍由原有的 `metaGate` 决定）。若扩展安装在非默认目录，可用可选路径参数 `semanticDir` 指定（默认找 `<DSH_HOME>/better-debug-semantic`）。未安装扩展、超时或崩溃时静默回退纯机械路径（每进程至多落一行 `semantic-unavailable`）。**语义信号永不参与验证清账**（不改 `blindWrites` / `verifies` / 补丁链 / P/O 计数）。完整契约见 [docs/semantic-addon-design.md](./docs/semantic-addon-design.md)。
 
 ## 边界
 

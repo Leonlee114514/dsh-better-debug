@@ -23,18 +23,21 @@ node scripts/install-local.mjs --from-dir /path/to/model-files
 # 或只装模型：node scripts/install-model.mjs --from-dir /path/to/model-files
 ```
 
-## 主包配置（默认 `enabled: false`）
+## 主包配置（只有一个全局开关，默认 `false`）
 
 在 `dsh-better-debug` 的配置里加：
 
 ```json
 {
-  "semantic": { "enabled": true, "mode": "shadow" }
+  "semanticEnabled": true
 }
 ```
 
-- `mode: "shadow"`（默认）：只在 `meta-shadow-v2` 行追加 `sem=stay|shift|unknown` 观测字段、在 `cite` 旁异步补写 `cite-sem` 对照行（`semQuoted=yes|no|unknown`），**不改变任何注入行为**；面板自动忽略这两类行、不污染统计。
-- `mode: "assist"`：仅在 `metaGate: "inject"` 时也显式指定后才允许挂起 M 候选——且只处理 `shift`（换方向）候选轮的挂起，不清零既有计数、不碰其它信号。建议先在 `shadow` 下攒样本核精度。
+- **`semanticEnabled: false`（默认）**：完全不加载模型、不启动推理 worker（不占模型内存），不读 `reasoning` 进判据，走纯机械路径。把它从 `true` 改回 `false` 并重载宿主会终止 worker、释放模型内存。
+- **`semanticEnabled: true`**：启动本地 worker 加载模型，encoder 的判断直接参与 M 方向过滤：
+  - `meta-shadow-v2` 行带 `sem=stay|shift|unknown`；在 `cite` 旁异步补写 `cite-sem` 对照行（面板自动忽略这两类行、不污染统计）。
+  - 当 M 本身是 `shadow`（`metaGate: 'shadow'`）时，只记录 `sem` 观测数据、不注入；当 M 允许注入（`metaGate: 'inject'`）时，`sem=shift`（明显换方向）会挂起本步 M 候选（不清既有计数、不碰其它信号）。
+- 扩展若装在非默认目录，可加可选路径参数 `"semanticDir": "你的安装目录"`（默认识别 `<DSH_HOME>/better-debug-semantic`）。
 
 ## 独立测试
 
