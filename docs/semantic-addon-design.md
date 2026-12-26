@@ -3,6 +3,7 @@
 > **状态**：设计定稿（2026-12-25，基于 v0.5.2 代码与当日本机真机日志全量实测）。
 > **效力**：本文是「机械化判据 vs 语义模型」相关后续实现的唯一依据。此前讨论与本文冲突之处（包括讨论中被数据推翻的早期建议），一律以本文为准。
 > **范围说明**：本文包含两部分——（A）主包内纯机械判据的收口改进；（B）可选「语义检测增强扩展」（独立下载、默认关闭、默认安装不带）。第一部分不依赖第二部分。
+> **最新修订（2026-12-26 真机回顾再设计，效力高于下文 Phase 0–3 中冲突的描述）**：依据 1,621 个真机会话回溯与 139 条逐条人工标注样本，**撤回 `sem=shift` 对 M 候选的挂起权，语义三态与 `cite-sem` 全部降级为只读观测**；因果滚动参照取代前 2 段锚点、整句切分取代 `slice(-280)`、观察要点行取代注入全文编码。当前有效参数以 `lib/semantic.js` 的 `SEM_DEFAULT_THRESHOLDS` 与文末附录「真机回顾与语义判据再设计（2026-12-26）」为准。
 
 ---
 
@@ -193,6 +194,8 @@ export async function createSemanticEngine(options) { /* ... */ }
   - 以本轮候选回路开始时的方案向量均值作为**锚点质心**，计算当前打算句与锚点质心的余弦 `simAnchor` 与相邻打算句余弦 `simPrev`；
   - 返回三态：`stay`（持续高重合，仅高阈值区采信）/ `shift`（连续 2 段显著低于离开阈值）/ `unknown`（模糊中间带、向量不足或推理未命中，一律视同无证据）；
   - 具体 `θ_high` / `θ_low` 数值**不在本文拍脑袋写死**，由 Phase 0 金标分布实测定稿后写为主包常量并配注释与测试；第一期不对用户开放阈值微调配置（防未标定乱调）。
+> **〔2026-12-26 已废止并取代〕**：下文原 §5.5 的「尾部 1–2 句 slice(-280)」「前 2 段锚点」「`mode: 'shadow'/'assist'`」与「`shift` 挂起 M 候选」设计已被真机回顾推翻（精确率 7.7%、正常推进误报率 51.7%）。当前实现：整句切分 `planSnippetOf`、因果滚动参照 `evalSemanticTrack`（近 `refWindow=3` 段质心，`thetaLow=0.30 / thetaHigh=0.55 / minLowStreak=1`）、三态只写 `meta-shadow-v2` 的 `sem=` 字段，**永不挂起或静默 M 候选**；`semanticRoundAdvice` 已删除。详见文末附录。
+
 - **权限与动作边界（用函数签名物理隔离写权限）**：
   - 语义辅助逻辑实现为**纯函数**：输入只给「状态只读快照 + 离散化语义三态」，返回建议对象 `{ skipRound?: boolean, suggestCandidate?: boolean }`；**函数签名根本不接收会话状态对象 `s`**，从代码结构上封死它直接改 `blindWrites` / `verifies` / `mRounds` 的可能。
   - `mode: 'shadow'`：把离散化结果作为 `sem=stay|shift|unknown` 字段追加到 §P-M2 的 `meta-shadow-v2` 行（另加 `mTimeMs=<主包本轮向量比较耗时>` 或加载状态），只落盘不改任何行为。
@@ -314,8 +317,8 @@ export async function createSemanticEngine(options) { /* ... */ }
 2. **模型冷加载窗口不丢文本（可选 `ready()` 协议）**：模型在 worker 里后台加载约 4.5 s，期间扩展 `embed` 按契约立即返回 `null`。若桥接把这段时间的批次当普通失败丢弃，最早的两段锚点句会永久缺缓存，导致后续 `trackFor` 永远 `unknown`（联调实证复现）。因此扩展在引擎句柄上暴露 `ready()`，主包桥接在后台串行队列里最多等待 20 s 直到就绪再编码（`pre-step` 全程只同步读缓存，绝不等待）；早期文本全部保留并正常出 `shift`。真机端到端结果：早期为模糊带 `unknown`，明显换话题后 `meta-shadow-v2` 落 `sem=shift`。
 3. **具体离散化与隔离边界钉死**：
    - 锚点质心取传入轨道前 **2** 段缓存向量均值；`s.semSnippets` 只存内容 hash 字符串环（最多 16 条，连续相同 hash 不重复入环），不在会话状态里存浮点向量/余弦；`mode: 'shadow'` 给 `meta-shadow-v2` 追加 ` sem=stay|shift|unknown`，不开 `metaShadowV2` 或 `enabled=false` 时该行完全没有 ` sem=` 字段。
-   - **2026-12-26 按用户定稿简化为单一全局开关 `semanticEnabled`（布尔，默认 `false`），取消 `mode` 子开关**：开关的唯一区别是「用不用 encoder 模型」。`false` 时完全不加载模型、不起 worker、不占模型内存（重载生效，`dispose` 终止 worker 释放 RSS）、不读 `reasoning` 进判据；`true` 时启动 worker 加载模型并直接让三态参与 M 方向过滤——`metaGate: 'inject'` 时 `sem=shift` 挂起本步 M 候选（不扣 `fired.M`、不清 `mRounds`、不提前 `return`），`metaGate: 'shadow'` 时只把 `sem` 落进 `meta-shadow-v2` 供实验对比。配置归一化为扁平的 `semanticEnabled` 与可选路径参数 `semanticDir`（旧的 `semantic` 对象或布尔写法告警一次并做兼容映射，显式忽略 `mode`）。带同 `metaGate: 'inject'` 下 `semanticEnabled` 关（M 真注入）vs 开（M 被 `shift` 挂起为 0）的对照测试证明开关真实驱动模型判断生效。
-   - `suggestCandidate`（A+B+C 叉乘）以纯函数 `semanticRoundAdvice` 提供并测试（不接收 `s`），但**尚未接入任何投递路径**——等 Gate 1/Phase 4 真机 `shadow` 数据达标后再讨论是否启用。
+   - **2026-12-26 按用户定稿简化为单一全局开关 `semanticEnabled`（布尔，默认 `false`），取消 `mode` 子开关**：开关的唯一区别是「用不用 encoder 模型做只读观测」。`false` 时完全不加载模型、不起 worker、不占模型内存（重载生效，`dispose` 终止 worker 释放 RSS）、不读 `reasoning` 进判据；`true` 时启动 worker 加载模型，把三态落进 `meta-shadow-v2` 的 `sem=` 并旁路写 `cite-sem` 对照行。**（原「`sem=shift` 挂起 M 候选」已于同日真机人工标定后撤回，见文末附录。）** 配置归一化为扁平的 `semanticEnabled` 与可选路径参数 `semanticDir`（旧的 `semantic` 对象或布尔写法告警一次并做兼容映射，显式忽略 `mode`）。集成测试断言：`metaGate: 'inject'` 下无论 `semanticEnabled` 开或关且出现 `sem=shift`，M 注入次数均不受影响。
+   - `suggestCandidate`（A+B+C 叉乘）曾以纯函数 `semanticRoundAdvice` 提供但未接入投递路径；**2026-12-26 已随真机回顾一并删除该导出与相关逻辑**。
    - 扩展单 worker 生命周期用**引用计数**：单个 engine 句柄 `dispose()` 只释放自己，最后一个句柄 `dispose()` 才回收共享 worker（修复自测抓到的「短超时会话 dispose 误杀其它句柄共享 worker」缺陷）；worker 第一次崩溃自动后台重连 1 次并恢复推理，第二次崩溃永久回 `null`（实测两项均通过）。
 
 ### 3. 安装位置与验收状态
@@ -323,3 +326,65 @@ export async function createSemanticEngine(options) { /* ... */ }
 - 扩展已通过 `node packages/semantic/scripts/install-local.mjs` 安装到本机默认扩展目录 `C:\Users\Lyonl\.dsh\better-debug-semantic\`（模型复用已校验哈希的缓存，运行时依赖 `npm install` 4 秒完成）。主包 `package.json` 的 `dependencies` / `optionalDependencies` 保持为空，`files` 不含 `packages/semantic`。
 - 独立扩展测试 `packages/semantic/test/run.mjs`：4/4 通过（哈希原子回滚、幂等 cached、缺模型拒绝、真实模型 384 维单位向量/多句柄共享/超时回退/worker 两次崩溃契约）。
 - 主包测试基线：`sim 608/608`（原生 / posix / linux 三环境一致）、`panel 217/217`、`slow 218/218`，完整 `npm run verify` exit 0。另修一处测试泄漏：宿主卸载监听改为返回 `semanticBridge.dispose()` 的 Promise（`ctx.on('dispose', () => semanticBridge.dispose())`），保证重载/卸载时宿主能等到 worker 真正终止、模型内存真正释放后才完成清理；配置兼容测试不再误指向本机默认扩展目录拉起真实模型 worker。
+
+---
+
+## 附录：真机回顾与语义判据再设计（2026-12-26，当前有效契约）
+
+### 1. 为什么推翻 Phase 0 金标结论：人造金标 ≠ 真机 M 语境
+
+Phase 0 的人造金标（`bench/gold.json`）里「换方向」是**域外话题**（写代码 ↔ 团建、圣诞树），余弦均值 0.179；而 M 闸门真正需要判断的场景是「**同一工程任务里反复失败/改动，模型有没有脱离这个回路**」。为了验证 Phase 0 结论能否外推到真机，本次做了离线回溯 + 逐条人工标注：
+
+- **全量回溯**：扫描本机 **1,621 个 `.zstd` 会话**，抽取 **1,504 个轨道评测点**（覆盖 589 个独立会话；其中 `inFail` 失败上下文 519 个、`mlike` 同一目标 ≥2 次失败且中间有编辑 105 个）以及 **533 对真实插件注入-模型回应对**。存量线上日志里 `meta-shadow` / `meta-shadow-v2` 行数为 **0**。
+- **向量计算**：本地扩展模型 `paraphrase-multilingual-MiniLM-L12-v2`（int8、384 维、maxLen=128）离线编码。
+- **人工真值（逐条阅读完整 reasoning 尾段、前序动作、后续工具动作后人工打标，非行为弱标签）**：共标注 **139 条** M 语境样本：
+  - 第一批 92 条：按旧 `simPrev` 分 6 桶无偏分层抽样（`shift` 5、`stay` 78、`ambig` 9）。
+  - 第二批 47 条：正例富集抽样（`shift` 3、`stay` 38、`ambig` 6）。
+  - 去掉 15 条 `ambig`（compress 上下文压缩家务插入、同项目换审查子条目等方向不明的样本）后，非模糊真值为 **124 条：8 个真 `shift`、116 个真 `stay`**（无偏第一批内 `shift` 占比 5/87 ≈ 5.7%）。
+
+### 2. 旧判据在真机人工真值上的实测表现
+
+旧判据快照：`planSnippetOf` V0（`slice(-280)` 尾 280 字符）+ 前 2 段固定质心锚点 + `thetaLow=0.40 / thetaHigh=0.68 / minLowStreak=2` + `sem=shift` 挂起 M：
+
+| 评估集合 | TP | FP | FN | TN | `shift` 精确率 | `shift` 召回 | `stay` 误报率 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 第一批无偏 M 语境（非 ambig，n=83） | 3 | 38 | 2 | 40 | **7.3%** | 60.0% | **48.7%** |
+| 全部非模糊真值（n=124，含富集批） | 5 | 60 | 3 | 56 | **7.7%** | 62.5% | **51.7%** |
+| 其中 `mlike` 失败回路子集（n=25） | 0 | 12 | 0 | 13 | **0%** | 0%（0/0） | **48.0%** |
+
+15 条 `ambig` 里另有 7 条被旧判据判成 `shift`。**若 `metaGate: 'inject'` 且开着语义挂起，大约每 13 次「换方向」判断只有 1 次是真的，同时会把一半正常推进误判成换方向**——而真 `shift` 里相当一部分本来就是该挂起的合理收尾（去写 README / 审查报告），把它拦住对 M 也不是净收益。故撤回语义对 M 的一切否决/挂起权，`metaGate` 管 M 开不开口、`semanticEnabled` 只管跑不跑 encoder 观测，两者解耦。
+
+### 3. 为什么不是「调一下阈值」能救的：三个结构性原因
+
+1. **分布本身重叠，调阈值没有操作点**：
+   - 8 个真 `shift` 的旧 `simPrev` 为 `[0.17, 0.17, 0.19, 0.20, 0.23, 0.28, 0.34, 0.36]`；116 个 `stay` 的 `simPrev` p25/p50 = `0.195 / 0.295`（几乎完全重叠）。
+   - 单段规则 `simPrev < 0.40`：8/8 召回 100%，但 `stay` 误报率 **69.8%**、精确率 **9.0%**。
+   - 扫描全部候选单阈值规则（相邻段、近 3/5/8 段质心、与历史 max/top2 相似度等），把 `stay` 误报压到 ≤6% 时，召回只剩 **12.5%（8 个只抓到 1 个）**，且精确率仅 12.5%–20%。
+2. **bi-encoder 测的是「话题/字面语义域」，不是「验证回路是否脱离」，且混淆了动作模态切换与任务方向切换**：
+   - 真机 8 个真 `shift` 里 6 个是同项目内**去写 README / 写审查报告收尾**（如 L15「工作量适中。先读 README。」对上文 `/root/ComfyUI/output/` 拷贝 `simPrev=0.168`），其余如 L3（从修复排查转向写全库扫描脚本）、M47（放弃关键词搜索改通读全文核对）——它们仍在同一项目域内，字面向量并不远。
+   - 反过来，同一修复回路里的「改代码」与「跑测试/测量」字面余弦极低：L8 `"Insert before closing at 1454."` → `"Now measure: node --check lib and regress."` `simPrev=0.018`；M6 补括号 → `"328 passed. Now run full verify."` `simPrev=0.184`；修 probe 的 `file://` 路径样本甚至低到 `0.019` / `-0.009`。**把「换动作模态」当成「换任务方向」，是纯句向量方案在编码任务里的固有盲区**（cross-encoder / NLI 喂同样的两段动作句也绕不开这一语义鸿沟，故本次不因此引入更重的 cross-encoder）。
+3. **旧实现自身的三处技术缺陷放大了噪声**：
+   - **自相关虚高**：旧 `evalSemanticTrack` 用「含当前段本身的前 2 段均值」当质心，正交向量 `[1,0]`、`[0,1]` 与含自身的质心余弦会被虚增到 0.707；长 turn 下固定 `first2` 锚点又陈旧到 15 步之前（S2/S4/S7 与紧邻前段余弦 0.61–0.71，对旧锚点只有 0.26–0.33）。
+   - **硬切半句与复读**：`slice(-280)` 切出 `"ne for..."`、`"ply it..."`、`"README lines 190-250."` 等残句，且存在相邻完全重复句（`"llamaCpp自动参数逻辑核查 llamaCpp自动参数逻辑核查"`）。
+   - **128-token 截断 + 模板稀释（`cite`）**：注入全文 **77.1%**、模型回应 `said` **63.8%** 超过 128 token 被截断；旧 `sim(injFull, saidFull)` AUC 仅 **0.631**，`quoteThreshold=0.42` 下 `quoted=no`（模型没逐字引用）的误命中高达 **63.6%**（`quoted=yes` 命中 68.3%）；而且 `self=false`（模型明确判插件提醒为误报）的样本里也有 **56%** 余弦 ≥0.42——模型会围绕同一观察反驳插件，**语义相关 ≠ 引用承认**。
+
+### 4. 定稿后的语义设计（纯观测、零否决权）
+
+全局开关仍只有一个 `semanticEnabled`（布尔，默认 `false`），用户语义不变：**区别只在于用不用 encoder 模型**。
+
+- `false`（默认）：不加载模型、不起 worker、不占内存、不读 `reasoning` 进判据，纯机械路径。
+- `true`：worker 加载模型，产出两类**只读观测数据**，**不改变 M / P / O / 验证清账的任何行为**（`metaGate: 'shadow'` 或 `'inject'` 下都一样）：
+  1. **M 方向三态（`meta-shadow-v2` 的 `sem=`）**：
+     - 片段 `planSnippetOf`：清洗模板行后按 `/(?<=[。！？!?])\s*|\n+/` 切句，滤掉 <6 字碎片与相邻重复句；优先取尾 2 整句（总长 ≤ `maxChars=240` 才带前一句，否则只留尾 1 整句）；单句超限才截尾并在前 35% 内的首个词/标点边界对齐，避免切出半截英文单词。
+     - 离散化 `evalSemanticTrack`：位置 `i` 的参照为 `hashes[max(0, i-refWindow), i)`（`refWindow=3`，**不含当前段**）的均值单位质心；`simAnchor` 字段表示当前段对该因果参照的余弦（不再有自相关）。连续 `minLowStreak=1` 段 `< thetaLow=0.30` 记 `shift`，`simAnchor >= thetaHigh=0.55` 记 `stay`，其余及向量缺失/历史不足 2 段均记 `unknown`。
+     - 参数定位：**这三个数是干净的观测离散化参数，不是经过真机验证的「转向检测器精度承诺」**。本次保留它们用于观察「模型在连续多轮内是否持续偏离近期上下文」，不再据此拦任何动作。`meta-shadow-v2` 去重键在 `semanticEnabled=true` 时附加 `semTrack.state`，防止 `stay→shift` 状态变化被 `lastMark` 吞掉造成观测偏差（`semanticEnabled=false` 时键与旧版完全一致）。
+     - 另已删除未投递的 `semanticRoundAdvice` 导出（避免死代码与「语义给建议」的旧契约残留）。
+  2. **引用向量对照（`cite-sem` 行）**：注入侧改由 `observationTextOf(injectionText)` 提取纯观察要点行（剥 `[better-debug]` 前缀，滤掉「下一步/动手前/恢复条件/完整五条/`1) ` 建议/纯标题」行与套话，保留 ≥8 字条目，兜底截断前 200 字），`said` 仍传回应原文；`quoteThreshold=0.40`。实测在 533 对真实样本上：`quoted=yes` 命中 **60.5%**，`quoted=no` 同阈值贴合降到 **30.7%**（阈值 0.42 时为 55.6% / 25.2%），相比全文编码 `no` 侧 63.6% 的误命中明显下降，但 AUC（0.643）仍不足以作任何硬判据——**永远只作只读对照，不改 `citation` 口径**。
+
+### 5. 复现脚本与产物位置
+
+- 仓库内离线工具（均在 `packages/semantic/bench/`，不进主包 `files`、不随 npm 发布、主测试默认不跑）：
+  - `semantic-retro.mjs`：`.zstd` 会话全量抽取（`extract`）、批量向量编码（`embed`/`embed-part`）与弱标签分布报告（`analyze`）。
+  - `semantic-audit.mjs`：分层抽样生成人工标注表（`sample`）、增量向量编码与 V0/V4 特征计算（`embed` 等）。
+  - `semantic-score.mjs`：读取人工标签 JSON 与缓存向量，输出精确率/召回/误报率与阈值扫描报告（`score`），及第二批抽样（`sample2`/`embed2`）。
+- 仓库外产物（`<DSH_HOME>/logs/shadow-review/`，不进 git）：`semantic-audit-labels.json`（L1–L92）、`semantic-audit-labels-2.json`（M1–M47）、`semantic-calibration-report.md`（上表原始混淆矩阵与全量阈值扫描）、`semantic-retro-report.md`（弱标签全量分布）以及对应 `.f32` 向量缓存。

@@ -50,15 +50,16 @@ import {
   SEM_DEFAULT_THRESHOLDS,
   cleanPlanReasoning,
   planSnippetOf,
+  observationTextOf,
   l2Normalize,
   cosineSim,
   meanUnitVector,
   evalSemanticTrack,
-  semanticRoundAdvice,
   semanticQuoteVerdict,
   createSemanticBridge,
   resolveSemanticEntry
 } from '../lib/semantic.js'
+import * as semanticExports from '../lib/semantic.js'
 import { writeFileSync, mkdirSync } from 'node:fs'
 
 // 大小写折叠是平台语义的一部分，不是巧合：win32 与 darwin 的文件系统不区分大小写，
@@ -8019,6 +8020,25 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
       snippet.includes('最小复现脚本') && snippet.includes('退出码'),
     snippet
   )
+  // 真机暴露的硬伤：slice(-280) 从句子中间硬切出 "ne for..." / "ply it..." 半截残句，以及连续复读句
+  const longOneSentence = 'We keep the current debugging direction and inspect the port configuration and the fallback port helper. ' +
+    'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ' +
+    'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ' +
+    'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega.'
+  const safeSnippet = planSnippetOf(longOneSentence, [], 240)
+  const allowedWords = new Set(longOneSentence.replace(/[.]/g, '').split(/\s+/))
+  const firstWords = safeSnippet.split(/\s+/).slice(0, 3)
+  const repeatSnippet = planSnippetOf('先检查缓存失效原因。\n先检查缓存失效原因。\n最后改用带版本号的键名重写缓存层。')
+  check(
+    'semantic planSnippetOf 真机回归：超长单句按边界对齐不切半词、连续复读句去重、上限默认 240',
+    SEM_DEFAULT_THRESHOLDS.maxChars === 240 &&
+      safeSnippet.length > 0 && safeSnippet.length <= 240 &&
+      firstWords.every((w) => allowedWords.has(w.replace(/[.,;:]$/g, ''))) &&
+      !safeSnippet.includes('hangover') &&
+      repeatSnippet.split('先检查缓存失效原因。').length - 1 === 1 &&
+      repeatSnippet.includes('重写缓存层'),
+    `safe=${safeSnippet.slice(0, 60)}... repeat=${repeatSnippet}`
+  )
 
   const v1 = l2Normalize([3, 4]), v2 = l2Normalize([1, 0]), v3 = l2Normalize([0, 1])
   const meanV = meanUnitVector([[1, 0], [0, 1]])
@@ -8030,48 +8050,56 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     `v1=${Array.from(v1 ?? [])} mean=${Array.from(meanV ?? [])}`
   )
 
-  // 固定向量桩：a0/a1/a2 同向（锚点区），near 靠近 a，far 与 a 正交，mid 成 45 度
-  const anchorVec = new Float32Array([1, 0])
+  // 固定向量桩：因果滚动参照（只取当前段之前最近 refWindow 段，绝不含当前段）
   const stubVecs = new Map([
-    ['h0', new Float32Array([0.98, 0.2])],
-    ['h1', new Float32Array([0.99, 0.14])],
-    ['h2', new Float32Array([0.97, 0.24])],
-    ['stay', new Float32Array([0.96, 0.28])],
-    ['mid', new Float32Array([0.3, 0.954])],
-    ['low1', new Float32Array([0.05, 1])],
-    ['low2', new Float32Array([0, 1])],
-    ['far', new Float32Array([0, 1])]
+    ['old', new Float32Array([1, 0])],
+    ['r1', new Float32Array([0, 1])],
+    ['r2', new Float32Array([0.04, 1])],
+    ['r3', new Float32Array([0.06, 1])],
+    ['curNew', new Float32Array([0.08, 1])],
+    ['stayOld', new Float32Array([0.98, 0.2])],
+    ['stayCur', new Float32Array([0.96, 0.25])],
+    ['pA', new Float32Array([1, 0])],
+    ['pB', new Float32Array([1, 0])],
+    ['mid', new Float32Array([0.5, 0.866])], // 与参照 [1,0] 余弦 0.5，落在 [thetaLow, thetaHigh) 沉默带
+    ['orth1', new Float32Array([1, 0])],
+    ['orth2', new Float32Array([0, 1])]
   ])
   const getVec = (h) => stubVecs.get(h) ?? null
-  const tStay = evalSemanticTrack(['h0', 'h1', 'stay'], getVec)
-  const tOneLow = evalSemanticTrack(['h0', 'h1', 'low1'], getVec)
-  const tShift = evalSemanticTrack(['h0', 'h1', 'low1', 'low2'], getVec)
-  const tMid = evalSemanticTrack(['h0', 'h1', 'mid'], getVec)
-  const tMissing = evalSemanticTrack(['h0', 'h1', 'nope'], getVec)
-  const tShort = evalSemanticTrack(['h0'], getVec)
+  // 真机旧判据自相关 bug：2 段时锚点=[a,b] 含 cur 本身，正交 b 与质心余弦虚高到 0.707；新判据参照只含前段 a，simAnchor≈0
+  const tOrth = evalSemanticTrack(['orth1', 'orth2'], getVec)
+  // 真机旧判据陈旧锚点误报：前 1 段 old=[1,0] 是 15 步前旧话题，近段 r1/r2/r3/curNew 已在新方向；滚动参照应判 stay 而非 shift
+  const tRollStay = evalSemanticTrack(['old', 'r1', 'r2', 'r3', 'curNew'], getVec)
+  const tMid = evalSemanticTrack(['pA', 'pB', 'mid'], getVec)
+  const tMissing = evalSemanticTrack(['orth1', 'nope'], getVec)
+  const tShort = evalSemanticTrack(['orth1'], getVec)
   check(
-    'semantic evalSemanticTrack：stay 需高重合、shift 需连续 2 段低于 leave 阈值，其余全 unknown',
-    tStay.state === 'stay' && tOneLow.state === 'unknown' &&
-      tShift.state === 'shift' && tShift.lowStreak >= 2 &&
+    'semantic evalSemanticTrack：因果滚动参照不含当前段（无自相关虚高、不被陈旧开场锚定）、连续 1 段低相似即可出观测 shift',
+    tOrth.state === 'shift' && Math.abs(tOrth.simAnchor) < 0.05 && tOrth.lowStreak === 1 &&
+      tRollStay.state === 'stay' && tRollStay.simAnchor >= SEM_DEFAULT_THRESHOLDS.thetaHigh &&
       tMid.state === 'unknown' && tMissing.state === 'unknown' && tShort.state === 'unknown',
-    `stay=${tStay.state} oneLow=${tOneLow.state} shift=${tShift.state}(${tShift.lowStreak}) mid=${tMid.state}`
+    `orth=${tOrth.state}(${tOrth.simAnchor}) rollStay=${tRollStay.state}(${tRollStay.simAnchor?.toFixed(3)}) mid=${tMid.state}`
   )
 
-  const frozenSnap = Object.freeze({ tri: 'shift', mechFailRounds: 4, smallChange: true })
-  const advShift = semanticRoundAdvice(frozenSnap)
-  const advStay = semanticRoundAdvice({ tri: 'stay', mechFailRounds: 3, smallChange: true })
-  const advUnknown = semanticRoundAdvice({ tri: 'unknown', mechFailRounds: 5, smallChange: true })
   const qMiss = semanticQuoteVerdict(null, null)
   const qHit = semanticQuoteVerdict(v1, l2Normalize([6, 8]))
+  const obsText = observationTextOf(
+    '[better-debug] 观察到的重复动作（只是观察，不是结论）：\n' +
+      '- 同一个文件累计改了 4 次，中间没有任何测量。 （README.md）\n' +
+      '下一步先做其中一件，拿到新事实再继续改：\n' +
+      '1) 建一条几秒能跑完、能给出数字或事实的回路；\n' +
+      '恢复条件：拿到一条新的测量结果或一条外部事实后，继续动手即可。'
+  )
   check(
-    'semantic 建议与引用对照纯函数：不修改冻结输入，缓存未命中只回 unknown',
-    advShift.skipRound === true && advShift.suggestCandidate === false &&
-      advStay.skipRound === false && advStay.suggestCandidate === true &&
-      advUnknown.skipRound === false && advUnknown.suggestCandidate === false &&
-      frozenSnap.tri === 'shift' &&
+    'semantic 观测定位与观察要点提取：移除 M 挂起建议函数；observationTextOf 只留观察事实剥掉指令模板',
+    !('semanticRoundAdvice' in semanticExports) &&
+      obsText.includes('同一个文件累计改了 4 次') && obsText.includes('README.md') &&
+      !obsText.includes('下一步') && !obsText.includes('建一条') && !obsText.includes('恢复条件') &&
+      !obsText.includes('只是观察') &&
+      observationTextOf('') === '' &&
       qMiss.semQuoted === 'unknown' && qMiss.semScore === '-' &&
       qHit.semQuoted === 'yes' && qHit.semScore === '1.000',
-    `advShift=${JSON.stringify(advShift)} qHit=${JSON.stringify(qHit)}`
+    `obsText=${obsText} qHit=${JSON.stringify(qHit)}`
   )
   check(
     'semantic resolveSemanticEntry：默认落 <DSH_HOME>/better-debug-semantic/adapter.mjs，dir 支持目录或 .mjs',
@@ -8140,6 +8168,34 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     `create=${engineCalls.create} cachedFar=${normalBridge.vecByText('far topic beta') !== null}`
   )
   await normalBridge.dispose()
+
+  // quoteAsync 真机回归：注入原文 77% 超 128 token 且模板稀释向量，必须编码 observationTextOf 观察要点行
+  {
+    const seenTexts = []
+    const qBridge = createSemanticBridge({
+      semanticCfg: { enabled: true, timeoutMs: 500 },
+      deps: {
+        importModule: async () => ({
+          createSemanticEngine: async () => ({
+            embed: async (texts) => { seenTexts.push(...texts); return texts.map(() => [1, 0]) },
+            dispose: async () => {}
+          })
+        })
+      }
+    })
+    qBridge.start()
+    const injFull = '[better-debug] 观察到的重复动作（只是观察，不是结论）：\n- 同一个文件累计改了 4 次，中间没有任何测量。（a.js）\n恢复条件：拿到一条新的测量结果后，继续动手即可。'
+    await qBridge.quoteAsync(injFull, '模型自己的回应')
+    await qBridge.whenIdle()
+    await qBridge.dispose()
+    check(
+      'semantic quoteAsync：编码观察要点行（不含注入指令模板）与回应原文',
+      seenTexts.length === 2 && seenTexts[0] === observationTextOf(injFull) &&
+        seenTexts[0].includes('同一个文件累计改了 4 次') && !seenTexts[0].includes('恢复条件') &&
+        seenTexts[1] === '模型自己的回应',
+      `seen=${JSON.stringify(seenTexts)}`
+    )
+  }
 
   // 桥接：扩展声明 ready() 且模型后台加载中（前 2 次 false）时，桥接在后台队列等待就绪后编码，不丢文本
   {
@@ -8283,22 +8339,22 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
         data: { turn: 1, step: stepNo, message: { id: `m-${callId}`, role: 'tool', toolCallId: callId, isError: false, source: { kind: 'tool', callId }, content: [{ type: 'text', text }] } }
       })
     }
-    for (let round = 0; round < 4; round += 1) {
+    // 先跑机械失败轮让 M / mShadowV2 候选到场（轨道仍只有最初 2 句基线 → sem=stay）
+    for (let round = 0; round < 5; round += 1) {
       await runTool('node test/panel.mjs', 'FAIL C:/work/test/panel.mjs > suite case\nAssertionError: expected 1 to be 2\n[exit code: 1]')
       await ctx.emitWaterfall('fs/write-intent', 'C:/work/src/a.js', { agent: { session } }, () => ({ ok: true }))
-      await sayReason(`第 ${round + 2} 句：完全换成别的排查方向，去研究网关 DNS 解析配置。`)
+      await pre(10 + round)
+      await new Promise((r) => setTimeout(r, 20))
     }
+    // 机械候选已在场时突然换方向：只插 1 句新方向（ring 变为 [基线1, 基线2, 新方向] → 滚动参照判 shift）
+    await sayReason('第 2 句：完全换成别的排查方向，去研究网关 DNS 解析配置。')
     let decision = { messages: [] }
     for (let i = 0; i < 30; i += 1) {
       await new Promise((r) => setTimeout(r, 40))
       decision = await pre(30 + i)
       const txtNow = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
       if (semanticEnabled === false && /signals=M inj=/.test(txtNow)) break
-      if (txtNow.includes(' sem=shift') && txtNow.includes('meta-shadow-v2')) {
-        // 再跑几步确认后续 pre-step 在 shift 持续期间也不注入 M（而非撞一次漏网）
-        for (let k = 1; k <= 3; k += 1) await pre(50 + i + k)
-        break
-      }
+      if (txtNow.includes(' sem=shift') && txtNow.includes('meta-shadow-v2')) break
     }
     await new Promise((r) => setTimeout(r, 80))
     const txt = existsSync(logFile) ? readFileSync(logFile, 'utf8') : ''
@@ -8317,12 +8373,13 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     `shLine=${shLine ? shLine.slice(-180) : 'none'} mInj=${shRun.mInjections.length}`
   )
 
-  // 核心契约：同 metaGate='inject' 下，唯一差别是 semanticEnabled 关/开（用不用 encoder）
+  // 核心契约（真机回顾重定）：语义三态只读观测，绝不在 metaGate='inject' 时挂起或静默机械 M。
+  // 真机 139 条人工标注实测旧「shift 挂起 M」精确率仅 7.7%、stay 误报 51.7%，故撤回其 M 否决权。
   const offCtrlRun = await runSemSession({ semanticEnabled: false, metaGate: 'inject' })
   const onRun = await runSemSession({ semanticEnabled: true, semanticDir: e2eDir, metaGate: 'inject' })
   check(
-    'semanticEnabled 全局开关对照：关时纯机械 M 照常在 inject 模式开口，开时 encoder 判 shift 挂起 M 候选',
-    offCtrlRun.mInjections.length >= 1 && onRun.mInjections.length === 0 &&
+    'semanticEnabled 全局开关对照：无论开关与否机械 M 在 inject 模式都照常开口；开时额外产出 sem=shift 观测',
+    offCtrlRun.mInjections.length >= 1 && onRun.mInjections.length >= 1 &&
       offCtrlRun.txt.includes(' sem=off') && onRun.txt.includes(' sem=on') &&
       onRun.txt.split('\n').some((l) => l.includes('meta-shadow-v2') && l.includes(' sem=shift')) &&
       !onRun.txt.includes('semantic-unavailable'),

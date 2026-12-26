@@ -97,9 +97,9 @@ A 与 C 是同一个检测器的两个措辞面（**集中** / **铺开**），�
 **只有一个全局开关 `semanticEnabled`（布尔，默认 `false`）**，开关的唯一区别就是「用不用 encoder 模型」：
 
 - `false`（默认）：完全不加载模型、不启动推理 worker、不占模型内存（实测约 340–445 MB RSS），不读 `reasoning` 进判据，纯机械路径。
-- `true`：后台 worker 加载 encoder 模型并用它的结果参与判断：
-  - M 方向三态：把本轮打算与初始方案锚点比对得到 `stay`（持续同向）/ `shift`（连续 2 段明显换方向）/ `unknown`（模糊带沉默）。`meta-shadow-v2` 行记录 `sem=`；当 `metaGate: 'inject'`（M 允许真注入）时，`shift` 会**挂起本步 M 候选**（不清计数、不阻断其它信号）——打开开关即可直接实验「语义方向判断能不能减少 M 误伤」；`metaGate: 'shadow'` 时 M 本就不注入，只落 `sem` 数据对比。
-  - 引用向量对照：在原 `cite` 行旁异步补一行 `cite-sem`（`semQuoted` / `semScore`），面板忽略附加行、不改 `citation` 口径。
+- `true`：后台 worker 加载 encoder 模型做**只读语义观测**（**不改变任何闸门是否注入**）：
+  - M 方向三态：把当前打算句（按完整句切分、不硬切半句）与紧邻前序最多 3 段的因果滚动参照质心比对得到 `stay` / `shift` / `unknown`，记入 `meta-shadow-v2` 的 `sem=` 字段。**M 开不开口 100% 由机械判据决定，语义不再挂起 M**——2026-12-26 在 1,621 个真机会话回溯并对 139 条 M 语境样本逐条人工标注后发现，原「`shift` 挂起 M」方案在人工真值上精确率仅 7.7%、正常推进误报率 51.7%（同域换工程动作如「写 README」或「改代码↔跑测试」在向量上拉不开），故撤回其否决权、降级为纯观测。
+  - 引用向量对照：在原 `cite` 行旁异步补一行 `cite-sem`（`semQuoted` / `semScore`），注入侧编码纯观察要点行（剥掉标题、恢复条件与编号建议，避开 128-token 截断与模板稀释），`quoteThreshold=0.40` 仅作只读对照。面板忽略 `meta-shadow-v2` / `cite-sem` 附加行、不改 `citation` 口径。
 
 安装扩展（在 `packages/semantic` 下执行 `node scripts/install-local.mjs`）后，设 `semanticEnabled: true` 并重启/重载宿主生效（关掉开关并重载即终止 worker、释放模型内存；M 本身开不开口仍由原有的 `metaGate` 决定）。若扩展安装在非默认目录，可用可选路径参数 `semanticDir` 指定（默认找 `<DSH_HOME>/better-debug-semantic`）。未安装扩展、超时或崩溃时静默回退纯机械路径（每进程至多落一行 `semantic-unavailable`）。**语义信号永不参与验证清账**（不改 `blindWrites` / `verifies` / 补丁链 / P/O 计数）。完整契约见 [docs/semantic-addon-design.md](./docs/semantic-addon-design.md)。
 
