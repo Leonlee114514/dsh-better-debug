@@ -400,9 +400,10 @@ Phase 0 的人造金标（`bench/gold.json`）里「换方向」是**域外话�
 - **现役 M 在存量真机不是乱叫，而是极度饥饿、唯一一次开口基本叫对**：唯一 episode 在 `scanFields` 的 `quoted`/`depth` 局部条件上连续猜改 4 轮，同样 2 个用例失败、`140/142` 与失败集合 3 条始终不动。注意这个唯一真死磕的困境是「**局部机制假设错误/在猜参数**」，**不是「话题跑题」**——即便 bi-encoder 能完美检测话题切换，对这种核心困境也没有过滤作用。
 - **v2 宽口径绝不能按现状替代现役去 inject**：6 个独立局面里只有与现役重叠的那 1 个该开口（精确率 ≤16.7%）；其余 5 个非重叠局面 0 个明确该开口——Q3 下一步即 123/123 全绿（且 `setRounds=2` 已在缩）、Q4 是语法刚修好正待同步旧断言测试（前序 `SyntaxError` 与当前行为测试失败混在一起计）、Q5 是新写测试带 `ReferenceError` 笔误下一步 535/535 全绿、Q7 是外部任务 TDD 已写测试但 `chatStream` 重试本体尚未实现（模型正准备去实现）。
 - **M 阈值绝不能调低**：C 类 6 个独立局面全部不该开口；唯一到 `mRounds=2` 的 Q12 是 Q1 episode 加了 `| Select-Object -Last 16` 管道尾换了 `measureKey` 另起的 series，且当轮通过数已从 `140/142` 升到 `141/142`、2 步后 `142/142` 全绿——降到 2 只会把正常收敛圈进来。
-- **顺带发现的纯机械展示缺陷（无需模型即可修，是 Q1 这类真阳性开口时的主要瑕疵）**：
-  1. `lib/index.js:4391, 4415` 的 `mSample = oneLine(text, 160)` 直接压平整段 stdout 取**前 160 字**（`lib/index.js:3798`），而 M 文案把它标成「最近一条：」——Q1/Q2 里它展示的是 `PASS scanFields...`，C 类多个样本里是 `Invoke-Expression` 包装器回显；同时 Q1/Q2 `mTargets=[]` 导致「现场」行缺失。
-  2. `shadowSampleOf`（`lib/index.js:2762–2770`，v2 用）只剥 `Invoke-Expression`/`$LASTEXITCODE` 行，漏掉被 PTY 截断成 `rite-Output` 的首行，且拼接后仍取开头 160 字，故 v2 sample 同样常是 `PASS`/`✓` 行。改法是优先挑 `FAILED:`/`FAIL `/`AssertionError` 等真失败行，不碰 `failSet` 判据本身。
+- **顺带发现的纯机械展示缺陷（已于 2026-12-26 当晚修复，先红后绿）**：
+  1. 原 `mSample = oneLine(text, 160)` 直接压平整段 stdout 取**前 160 字**，而 M 文案把它标成「最近一条：」——Q1/Q2 里它展示的是 `PASS scanFields...`，C 类多个样本里是 `Invoke-Expression` 包装器回显；同时 Q1/Q2 `mTargets=[]` 导致「现场」行缺失。
+  2. 原 `shadowSampleOf`（v2 用）只剥 `Invoke-Expression`/`$LASTEXITCODE` 行，漏掉被 PTY 截断成 `rite-Output` 的首行，且仍取开头 160 字，故 v2 sample 同样常是 `PASS`/`✓` 行。
+  - **修复实现（纯展示、零计数改动）**：新增导出纯函数 `failureSampleOf(text)`（`lib/index.js`，`shadowSampleOf` 与现役 M `mSample` 共用）：剥掉 `Invoke-Expression`/`$LASTEXITCODE` 包装器回显、`rite-Output` PTY 残句、`__DSH_PERSISTENT_PWSH` 行与孤立 exit-code 行；剔除 `PASS`/`✓` 通过行后，按「`FAILED`/`FAIL`/`×`/`not ok` 失败头行 → 异常/错误特征行 → 尾部有效行」优先级最多取 2 行拼接（160 字内）。`mTargets` 为空时用 `measureTargetParts(tool, args, cwd)?.target` 兜底补齐「现场」——`mTargets` 只供展示与去重 mark，不进 `mWindows`/`mAnchor`/`mRounds`。测试 92c 断言了 `mRounds` 序列与失败集合大小逐字节不变（基线 0 → 1 → 2 → 3），sim 基线升至 **617/617**，`npm run verify` exit 0。
   3. 对语义扩展的结论：在 M 真候选尺度上，模型要判的不是「话题切没切」，而是「失败性质/计划是否已变（如语法崩溃→旧断言待同步、测试已红但实现本体未写、正用 `git stash` 对照排除基线环境失败）」。这类判断要看工具历史与失败内容因果，不是靠无上下文句向量余弦；在存量真候选仅 1 个 episode 的现实下，语义过滤没有统计意义的投资回报，继续只读观测即可。
 
 ### 3. 旧判据在广义池上的分布重叠与结构性缺陷（注意：以下分布数字同样来自广义 `inFail` 池，非 M 候选点分布）

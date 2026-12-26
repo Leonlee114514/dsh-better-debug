@@ -25,6 +25,7 @@ import {
   measureKey,
   measureTargetKey,
   createMeasureSettler,
+  failureSampleOf,
   createDeliverer,
   arbitrateSignals,
   markDelivered,
@@ -36,7 +37,7 @@ import {
   READ_TOOLS,
   EDIT_TOOLS
 } from '../lib/index.js'
-import { messageText, injectionQuoteRatio } from '../lib/text.js'
+import { messageText, injectionQuoteRatio, metaMessageText } from '../lib/text.js'
 import { trialArmFor, readTrialRecords } from '../lib/trial.js'
 import {
   LABEL_KINDS,
@@ -7916,6 +7917,86 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
     diag1?.blindBefore === 4 && diag1.amnesty === 'inPlace' &&
       sDiag.lastSettleDiag?.amnesty === 'none' && sDiag.blindWrites === 0,
     `diag1=${JSON.stringify(diag1)} afterFix=${JSON.stringify(sDiag.lastSettleDiag)} blind=${sDiag.blindWrites}`
+  )
+}
+
+// ── 92c. M 与 v2 的 sample/targets 展示证据只取真失败行（纯展示修复，不改 mRounds/failSet 计数）
+{
+  const q1LikeText = [
+    'PASS  scanFields 切开带引号的值  — "Error: cannot modify \\"a b\\": file"',
+    'PASS  parseLine 认 inject  — inject C inj=a1b2c3d4',
+    '140/142 passed',
+    'FAILED: 真实 Python stdin 断言恢复为 confirmed 测量 | 候选执行进入面板统计但不进已确认测量',
+    '[exit code: 1]'
+  ].join('\n')
+  const purePassFree = typeof failureSampleOf === 'function' ? failureSampleOf(q1LikeText) : ''
+  check(
+    '展示 sample：首行是带 Error 字样的 PASS 时跳过它，优先取 FAILED 真失败行',
+    typeof failureSampleOf === 'function' && purePassFree.includes('真实 Python stdin') &&
+      !purePassFree.includes('PASS') && !purePassFree.includes('scanFields'),
+    `sample=${purePassFree}`
+  )
+  const vitestSample = typeof failureSampleOf === 'function'
+    ? failureSampleOf(' ✓ setup ok\n× tests/a.spec.ts > case 1 4ms\nAssertionError: expected 1 to be 2\nTests  1 failed\n[exit code: 1]')
+    : ''
+  check(
+    '展示 sample：vitest × 用例行/异常行优先于 ✓ 通过行',
+    typeof failureSampleOf === 'function' && !vitestSample.includes('✓') &&
+      (vitestSample.includes('case 1') || vitestSample.includes('AssertionError')),
+    `sample=${vitestSample}`
+  )
+  const riteSample = typeof failureSampleOf === 'function'
+    ? failureSampleOf("'; $LASTEXITCODE = $null; try { Invoke-Expression \"node test/watch.mjs\" }\nrite-Output: 术语 'rite-Output' 不会被识别为 cmdlet\nFAIL  L1 cwd 缺失：reason=no-cwd\n67/70 passed\n[exit code: 1]")
+    : ''
+  check(
+    '展示 sample：剥掉 rite-Output 残句与包装器回显，只留 FAIL 正文',
+    typeof failureSampleOf === 'function' && riteSample.includes('FAIL L1 cwd 缺失') &&
+      !/rite-Output|Invoke-Expression|\$LASTEXITCODE/.test(riteSample),
+    `sample=${riteSample}`
+  )
+  const tailSample = typeof failureSampleOf === 'function'
+    ? failureSampleOf('header banner v1.0\nsome build progress info\nfatal crash details at end')
+    : ''
+  check(
+    '展示 sample：认不出特定失败头时回退尾部有效行而非开头 banner',
+    typeof failureSampleOf === 'function' && tailSample.includes('fatal crash details at end') && !tailSample.includes('header banner'),
+    `sample=${tailSample}`
+  )
+
+  const cfg = { decayEditsOnVerify: true, familyMinFingerprints: 3, repeatFamilyThreshold: 4, oscillationThreshold: 3, metaNoProgressRounds: 3 }
+  const sM = settlerState({ blindWrites: 0 })
+  const roundsSeq = []
+  const setSizes = []
+  for (let r = 0; r < 4; r += 1) {
+    sM.writeSeq = r
+    createMeasureSettler({ cfg })(sM, {
+      tool: 'bash', args: { command: 'node test/panel.mjs', workdir: 'C:/work' }, ok: false, exit: 1,
+      verifies: true, obtains: true, measure: true, atStep: 10 + r, text: q1LikeText, cwd: 'C:/work'
+    })
+    const ser = [...sM.measureSeries.values()].find((x) => (x.mLastSet?.length ?? 0) > 0)
+    roundsSeq.push(ser?.mRounds ?? -1)
+    setSizes.push(ser?.mLastSet?.length ?? -1)
+  }
+  const targetSeries = [...sM.measureSeries.values()].find((x) => (x.mLastSet?.length ?? 0) > 0)
+  const v2entry = sM.mShadowV2 instanceof Map ? [...sM.mShadowV2.values()][0] : void 0
+  check(
+    '纯展示修复不改 mRounds 与失败集合大小计数（基线0 + 3轮 = [0,1,2,3]，集合大小恒定）',
+    roundsSeq.join(',') === '0,1,2,3' && setSizes.length === 4 && setSizes.every((n) => n === setSizes[0] && n > 0),
+    `roundsSeq=${JSON.stringify(roundsSeq)} setSizes=${JSON.stringify(setSizes)}`
+  )
+  check(
+    'mRounds 到 3 时 mSample 含真失败、不含 PASS，mTargets 兜底为被测文件',
+    targetSeries !== void 0 && targetSeries.mRounds === 3 &&
+      targetSeries.mSample.includes('真实 Python stdin') && !targetSeries.mSample.includes('PASS scanFields') &&
+      Array.isArray(targetSeries.mTargets) && targetSeries.mTargets.some((t) => String(t).includes('panel.mjs')),
+    `mSample=${targetSeries?.mSample} mTargets=${JSON.stringify(targetSeries?.mTargets)}`
+  )
+  const mMsg = targetSeries ? metaMessageText({ rounds: targetSeries.mRounds, targets: targetSeries.mTargets, sample: targetSeries.mSample }, { selfReport: false }) : ''
+  check(
+    'M 实际文案带上真实现场与真失败，v2 sample 同步不再抓 PASS',
+    mMsg.includes('panel.mjs') && mMsg.includes('真实 Python stdin') && !mMsg.includes('PASS scanFields') &&
+      v2entry !== void 0 && !v2entry.sample.includes('PASS') && v2entry.sample.includes('真实 Python stdin'),
+    `msgSample=${targetSeries?.mSample} v2Sample=${v2entry?.sample}`
   )
 }
 
