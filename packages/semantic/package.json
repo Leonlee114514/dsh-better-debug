@@ -1,6 +1,6 @@
 {
   "name": "dsh-better-debug-semantic",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Optional local bi-encoder semantic add-on for dsh-better-debug (WASM worker, threads=1, explicit model install with SHA-256 check).",
   "type": "module",
   "main": "adapter.mjs",
@@ -9,12 +9,13 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "dsh-semantic-install": "./scripts/install-local.mjs"
+    "dsh-semantic-install": "bin/install.mjs"
   },
   "files": [
     "adapter.mjs",
     "worker.mjs",
     "model-manifest.mjs",
+    "bin/",
     "scripts/",
     "README.md"
   ],

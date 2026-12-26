@@ -2927,7 +2927,10 @@ function check(label, pass, detail) {
     const s2 = await callApply('POST', '{"enabled":false}')
     const s3 = await callApply('POST', '{"enabled":true}')
     for (const cb of listeners.get('dispose') ?? []) await cb()
-    rmSync(dir, { recursive: true, force: true })
+    // 后台语义桥 onDiag 的 record 落盘可能还在写队列里，Windows 上立即 rmdir 会偶发 ENOTEMPTY；
+    // 等一拍并用容错清理（临时目录残留不判测试失败）。
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch {}
     check(
       '语义开关 apply 集成：默认关→运行时起桥→关即释放→再开→卸载 dispose 全程状态正确',
       s0.enabled === false && s0.running === false &&
