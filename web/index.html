@@ -351,6 +351,8 @@
     </div>
     <div class="top-actions">
       <span class="pill ok" id="watch-pill" hidden>观测正常</span>
+      <span class="reset-chip" id="sem-note" hidden></span>
+      <button id="sem-toggle" type="button" class="btn" aria-label="语义观测开关（默认关闭，仅只读观测，不影响闸门）" title="本地句向量只读观测（写 sem / cite-sem 日志，不干预任何闸门）。开启约占 350–450MB 内存；默认关闭，运行时切换，重载后回到配置默认。">语义观测：关</button>
       <span class="reset-chip" id="reset-note" hidden></span>
       <button id="reset" type="button" class="btn" title="将面板计数归零（不删日志，只追加 reset 标记）">重置计数</button>
     </div>
@@ -940,7 +942,38 @@
     box.innerHTML = '读取数据失败：<code>' + esc(message) + '</code><br>请检查日志文件是否可写，以及配置中 better-debug 是否被禁用。'
   }
 
+  var semOn = false
+  function renderSem(s) {
+    if (!s) return
+    semOn = s.enabled === true
+    var btn = $('sem-toggle')
+    if (!btn) return
+    btn.textContent = semOn ? '语义观测：开' : '语义观测：关'
+    var note = $('sem-note')
+    if (!note) return
+    if (semOn && s.installed === false) {
+      note.hidden = false
+      note.textContent = '扩展未安装'
+      note.title = '已打开开关但未检测到可选语义扩展安装目录（默认 <DSH_HOME>/better-debug-semantic/adapter.mjs），主包已静默回退纯机械路径。'
+    } else if (semOn && s.running) {
+      note.hidden = false
+      note.textContent = s.diag ? '只读观测（模型未就绪/回退）' : '只读观测中'
+      note.title = '只读观测不影响任何闸门是否注入，也不参与验证清账。'
+    } else {
+      note.hidden = true
+      note.textContent = ''
+    }
+  }
+
+  function loadSem() {
+    fetch('/better-debug/semantic', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (d) { if (d && d.ok !== false) renderSem(d) })
+      .catch(function () {})
+  }
+
   function load() {
+    loadSem()
     fetch('/better-debug/api', { cache: 'no-store' })
       .then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status)
@@ -952,6 +985,28 @@
       })
       .catch(function (e) { fail(e && e.message ? e.message : String(e)) })
   }
+
+  $('sem-toggle').addEventListener('click', function () {
+    var next = !semOn
+    if (next && !window.confirm('开启本地语义观测？\n\n只在本机加载句向量模型写只读观测日志（sem / cite-sem），约占 350–450MB 内存，不改变任何闸门是否开口。重载宿主后回到配置文件默认（默认关）。')) return
+    var btn = $('sem-toggle')
+    btn.disabled = true
+    fetch('/better-debug/semantic', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: next })
+    })
+      .then(function (r) {
+        return r.json().then(function (d) {
+          if (!r.ok || d.ok === false) throw new Error(d && d.error ? d.error : 'HTTP ' + r.status)
+          return d
+        })
+      })
+      .then(function (d) { renderSem(d) })
+      .catch(function (e) { fail(e && e.message ? e.message : String(e)) })
+      .then(function () { btn.disabled = false })
+  })
 
   // 重置只追加标记、不删日志；二次确认写清后果，防止误点抹掉正在观察的现场。
   $('reset').addEventListener('click', function () {

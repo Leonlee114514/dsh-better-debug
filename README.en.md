@@ -94,14 +94,25 @@ With `trialShadowPercent > 0`, each session is hashed once at its first candidat
 
 The main package stays pure mechanical logic with zero model dependencies and no external LLM calls. An optional, separately installed add-on (`dsh-better-debug-semantic`, `packages/semantic/` in this repo, **not bundled or pulled in by the main package**) runs a local bi-encoder sentence-embedding model in a single-threaded WASM worker (local inference, zero API cost, no text sent anywhere).
 
-**There is one single global switch: `semanticEnabled` (boolean, default `false`)**, and its only difference is whether the encoder model is used:
+**There is one single global switch: `semanticEnabled` (boolean, default `false`)** — and the add-on runs **read-only observation only** (it never changes whether any gate fires):
 
 - `false` (default): never loads the model, never spawns an inference worker, uses no model memory (~340–445 MB RSS saved), does not read `reasoning` for gates — pure mechanical path.
-- `true`: loads the encoder in a background worker and uses its output:
-  - **Direction tri-state for M**: classifies `stay` / `shift` / `unknown` against the episode anchor and records `sem=` on `meta-shadow-v2` lines. When `metaGate: 'inject'` (M allowed to inject), a `shift` suspends that step's M candidate (no counter resets, other signals unaffected) so you can directly experiment with semantic direction filtering. With `metaGate: 'shadow'`, M does not inject anyway and only `sem` data is collected.
-  - **Semantic citation readout**: asynchronously appends a separate `cite-sem` line alongside the untouched `cite` line. Dashboard aggregation skips auxiliary lines.
+- `true`: loads the encoder in a background worker for read-only observation only:
+  - **Direction tri-state for M**: computes `stay` / `shift` / `unknown` against a causal rolling reference of the preceding up to 3 whole-sentence plan snippets (no self-inclusion, no hard mid-word cuts) and records `sem=` on `meta-shadow-v2` lines. **M itself is 100% governed by the mechanical criteria; `shift` never suspends M** (it lacked positive precision evidence at real M candidate points).
+  - **Semantic citation readout**: asynchronously appends a separate `cite-sem` line alongside the untouched `cite` line (injection side encodes pure observation bullet lines to avoid 128-token truncation). Dashboard aggregation skips auxiliary lines.
 
-Install with `node scripts/install-local.mjs` inside `packages/semantic`, set `semanticEnabled: true`, and reload the host (set `false` and reload to terminate the worker and release model memory; whether M itself speaks is still controlled by the existing `metaGate`). Optional `semanticDir` overrides a non-default install directory. Missing add-on, timeout, or crash silently falls back to pure mechanical logic (at most one `semantic-unavailable` line per process). **Semantic signals never clear verification or ledger state**. Full contract: [docs/semantic-addon-design.md](./docs/semantic-addon-design.md).
+Install the standalone npm add-on `dsh-better-debug-semantic` (never pulled in by the main package):
+
+```bash
+npx --yes -p dsh-better-debug-semantic dsh-semantic-install
+```
+
+This installs the runtime and SHA-256-verified model into `<DSH_HOME>/better-debug-semantic/` (ModelScope / hf-mirror mirror fallback, plus `--from-dir` offline install). Then enable observation in either way:
+
+1. **Panel toggle (default OFF, recommended for experiments)**: the top-right of the `better-debug` dashboard has a `语义观测：关` (semantic observation: off) button — **off by default**. Click to start the worker at runtime; click again to dispose the worker and release model memory immediately. It changes runtime state only (never writes config); reloading the host returns to the config default (`false`). If the add-on is not installed it shows a hint and keeps working mechanically.
+2. **Config switch**: set `semanticEnabled: true` and reload the host (optional `semanticDir` for a custom add-on location; set `false` and reload to free model memory).
+
+Whether M itself speaks is still governed by `metaGate` (default `shadow`). Missing add-on, timeout, or crash silently falls back to pure mechanical logic. **Semantic signals never clear verification or ledger state**. Full contract: [docs/semantic-addon-design.md](./docs/semantic-addon-design.md).
 
 ## Limits
 

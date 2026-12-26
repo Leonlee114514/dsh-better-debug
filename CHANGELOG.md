@@ -8,15 +8,19 @@
 
 ---
 
-## Unreleased（未发布，仅在本地 main）
+## 0.5.3 — 2026-12-27 — M 证据展示修正、纯机械观测加固与可选只读语义扩展
 
-> 本批为观测先行与可选扩展骨架：M 现役默认仍是 `shadow` 不开口，语义扩展默认 `semantic.enabled: false`；不改验证清账、不改现役 O/P `measureKey`、不引入任何主包运行时依赖。
+> 本批主题：观测先行与可选实验扩展。M 现役默认仍是 `metaGate: 'shadow'` 不开口；语义扩展默认 `semanticEnabled: false`（面板按钮同样默认关）；不改验证清账、不改现役 O/P `measureKey`、不引入任何主包运行时依赖。
+
+### 修复
+
+- **M 与 `meta-shadow-v2` 的证据 `sample` 只取真失败行，`mTargets` 兜底补齐被测文件。** 原 `mSample` 取 stdout 前 160 字，在真机唯一现役 M 真候选 episode（1,622 会话精确回放）里「最近一条」显示成了 `PASS` 行、`targets` 为空；v2 `shadowSampleOf` 也漏剥 `rite-Output` 包装残句。现统一由新导出纯函数 `failureSampleOf` 剥掉包装器回显与通过行后优先挑 `FAILED`/`FAIL`/`×` 行（回退异常特征行与尾部有效行）；`mTargets` 为空时取 `measureTargetParts` 的被测目标。仅改展示与去重 mark 字符串，不改 `mRounds`、`failSet` 与任何计数判据（92c 断言计数序列不变）。
 
 ### 新增
 
-- **M 纯机械观测三项（Phase 1）**：核心测试目标键 `measureTargetKey`（剥 `cd`/管道尾/重定向，同测试不同包装同键、不同测试目标不并键）；并行旁路观测 `meta-shadow-v2`（`exitRounds` / `localRounds` / `setRounds` 与清洗后 `sample`）；`measure` 行在清账时记录 `blindBefore` / `amnesty`（面板显式解析并跳过所有 shadow 行，不污染 `log.lines` 与指标）。
-- **真机回顾工具 `scripts/review-shadow.mjs`**：只读宿主 `.zstd` 会话回放与线上 `meta-shadow` / `meta-shadow-v2` 回链，支持 `--label`（含批量与 `--note`）持久化标注、`--summary` 按口径算 `stuck` 精度与 Gate 1 沉淀门汇总；产物落在仓库外 `<DSH_HOME>/logs/shadow-review/`。
-- **可选本地语义增强扩展（单一全局开关 `semanticEnabled`，默认 `false`）**：开关只区分「用不用 encoder 模型」——关时不加载模型、不起 worker、不占模型内存、不读 `reasoning` 进判据；开时后台 worker 加载模型并用 `stay`/`shift`/`unknown` 三态参与 M 方向判断（`metaGate: 'inject'` 下 `shift` 挂起本步 M 候选；`metaGate: 'shadow'` 下只把 `sem` 落进 `meta-shadow-v2` 供实验对比）。另附引用向量对照 `cite-sem` 旁路行（不改 `cite` 原行与 `citation` 口径）。独立扩展包 `packages/semantic`（`dsh-better-debug-semantic`，WASM `threads=1` worker 引用计数单例、`paraphrase-multilingual-MiniLM-L12-v2` int8 模型显式安装 + SHA-256 原子落盘、worker 崩溃重连 1 次后永久停用回退）；主包 `lib/semantic.js` 负责动态 `import()`、串行队列 + 超时 + 向量缓存、冷加载 `ready()` 等待与三态离散化纯函数。
+- **M 纯机械观测三项（Phase 1）**：核心测试目标键 `measureTargetKey`（剥 `cd`/管道尾/重定向，同测试不同包装同键、不同测试目标不并键）；并行旁路观测 `meta-shadow-v2`（`exitRounds` / `localRounds` / `setRounds` 与清洗后 `sample`）；`measure` 行在清账时记录 `blindBefore` / `amnesty`（面板显式解析并跳过 shadow 行，不污染 `log.lines` 与指标）。
+- **真机回顾工具 `scripts/review-shadow.mjs` 与 M 候选回放脚本 `scripts/replay-m-exam.mjs`**：前者只读宿主 `.zstd` 会话回放与线上候选回链、支持 `--label` 持久化标注与 Gate 1 汇总；后者用生产 `createMeasureSettler` 全量回放精确抽取现役/v2/临门一脚三层候选与前后交错上下文（产物均落在仓库外 `<DSH_HOME>/logs/shadow-review/`）。
+- **可选本地语义只读观测扩展（独立包 `dsh-better-debug-semantic` + 单一全局开关 `semanticEnabled`，默认 `false`）**：扩展不进主包依赖、默认不下载。开关只决定跑不跑本地句向量模型做**只读观测**：`true` 时在 `meta-shadow-v2` 记录因果滚动参照三态 `sem=stay|shift|unknown`，并旁路写引用向量对照 `cite-sem`（编码纯观察要点行，避开 128-token 截断与模板稀释）；面板自动忽略附加行。**语义永不挂起 M、永不改变任何闸门是否注入、永不参与验证清账**（真机 1,621 会话 + 139 条标签与 M 真候选回放证据见 `docs/semantic-addon-design.md` 附录）。面板顶部新增「语义观测」按钮（默认显示关）：可在运行时启停只读观测 worker（关闭即 dispose 释放模型内存），不写配置文件，重载后回到配置默认；需先单独安装扩展（`npx --yes -p dsh-better-debug-semantic dsh-semantic-install`，SHA-256 校验模型、ModelScope/hf-mirror 自动切换并支持 `--from-dir` 离线安装），扩展未安装时静默回退纯机械路径。
 
 ## 0.5.2 — 2026-12-25 — 审查收尾：L1 跨轮水位、多实例写队列共享与日志/账本载荷截断
 

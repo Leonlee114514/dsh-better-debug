@@ -98,10 +98,21 @@ A 与 C 是同一个检测器的两个措辞面（**集中** / **铺开**），�
 
 - `false`（默认）：完全不加载模型、不启动推理 worker、不占模型内存（实测约 340–445 MB RSS），不读 `reasoning` 进判据，纯机械路径。
 - `true`：后台 worker 加载 encoder 模型做**只读语义观测**（**不改变任何闸门是否注入**）：
-  - M 方向三态：把当前打算句（按完整句切分、不硬切半句）与紧邻前序最多 3 段的因果滚动参照质心比对得到 `stay` / `shift` / `unknown`，记入 `meta-shadow-v2` 的 `sem=` 字段。**M 开不开口 100% 由机械判据决定，语义不挂起 M**——原因是「`shift` 挂起 M」目前**没有在 M 候选到达点上标定过的正面精度证据**（此前在广义失败邻近语境抽样得到的 7.7% 精确率并非 M 候选点考题，已在设计文档附录做勘误），且旧观测公式存在自相关锚点、硬切半句等实现缺陷；保守起见降级为纯只读观测。
-  - 引用向量对照：在原 `cite` 行旁异步补一行 `cite-sem`（`semQuoted` / `semScore`），注入侧编码纯观察要点行（剥掉标题、恢复条件与编号建议，避开 128-token 截断与模板稀释），`quoteThreshold=0.40` 仅作只读对照。面板忽略 `meta-shadow-v2` / `cite-sem` 附加行、不改 `citation` 口径。
+  - M 方向三态：把当前打算句（整句切分、不硬切半句）与紧邻前序最多 3 段的因果滚动参照质心比对得到 `stay` / `shift` / `unknown`，记入 `meta-shadow-v2` 的 `sem=` 字段。**M 开不开口 100% 由机械判据决定，语义不挂起 M**——原因是「`shift` 挂起 M」缺乏在 M 候选到达点上的正面标定证据，且话题句向量判不了「验证回路是否脱离」（详见设计文档附录的真机回放与勘误）。
+  - 引用向量对照：在原 `cite` 行旁异步补一行 `cite-sem`（`semQuoted` / `semScore`），注入侧编码纯观察要点行（避开 128-token 截断与模板稀释），`quoteThreshold=0.40` 仅作只读对照。面板忽略 `meta-shadow-v2` / `cite-sem` 附加行、不改 `citation` 口径。
 
-安装扩展（在 `packages/semantic` 下执行 `node scripts/install-local.mjs`）后，设 `semanticEnabled: true` 并重启/重载宿主生效（关掉开关并重载即终止 worker、释放模型内存；M 本身开不开口仍由原有的 `metaGate` 决定）。若扩展安装在非默认目录，可用可选路径参数 `semanticDir` 指定（默认找 `<DSH_HOME>/better-debug-semantic`）。未安装扩展、超时或崩溃时静默回退纯机械路径（每进程至多落一行 `semantic-unavailable`）。**语义信号永不参与验证清账**（不改 `blindWrites` / `verifies` / 补丁链 / P/O 计数）。完整契约见 [docs/semantic-addon-design.md](./docs/semantic-addon-design.md)。
+**安装与打开方式**：扩展是独立 npm 包 `dsh-better-debug-semantic`，运行：
+
+```bash
+npx --yes -p dsh-better-debug-semantic dsh-semantic-install
+```
+
+即可把扩展与校验过 SHA-256 的模型装到 `<DSH_HOME>/better-debug-semantic/`（模型下载 ModelScope / hf-mirror 自动切换，也支持 `--from-dir` 离线安装）。装好后有两种打开方式：
+
+1. **面板按钮（默认关，推荐实验用）**：打开 `better-debug` 面板，右上角有「**语义观测：关**」按钮——默认就是关闭状态；点击确认后运行时启动 worker 加载模型，再点关闭立即终止 worker、释放模型内存。按钮只改当前进程运行态、不写配置文件，重载宿主后回到配置文件默认（默认关）。若未装扩展按钮会提示「扩展未安装」，不影响主包任何功能。
+2. **配置开关**：设 `semanticEnabled: true` 并重启/重载宿主（非默认安装目录可加 `semanticDir`）；改回 `false` 重载即释放模型内存。
+
+M 本身开不开口仍由原有的 `metaGate`（默认 `shadow`）决定。未安装扩展、超时或崩溃时静默回退纯机械路径（每进程至多落一行 `semantic-unavailable`）。**语义信号永不参与验证清账**（不改 `blindWrites` / `verifies` / 补丁链 / P/O 计数）。完整契约见 [docs/semantic-addon-design.md](./docs/semantic-addon-design.md)。
 
 ## 边界
 

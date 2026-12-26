@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * 本地安装器：把扩展运行文件与运行时依赖落到约定扩展目录（默认 <DSH_HOME>/better-debug-semantic），
- * 并下载/复用钉死模型。主包只需要设 semantic.enabled=true（可选 semantic.dir 指向自定义目录）。
+ * 并下载/复用钉死模型。主包可设 semanticEnabled=true（可选 semanticDir 指向自定义目录），
+ * 或直接在本包观测面板点「语义观测」按钮运行时开启（默认关、只读观测、不改判据）。
  *
  * 用法（在 packages/semantic 目录或全局安装后的 bin 下执行）：
  *   node scripts/install-local.mjs [--target <extDir>] [--skip-npm] [--skip-model] [--from-dir <模型离线目录>]

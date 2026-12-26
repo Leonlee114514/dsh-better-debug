@@ -425,7 +425,7 @@ Phase 0 的人造金标（`bench/gold.json`）里「换方向」是**域外话�
 全局开关仍只有一个 `semanticEnabled`（布尔，默认 `false`），用户语义不变：**区别只在于用不用 encoder 模型**。
 
 - `false`（默认）：不加载模型、不起 worker、不占内存、不读 `reasoning` 进判据，纯机械路径。
-- `true`：worker 加载模型，产出两类**只读观测数据**，**不改变 M / P / O / 验证清账的任何行为**（`metaGate: 'shadow'` 或 `'inject'` 下都一样，开关只管跑不跑模型观测）：
+- `true`：worker 加载模型，产出两类**只读观测数据**，**不改变 M / P / O / 验证清账的任何行为**（`metaGate: 'shadow'` 或 `'inject'` 下都一样，开关只管跑不跑模型观测）。开启方式除配置 `semanticEnabled: true`（重载生效）外，还有 **web 面板右上角「语义观测」按钮**（默认显示关）：运行时启停——开启调用 `createSemanticBridge` 并 `start()`，关闭置空 `semanticBridge` 并 `await dispose()` 释放 worker 内存；对应 `/better-debug/semantic`（GET 状态 / POST `{enabled:boolean}`，经同一准入闸与 POST 限制），**不写配置文件**，重载后回到配置默认 `false`；宿主 `dispose` 统一兜底释放当前桥。
   1. **M 方向三态（`meta-shadow-v2` 的 `sem=`）**：
      - 片段 `planSnippetOf`：清洗模板行后按 `/(?<=[。！？!?])\s*|\n+/` 切句，滤掉 <6 字碎片与相邻重复句；优先取尾 2 整句（总长 ≤ `maxChars=240` 才带前一句，否则只留尾 1 整句）；单句超限才截尾并在前 35% 内的首个词/标点边界对齐，避免切出半截英文单词。
      - 离散化 `evalSemanticTrack`：位置 `i` 的参照为 `hashes[max(0, i-refWindow), i)`（`refWindow=3`，**不含当前段**）的均值单位质心；`simAnchor` 字段表示当前段对该因果参照的余弦（不再有自相关）。连续 `minLowStreak=1` 段 `< thetaLow=0.30` 记 `shift`，`simAnchor >= thetaHigh=0.55` 记 `stay`，其余及向量缺失/历史不足 2 段均记 `unknown`。

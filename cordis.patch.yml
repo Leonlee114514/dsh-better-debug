@@ -14,7 +14,8 @@
 #   excludePaths: "vendor/"     → 覆盖「哪些路径不算盲改」的正则
 #   decayEditsOnVerify: false   → 关闭「测量后清零连续盲改计数」，退回旧 A 行为
 #   doneOnPresent: false        → 关闭交付态休眠，交付后仍注入
-#   panel: false                → 不挂 /better-debug 只读面板
+#   panel: false                → 不挂 /better-debug 面板
+#   semanticEnabled: true       → 开启本地只读语义观测（默认 false；需另装扩展 dsh-better-debug-semantic，永不干预闸门判据）
 #   logFile: "~/my.log"         → 日志换个位置（支持 ~ 展开）
 #   logFile: ""                 → 显式关闭落盘（面板就只剩不到数据了，通常不要）
 #

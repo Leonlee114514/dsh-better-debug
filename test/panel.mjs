@@ -2803,6 +2803,142 @@ function check(label, pass, detail) {
   )
 }
 
+// ── 语义观测面板开关：默认关、运行时启停只读观测、不碰闸门判据
+{
+  const mk = (cfgObj = { semanticEnabled: false }, hooks = {}, extraCtx = {}) => {
+    const routes = []
+    const ctx = {
+      webServer: {
+        prefixes: new Map(),
+        register(route) { routes.push(route); return () => {} }
+      },
+      effect(run) { run() },
+      ...extraCtx
+    }
+    registerPanel(ctx, () => cfgObj, hooks)
+    const call = async (url, method = 'GET', bodyText) => {
+      const out = { status: 0, body: '' }
+      const res = { writeHead(s) { out.status = s }, end(b) { out.body = String(b ?? '') } }
+      const chunks = bodyText === void 0 ? [] : [Buffer.from(String(bodyText), 'utf8')]
+      const req = { url, method, headers: {}, async *[Symbol.asyncIterator]() { for (const c of chunks) yield c } }
+      await routes[0].handler(req, res)
+      return out
+    }
+    return { call, routes }
+  }
+
+  {
+    const { call } = mk({ semanticEnabled: false })
+    const r = await call('/better-debug/semantic')
+    const j = JSON.parse(r.body)
+    check(
+      '语义开关路由：无 hook 时 GET 返回默认关状态',
+      r.status === 200 && j.ok === true && j.enabled === false,
+      `status=${r.status} body=${r.body}`
+    )
+    const post = await call('/better-debug/semantic', 'POST', '{"enabled":true}')
+    check(
+      '语义开关路由：无 setSemanticEnabled hook 时 POST 回 503',
+      post.status === 503 && JSON.parse(post.body).ok === false,
+      `status=${post.status} body=${post.body}`
+    )
+  }
+
+  {
+    let cur = { enabled: false, running: false, installed: false }
+    const calls = []
+    const hooks = {
+      getSemanticState: () => cur,
+      setSemanticEnabled: async (next) => {
+        calls.push(next)
+        cur = { enabled: next, running: next, installed: true }
+        return cur
+      }
+    }
+    const { call } = mk({ semanticEnabled: false }, hooks)
+    const on = JSON.parse((await call('/better-debug/semantic', 'POST', '{"enabled":true}')).body)
+    const afterOn = JSON.parse((await call('/better-debug/semantic')).body)
+    const badType = await call('/better-debug/semantic', 'POST', '{"enabled":"yes"}')
+    const badJson = await call('/better-debug/semantic', 'POST', '{broken')
+    const badMethod = await call('/better-debug/semantic', 'DELETE')
+    check(
+      '语义开关路由：POST 布尔值可切换并立即反映到状态',
+      on.ok === true && on.enabled === true && afterOn.enabled === true && calls.length === 1 && calls[0] === true,
+      `on=${JSON.stringify(on)} after=${JSON.stringify(afterOn)}`
+    )
+    check(
+      '语义开关路由：非布尔入参/坏 JSON 回 400 且不触发 hook，非 GET/POST 回 405',
+      badType.status === 400 && badJson.status === 400 && badMethod.status === 405 && calls.length === 1,
+      `badType=${badType.status} badJson=${badJson.status} badMethod=${badMethod.status} calls=${calls.length}`
+    )
+    const page = (await call('/better-debug/index.html')).body
+    check(
+      '语义开关页面：顶部有默认关闭的语义观测按钮与对应接口请求',
+      page.includes('id="sem-toggle"') && page.includes('语义观测：关') &&
+        page.includes('/better-debug/semantic') && /id="sem-toggle"[^>]*type="button"|type="button"[^>]*id="sem-toggle"/.test(page),
+      `hasBtn=${page.includes('id="sem-toggle"')}`
+    )
+  }
+
+  {
+    const { call } = mk({ semanticEnabled: true }, {}, {
+      get(name) { return name === 'connection' ? { requestRejection: () => 401 } : void 0 }
+    })
+    const r = await call('/better-debug/semantic')
+    check('语义开关路由：准入闸拒绝时同样回 401 不泄露状态', r.status === 401, `status=${r.status}`)
+  }
+
+  // 真实 apply 集成：默认不开 → 面板 POST 开启（扩展目录不存在则优雅回退，不崩）→ 再关 → 卸载清理
+  {
+    const dir = join(tmpdir(), `better-debug-sem-panel-${process.pid}-${Date.now()}`)
+    const logFile = join(dir, 'panel-sem.log')
+    const missingExtDir = join(dir, 'no-such-ext')
+    const listeners = new Map()
+    const routes = []
+    const ctx = {
+      on(evt, cb) {
+        if (!listeners.has(evt)) listeners.set(evt, [])
+        listeners.get(evt).push(cb)
+      },
+      effect(run) { run() },
+      webServer: {
+        prefixes: new Map(),
+        register(route) { routes.push(route); return () => {} }
+      },
+      async emitPlain(evt, ...args) {
+        for (const cb of listeners.get(evt) ?? []) await cb(...args)
+      },
+      logger: { warn() {}, info() {} }
+    }
+    apply(ctx, {
+      logFile, panel: true, watchWorkspace: false, semanticDir: missingExtDir,
+      metaGate: 'shadow', repeatEditThreshold: 99, noVerifyWrites: 99, repeatErrorThreshold: 99
+    })
+    const handler = routes[0].handler
+    const callApply = async (method, bodyText) => {
+      const out = { status: 0, body: '' }
+      const res = { writeHead(s) { out.status = s }, end(b) { out.body = String(b ?? '') } }
+      const chunks = bodyText === void 0 ? [] : [Buffer.from(bodyText, 'utf8')]
+      await handler({ url: '/better-debug/semantic', method, headers: {}, async *[Symbol.asyncIterator]() { for (const c of chunks) yield c } }, res)
+      return JSON.parse(out.body)
+    }
+    const s0 = await callApply('GET')
+    const s1 = await callApply('POST', '{"enabled":true}')
+    const s2 = await callApply('POST', '{"enabled":false}')
+    const s3 = await callApply('POST', '{"enabled":true}')
+    for (const cb of listeners.get('dispose') ?? []) await cb()
+    rmSync(dir, { recursive: true, force: true })
+    check(
+      '语义开关 apply 集成：默认关→运行时起桥→关即释放→再开→卸载 dispose 全程状态正确',
+      s0.enabled === false && s0.running === false &&
+        s1.enabled === true && s1.running === true &&
+        s2.enabled === false && s2.running === false &&
+        s3.enabled === true && s3.running === true,
+      `seq=${JSON.stringify([s0, s1, s2, s3])}`
+    )
+  }
+}
+
 const failed = results.filter((r) => !r.pass)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
 if (failed.length > 0) {

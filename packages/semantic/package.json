@@ -22,6 +22,20 @@
     "node": ">=20"
   },
   "license": "MIT",
+  "author": "Leonlee114514",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Leonlee114514/dsh-better-debug.git",
+    "directory": "packages/semantic"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-better-debug",
+    "sentence-embedding",
+    "onnxruntime-web",
+    "optional-addon"
+  ],
   "dependencies": {
     "@huggingface/tokenizers": "0.3.0",
     "onnxruntime-web": "1.23.2"
