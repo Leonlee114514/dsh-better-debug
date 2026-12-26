@@ -8374,7 +8374,7 @@ const tscB = "src/b.ts(3,1): error TS2304: Cannot find name 'foo'."
   )
 
   // 核心契约（真机回顾重定）：语义三态只读观测，绝不在 metaGate='inject' 时挂起或静默机械 M。
-  // 真机 139 条人工标注实测旧「shift 挂起 M」精确率仅 7.7%、stay 误报 51.7%，故撤回其 M 否决权。
+  // 语义过滤尚未在 M 候选到达点上取得正面标定证据，保守保持只读观测、不挂起 M（勘误见设计文档附录）。
   const offCtrlRun = await runSemSession({ semanticEnabled: false, metaGate: 'inject' })
   const onRun = await runSemSession({ semanticEnabled: true, semanticDir: e2eDir, metaGate: 'inject' })
   check(

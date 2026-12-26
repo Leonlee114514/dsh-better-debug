@@ -36,7 +36,7 @@ node scripts/install-local.mjs --from-dir /path/to/model-files
 - **`semanticEnabled: false`（默认）**：完全不加载模型、不启动推理 worker（不占模型内存），不读 `reasoning` 进判据，走纯机械路径。把它从 `true` 改回 `false` 并重载宿主会终止 worker、释放模型内存。
 - **`semanticEnabled: true`**：启动本地 worker 加载模型做**只读语义观测**（无论 `metaGate` 是 `shadow` 还是 `inject`，M 是否注入都 100% 由机械判据决定）：
   - `meta-shadow-v2` 行带 `sem=stay|shift|unknown`（相对近期因果滚动参照的方向三态）；在 `cite` 旁异步补写 `cite-sem` 对照行（注入侧编码纯观察要点行，面板自动忽略这两类行、不污染统计）。
-  - **为什么不挂起 M**：真机回溯 1,621 个会话 + 139 条人工标注样本实测旧「`sem=shift` 挂起 M」精确率仅 7.7%、正常推进误报率 51.7%，故 2026-12-26 起撤回 encoder 对闸门行为的否决权；开关打开的意义是低成本实验、攒真机观测数据。
+  - **为什么不挂起 M**：`shift` 挂起 M 尚缺乏在「M 真正候选到达点」上的正面精度标定（此前 139 条标签取自广义 `inFail` 语境而非 M 候选点），且旧向量实现有自相关锚点、硬切半句等缺陷；在取得候选点证据前保守起见不让模型否决机械 M。开关打开的意义是低成本实验、攒真机观测数据。
 - 扩展若装在非默认目录，可加可选路径参数 `"semanticDir": "你的安装目录"`（默认识别 `<DSH_HOME>/better-debug-semantic`）。
 
 ## 独立测试
