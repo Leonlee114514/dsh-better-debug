@@ -13,6 +13,8 @@
 
 需要 Node.js ≥ 20 与支持 bundle 的 DSH。
 
+**兼容范围**：主测宿主 **DSH 0.4.0-rc.2**（0.4.0 系列）；`engines.dsh` 声明 `>=0.2.1-rc.5 <0.5.0`，0.5.0 起的宿主需重新验证后再放宽上界。
+
 **桌面应用**：设置 → 内置插件 → 发现，搜索 `dsh-better-debug` 安装，重启应用。`desktop` profile 由 Electron 独占，命令行不能安装。
 
 **其他 profile**（web / headless 等）：

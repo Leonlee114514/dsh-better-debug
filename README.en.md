@@ -13,6 +13,8 @@ A **stuck-loop detector** for coding agents on DeepSeek Harness / Cordis. It sub
 
 Requires Node.js ≥ 20 and a DSH build with bundle support.
 
+**Compatibility:** primarily tested on **DSH 0.4.0-rc.2** (the 0.4.0 line); `engines.dsh` declares `>=0.2.1-rc.5 <0.5.0`. Hosts from 0.5.0 onward need re-verification before widening the upper bound.
+
 **Desktop:** Settings → bundled plugins → Discover → search `dsh-better-debug` → Install → restart. The `desktop` profile is owned by Electron; use the app UI, not the CLI.
 
 **Other profiles** (web / headless / …):

@@ -8,6 +8,24 @@
 
 ---
 
+## 0.5.4 — 2027-01-01 — DSH 0.4.0 适配补丁
+
+> 主测宿主 DSH 0.4.0-rc.2；只改适配面，不动任何闸门判据与阈值。
+
+### 修复
+
+- **面板准入改用宿主路由鉴权**：DSH 0.4.0 已移除 `connection.requestRejection`，旧的自建 `createRequestGate` 恒返回 0（实际放行）。`registerPanel` 改为 `webServer.register({ kind: 'prefix', path: '/better-debug', auth: 'required' })`，由宿主 `webserver/authorize` 在进入 handler 前统一鉴权（无凭证 401、Host/Origin 不合规 403、无可用授权方 503）；删除 `createRequestGate` 及 handler 内的拒绝分支。
+- **不再读写 webServer 私有路由表 `prefixes`**：热重载只通过上一代 `register()` 返回的 disposer 摘路由，不再直接 `delete` 内部 Map。
+- **`engines.dsh` 加上界**：`>=0.2.1-rc.5` → `>=0.2.1-rc.5 <0.5.0`。0.4.0-rc.2 仍在范围内（含 prerelease 匹配）；README 中英文补主测版本说明。KNOWN-ISSUES 的 ENG-1 关闭。
+- **fs intent 的目标路径兼容 opaque key**：`targetPath` 优先取 `targetKey`（本地后端为 realpath，与工作区扫描同口径）；当它不再是绝对路径时退回 `displayPath`。远程 URI 仍不进入本地写入计数。
+- **注释同步**：PTC 派发事件的发出者更新为 `dsh-tool-registry-ptc`（旧名 `dsh-tool-executor-ptc` 已不存在）。
+
+### 测试
+
+- `test/panel.mjs` 14b 重写为断言路由 `auth === 'required'`、注册不读 `connection` / `prefixes`、放行后 handler 正常响应；语义开关用例改为断言共用前缀路由的鉴权声明。删除依赖已移除 API 的旧假 connection 用例。panel 218/218。
+
+---
+
 ## 0.5.3 — 2026-12-27 — M 证据展示修正、纯机械观测加固与可选只读语义扩展
 
 > 本批主题：观测先行与可选实验扩展。M 现役默认仍是 `metaGate: 'shadow'` 不开口；语义扩展默认 `semanticEnabled: false`（面板按钮同样默认关）；不改验证清账、不改现役 O/P `measureKey`、不引入任何主包运行时依赖。

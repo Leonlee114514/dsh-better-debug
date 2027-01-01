@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, createLogWriter } from '../lib/index.js'
-import { aggregate, compactLogLine, createRequestGate, parseLine, parseLog, scanFields, estimateTokens, readAggregate, registerPanel, PANEL_API_VERSION } from '../lib/panel.js'
+import { aggregate, compactLogLine, parseLine, parseLog, scanFields, estimateTokens, readAggregate, registerPanel, PANEL_API_VERSION } from '../lib/panel.js'
 import { charsFor, messageText } from '../lib/text.js'
 import { readTrialRecords } from '../lib/trial.js'
 
@@ -1106,8 +1106,8 @@ function check(label, pass, detail) {
 //
 // 过去这一段完全没有测试：sim.mjs 的假 ctx 在 webServer 缺失时让 ctx.inject 什么都不做，
 // 于是 registerPanel 那 63 行在 CI 里从未被执行过 —— 它坏了没有任何信号。
-// 这里直接调用它，用一个假 webServer（register 收集路由 + prefixes 是真 Map），
-// 再把 handler 当普通函数调，喂进伪造的 req/res。
+// 这里直接调用它，用一个假 webServer（register 收集路由），再把 handler 当普通函数调，
+// 喂进伪造的 req/res。路由鉴权是宿主的职责：断言 auth 声明即可，见 14b。
 {
   const routes = []
   const prefixes = new Map()
@@ -1132,9 +1132,10 @@ function check(label, pass, detail) {
   const cfg = { logFile: '', repeatEditThreshold: 3, repeatErrorThreshold: 2, noVerifyWrites: 2, maxInjectsPerTurn: 3, changedWindow: 6 }
   const dispose = registerPanel(ctx, () => cfg)
   check(
-    'registerPanel: 注册了 /better-debug 前缀路由，且返回 disposer',
-    routes.length === 1 && routes[0].path === '/better-debug' && routes[0].kind === 'prefix' && typeof dispose === 'function',
-    'routes=' + routes.map((r) => r.kind + ':' + r.path).join(',')
+    'registerPanel: 注册了 /better-debug 前缀路由并显式声明 auth=required，且返回 disposer',
+    routes.length === 1 && routes[0].path === '/better-debug' && routes[0].kind === 'prefix' &&
+      routes[0].auth === 'required' && typeof dispose === 'function',
+    'routes=' + routes.map((r) => r.kind + ':' + r.path + ':' + r.auth).join(',')
   )
   check(
     'registerPanel: 路由交给 ctx.effect 管生命周期（热重载能摘）',
@@ -1225,60 +1226,52 @@ function check(label, pass, detail) {
   )
 
   // 热重载：第二次注册必须把上一代的路由摘掉，否则 prefixes 里会堆同名路由。
+  // 摘除走上一代 register() 返回并缓存的 disposer，不再碰 webServer 的私有路由表。
   registerPanel(ctx, () => cfg)
   check(
     'registerPanel: 第二次注册摘掉上一代路由（热重载不堆叠）',
-    routes.length === 1 && prefixes.size === 1,
+    routes.length === 1 && prefixes.size === 1 && routes[0].auth === 'required',
     'routes=' + routes.length + ' prefixes=' + prefixes.size
-  )
-  // 再模拟「上一代没记 disposer」的旧版本：手塞一条陈旧路由进 prefixes。
-  // 新代码必须先删同名 key 再注册，否则路由表里会同时存在新旧两条 handler。
-  const stale = { kind: 'prefix', path: '/better-debug', handler: async () => 'stale' }
-  prefixes.set('/better-debug', stale)
-  registerPanel(ctx, () => cfg)
-  check(
-    'registerPanel: 上一代没留 disposer 时也能从 prefixes 里删掉同名路由',
-    prefixes.size === 1 && prefixes.get('/better-debug') !== stale,
-    'prefixes=' + prefixes.size + ' replaced=' + (prefixes.get('/better-debug') !== stale)
   )
 }
 
-// ── 14b. 面板路由的准入闸
+// ── 14b. 面板路由的鉴权声明
 //
-// webServer.register 只负责路由，鉴权要插件自己调 connection.requestRejection ——
-// dsh-host-open-in-app 与 dsh-experimental-inspector 都这么做。少了这一步，面板就成了
-// 整条 web 面上唯一不要凭证的路径：2026-11-26 实测本机 dsh web 被 relay 暴露到公网后，
-// `https://<instance>.dsh-market.com/` 是 401，而 `/better-debug/api` 是 200，
-// 返回真实会话 id、报错样本与日志绝对路径。
+// DSH 0.4.0 移除了 connection.requestRejection：准入改由 webServer 按路由的 auth 策略
+// 在进入 handler 之前统一执行（webserver/authorize）。面板必须显式声明 auth=required，
+// 且注册过程不得再依赖旧 connection 方法或私有 prefixes 表。
 {
-  // 假 connection：只实现 requestRejection，按请求上带的 cookie 头决定拒绝码。
-  const makeCtx = (requestRejection) => {
-    const routes = []
-    const prefixes = new Map()
-    const services = new Map()
-    if (requestRejection !== void 0) services.set('connection', { requestRejection })
-    return {
-      webServer: {
-        prefixes,
-        register(route) {
-          routes.push(route)
-          prefixes.set(route.path, route)
-          return () => { routes.splice(routes.indexOf(route), 1); prefixes.delete(route.path) }
+  const routes = []
+  const ctx = {
+    webServer: {
+      register(route) {
+        routes.push(route)
+        return () => {
+          const at = routes.indexOf(route)
+          if (at >= 0) routes.splice(at, 1)
         }
-      },
-      get(name) {
-        return services.get(name)
-      },
-      effect(run) {
-        run()
-      },
-      routes
+      }
+    },
+    effect(run) {
+      run()
     }
   }
-
-  const callWith = async (route, req) => {
-    const out = { status: 0, headers: {}, body: '' }
-    const res = {
+  registerPanel(ctx, () => ({ logFile: '' }))
+  check(
+    '面板准入: 前缀路由显式声明 auth=required（页面/API/reset/semantic 全由宿主先鉴权）',
+    routes.length === 1 && routes[0].kind === 'prefix' && routes[0].path === '/better-debug' && routes[0].auth === 'required',
+    'routes=' + routes.map((r) => r.kind + ':' + r.path + ':' + r.auth).join(',')
+  )
+  check(
+    '面板准入: 注册只依赖公开的 webServer.register + ctx.effect，不读 connection / prefixes',
+    typeof ctx.get !== 'function' && !('prefixes' in ctx.webServer) && routes.length === 1,
+    'get=' + typeof ctx.get + ' prefixes=' + ('prefixes' in ctx.webServer)
+  )
+  // 宿主鉴权通过后才会调用 handler；直接调用已放行的请求，确认 handler 本身照常工作。
+  const out = { status: 0, headers: {}, body: '' }
+  await routes[0].handler(
+    { url: '/better-debug/api?raw=1', method: 'GET', headers: {} },
+    {
       writeHead(status, headers) {
         out.status = status
         out.headers = headers ?? {}
@@ -1287,74 +1280,11 @@ function check(label, pass, detail) {
         out.body = String(body ?? '')
       }
     }
-    await route.handler(req, res)
-    return out
-  }
-
-  // 有 connection 服务：宿主说 401 就必须 401，且不能泄漏面板内容。
-  const guarded = makeCtx((req) => (req.headers?.cookie === 'ok' ? 0 : 401))
-  registerPanel(guarded, () => ({ logFile: '' }))
-  const route = guarded.routes[0]
-  const denied = await callWith(route, { url: '/better-debug/api', headers: {} })
-  check(
-    '面板准入: 无凭证时 /better-debug/api 回 401，不返回任何日志内容',
-    denied.status === 401 && denied.body === 'authentication required',
-    'status=' + denied.status + ' body=' + denied.body
   )
   check(
-    '面板准入: 401 响应体是纯文本且带 nosniff（拒绝页也不许被嗅探执行）',
-    denied.headers['content-type'].includes('text/plain') && denied.headers['x-content-type-options'] === 'nosniff',
-    'type=' + denied.headers['content-type'] + ' nosniff=' + denied.headers['x-content-type-options']
-  )
-  const pageDenied = await callWith(route, { url: '/better-debug/index.html', headers: {} })
-  check(
-    '面板准入: 页面同样要过闸（不能只挡 API 放行 HTML）',
-    pageDenied.status === 401 && !pageDenied.body.includes('<html'),
-    'status=' + pageDenied.status + ' bytes=' + pageDenied.body.length
-  )
-  const allowed = await callWith(route, { url: '/better-debug/api?raw=1', headers: { cookie: 'ok' } })
-  check(
-    '面板准入: 宿主放行时照常返回（闸不改变正常路径）',
-    allowed.status === 200,
-    'status=' + allowed.status
-  )
-
-  // Host/Origin 不合规：宿主回 403，body 也要区分开。
-  const forbidden = makeCtx(() => 403)
-  registerPanel(forbidden, () => ({ logFile: '' }))
-  const blocked = await callWith(forbidden.routes[0], { url: '/better-debug/api', headers: { host: 'evil.example' } })
-  check(
-    '面板准入: 宿主判 403 时回 forbidden（与 401 区分，便于排查是 Host 还是 cookie）',
-    blocked.status === 403 && blocked.body === 'forbidden',
-    'status=' + blocked.status + ' body=' + blocked.body
-  )
-
-  // 没有 connection 服务（headless profile、单测假 ctx）：恒放行，面板仍可用。
-  const bare = makeCtx(void 0)
-  registerPanel(bare, () => ({ logFile: '' }))
-  const open = await callWith(bare.routes[0], { url: '/better-debug/api?raw=1', headers: {} })
-  check(
-    '面板准入: 没有 connection 服务时恒放行（headless profile 不被自家闸关掉）',
-    open.status === 200,
-    'status=' + open.status
-  )
-  check(
-    '面板准入: 服务缺 requestRejection 方法时也恒放行（不因宿主版本差异炸掉面板）',
-    createRequestGate({ get: () => ({}) })({}) === 0,
-    'gate=' + createRequestGate({ get: () => ({}) })({})
-  )
-  // 服务晚到：注册时 connection 还不存在，请求时才起来 —— 闸必须那时才读，
-  // 否则会永久退化成恒放行（没有任何信号）。
-  const late = new Map()
-  const lateCtx = { get: (name) => late.get(name) }
-  const lateGate = createRequestGate(lateCtx)
-  const before = lateGate({ headers: {} })
-  late.set('connection', { requestRejection: () => 401 })
-  const after = lateGate({ headers: {} })
-  check(
-    '面板准入: connection 服务晚于面板注册就绪时，闸在请求时才读、仍然生效',
-    before === 0 && after === 401,
-    'before=' + before + ' after=' + after
+    '面板路由: 经宿主放行的请求由 handler 正常处理（准入不再依赖插件侧旧 API）',
+    out.status === 200 && out.body.includes('"id": "dsh-better-debug"'),
+    'status=' + out.status
   )
 }
 
@@ -2881,11 +2811,12 @@ function check(label, pass, detail) {
   }
 
   {
-    const { call } = mk({ semanticEnabled: true }, {}, {
-      get(name) { return name === 'connection' ? { requestRejection: () => 401 } : void 0 }
-    })
-    const r = await call('/better-debug/semantic')
-    check('语义开关路由：准入闸拒绝时同样回 401 不泄露状态', r.status === 401, `status=${r.status}`)
+    const { routes } = mk({ semanticEnabled: true })
+    check(
+      '语义开关路由：与面板共用 /better-debug 前缀路由，/semantic 同样受 auth=required 保护',
+      routes.length === 1 && routes[0].kind === 'prefix' && routes[0].path === '/better-debug' && routes[0].auth === 'required',
+      'routes=' + routes.map((r) => r.kind + ':' + r.path + ':' + r.auth).join(',')
+    )
   }
 
   // 真实 apply 集成：默认不开 → 面板 POST 开启（扩展目录不存在则优雅回退，不崩）→ 再关 → 卸载清理
